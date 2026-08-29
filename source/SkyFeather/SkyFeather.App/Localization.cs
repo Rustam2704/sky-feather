@@ -65,11 +65,15 @@ internal static class Localization
         , ["Stylus"] = L("Stylus", "Стилус", "Стилус")
         , ["HidHideNeededTitle"] = L("Custom pressure needs HidHide", "Custom-тиск потребує HidHide", "Custom-давление требует HidHide")
         , ["HidHideNeededBody"] = L(
-            "Custom pressure works by hiding the native pen (the HidHide driver) so that only one pen — with your curve — reaches applications. HidHide is not installed. Download and install it now? Windows will ask for administrator confirmation, and a reboot may be needed.",
-            "Custom-тиск працює так: нативне перо ховається (драйвер HidHide), щоб до застосунків доходило лише одне перо — з вашою кривою. HidHide не встановлено. Завантажити та встановити зараз? Windows попросить підтвердження адміністратора, може знадобитися перезавантаження.",
-            "Custom-давление работает так: нативное перо прячется (драйвер HidHide), чтобы до приложений доходило только одно перо — с вашей кривой. HidHide не установлен. Скачать и установить сейчас? Windows попросит подтверждение администратора, может понадобиться перезагрузка.")
+            "Custom pressure works by hiding the native pen (the HidHide driver) so that only one pen — with your curve — reaches applications. HidHide is not installed. Download and install it now? Windows will ask for administrator confirmation.",
+            "Custom-тиск працює так: нативне перо ховається (драйвер HidHide), щоб до застосунків доходило лише одне перо — з вашою кривою. HidHide не встановлено. Завантажити та встановити зараз? Windows попросить підтвердження адміністратора.",
+            "Custom-давление работает так: нативное перо прячется (драйвер HidHide), чтобы до приложений доходило только одно перо — с вашей кривой. HidHide не установлен. Скачать и установить сейчас? Windows попросит подтверждение администратора.")
         , ["HidHideDownloading"] = L("Downloading HidHide…", "Завантаження HidHide…", "Загрузка HidHide…")
         , ["HidHideInstalling"] = L("Installing HidHide (confirm the Windows prompt)…", "Встановлення HidHide (підтвердіть запит Windows)…", "Установка HidHide (подтвердите запрос Windows)…")
+        , ["HidHideInstalled"] = L(
+            "HidHide installed. A reboot may be needed for the transform to take effect — if Custom does not engage, restart the PC and try again.",
+            "HidHide встановлено. Щоб трансформація запрацювала, може знадобитися перезавантаження — якщо Custom не вмикається, перезавантажте ПК і спробуйте ще раз.",
+            "HidHide установлен. Чтобы трансформация заработала, может понадобиться перезагрузка — если Custom не включается, перезагрузите ПК и попробуйте снова.")
         , ["HidHideMissing"] = L("HidHide unavailable — staying on Default", "HidHide недоступний — залишаюсь на Default", "HidHide недоступен — остаюсь на Default")
     };
 

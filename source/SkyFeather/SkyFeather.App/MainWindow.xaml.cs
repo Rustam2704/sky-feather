@@ -196,6 +196,12 @@ public partial class MainWindow : Window
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
     private void ShowSettings() { Show(); WindowState = WindowState.Normal; Activate(); }
+
+    // The window is borderless (transparent), so the top bar acts as the title bar.
+    private void TopBar_OnMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton == MouseButton.Left) DragMove();
+    }
     private void PressurePreset_OnValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (PressureValue != null) PressureValue.Text = ((int)e.NewValue).ToString();
@@ -360,13 +366,18 @@ public partial class MainWindow : Window
                 Localization.T("HidHideNeededTitle"), MessageBoxButton.YesNo, MessageBoxImage.Question);
             if (answer != MessageBoxResult.Yes) return false;
 
+            DeviceStatus.Text = Localization.T("HidHideDownloading");
             var progress = new Progress<string>(text => DeviceStatus.Text = text);
             var installed = await HidHide.DownloadAndInstallAsync(progress, CancellationToken.None);
             if (!installed || !HidHide.IsInstalled)
             {
                 DeviceStatus.Text = Localization.T("HidHideMissing");
+                MessageBox.Show(this, Localization.T("HidHideMissing"),
+                    Localization.T("HidHideNeededTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 return false;
             }
+            MessageBox.Show(this, Localization.T("HidHideInstalled"),
+                Localization.T("HidHideNeededTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
         }
 
         var instancePath = HidHide.ToInstancePath(_rawButtons.AcceptedDeviceName);
