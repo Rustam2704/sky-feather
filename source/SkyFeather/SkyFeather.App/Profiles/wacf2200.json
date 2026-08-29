@@ -11,6 +11,7 @@
     "button0Mask": 8,
     "button1Mask": 2,
     "tipMask": 1,
+    "inRangeMask": 32,
     "xOffset": 2,
     "yOffset": 4,
     "pressureOffset": 6

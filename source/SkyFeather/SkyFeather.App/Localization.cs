@@ -58,13 +58,19 @@ internal static class Localization
         , ["ButtonsShort"] = L("btn.", "кн.", "кн.")
         , ["DbOfferTitle"] = L("Sky Feather — feathers database", "Sky Feather — база пер", "Sky Feather — база перьев")
         , ["DbOfferBody"] = L("Download the OpenTabletDriver pen database? It adds support for other styluses and is updated rarely. You can do this later from the Pen database menu.", "Завантажити базу пер OpenTabletDriver? Вона додає підтримку інших стилусів і оновлюється рідко. Пізніше це можна зробити через меню «База пер».", "Скачать базу перьев OpenTabletDriver? Она добавляет поддержку других стилусов и обновляется редко. Позже это можно сделать через меню «База перьев».")
-        , ["PenConnected"] = L("Pen connected", "Перо підключено", "Перо подключено")
-        , ["PenReconnecting"] = L("Pen error; retrying", "Помилка пера; повтор", "Ошибка пера; повтор")
         , ["ButtonsRawInput"] = L("Side buttons via Windows Raw Input", "Бічні кнопки через Windows Raw Input", "Боковые кнопки через Windows Raw Input")
         , ["ButtonsRegisterFailed"] = L("Raw Input registration failed", "Реєстрація Raw Input не вдалася", "Регистрация Raw Input не удалась")
         , ["UnknownStylus"] = L("Unknown stylus", "Невідомий стилус", "Неизвестный стилус")
         , ["PenNotFound"] = L("No pen found", "Перо не знайдено", "Перо не найдено")
         , ["Stylus"] = L("Stylus", "Стилус", "Стилус")
+        , ["HidHideNeededTitle"] = L("Custom pressure needs HidHide", "Custom-тиск потребує HidHide", "Custom-давление требует HidHide")
+        , ["HidHideNeededBody"] = L(
+            "Custom pressure works by hiding the native pen (the HidHide driver) so that only one pen — with your curve — reaches applications. HidHide is not installed. Download and install it now? Windows will ask for administrator confirmation, and a reboot may be needed.",
+            "Custom-тиск працює так: нативне перо ховається (драйвер HidHide), щоб до застосунків доходило лише одне перо — з вашою кривою. HidHide не встановлено. Завантажити та встановити зараз? Windows попросить підтвердження адміністратора, може знадобитися перезавантаження.",
+            "Custom-давление работает так: нативное перо прячется (драйвер HidHide), чтобы до приложений доходило только одно перо — с вашей кривой. HidHide не установлен. Скачать и установить сейчас? Windows попросит подтверждение администратора, может понадобиться перезагрузка.")
+        , ["HidHideDownloading"] = L("Downloading HidHide…", "Завантаження HidHide…", "Загрузка HidHide…")
+        , ["HidHideInstalling"] = L("Installing HidHide (confirm the Windows prompt)…", "Встановлення HidHide (підтвердіть запит Windows)…", "Установка HidHide (подтвердите запрос Windows)…")
+        , ["HidHideMissing"] = L("HidHide unavailable — staying on Default", "HidHide недоступний — залишаюсь на Default", "HidHide недоступен — остаюсь на Default")
     };
 
     private static Dictionary<string, string> L(string en, string ua, string ru) => new() { ["EN"] = en, ["UA"] = ua, ["RU"] = ru };

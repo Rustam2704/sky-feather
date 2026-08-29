@@ -19,7 +19,8 @@ public sealed record PenReportLayout(
     double MaxX,
     double MaxY,
     int PressureOffset = -1,
-    int MaxPressure = 0);
+    int MaxPressure = 0,
+    byte InRangeMask = 0);
 
 /// <summary>Pairs a device-path keyword (which raw-input device to accept) with
 /// the report layout to parse it by.</summary>

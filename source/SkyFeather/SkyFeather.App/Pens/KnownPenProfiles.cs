@@ -43,7 +43,7 @@ public static class KnownPenProfiles
             var r = profile.Report;
             layouts[profile.PathKeyword] = new PenReportLayout(
                 r.ReportId, r.StatusByteOffset, r.Button0Mask, r.Button1Mask, r.TipMask,
-                r.XOffset, r.YOffset, profile.MaxX, profile.MaxY, r.PressureOffset, profile.MaxPressure);
+                r.XOffset, r.YOffset, profile.MaxX, profile.MaxY, r.PressureOffset, profile.MaxPressure, r.InRangeMask);
         }
 
         ByPathKeyword = caps;

@@ -15,10 +15,10 @@ public sealed class SyntheticPen : IDisposable
         if (_device == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 
-    public void Inject(PenSample sample, double pressure)
+    public void Inject(PenSample sample, double pressure, double maxX, double maxY)
     {
         if (!sample.InRange && !_wasInRange) return;
-        var screenPoint = PenScreenMapper.Map(sample.X, sample.Y, 30182d, 18864d);
+        var screenPoint = PenScreenMapper.Map(sample.X, sample.Y, maxX, maxY);
         var screenX = screenPoint.X;
         var screenY = screenPoint.Y;
         var info = new PointerTypeInfo { Type = 3 };

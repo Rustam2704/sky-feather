@@ -23,4 +23,5 @@ public sealed record DeviceReportDto(
     byte TipMask,
     int XOffset,
     int YOffset,
-    int PressureOffset);
+    int PressureOffset,
+    byte InRangeMask = 0);

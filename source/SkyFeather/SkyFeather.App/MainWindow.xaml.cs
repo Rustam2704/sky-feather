@@ -15,7 +15,6 @@ namespace SkyFeather;
 public partial class MainWindow : Window
 {
     private readonly Config _config = Config.Load();
-    private readonly HidPenReader _reader = new();
     private readonly RawButtonReader _rawButtons;
     private SyntheticPen? _synthetic;
     private readonly System.Windows.Forms.NotifyIcon _tray;
@@ -31,6 +30,10 @@ public partial class MainWindow : Window
     private bool _syncing;
     private DispatcherTimer? _rescanTimer;
     private bool _settingsReady;
+    // True while the pressure transform is actively engaged (Custom + HidHide cloak on).
+    private bool _pressureCustom;
+    // Guards the pressure toggle handler against re-entrancy when we revert it.
+    private bool _changingPressureMode;
 
     public MainWindow()
     {
@@ -61,14 +64,29 @@ public partial class MainWindow : Window
             Log.Write("CONFIG", "Initial settings save failed", ex);
         }
         PressurePreset.Value = _config.PressurePreset;
-        PressureModeToggle.IsChecked = _config.InjectionEnabled;
+        // Reconcile the saved Custom preference with the live driver state: engage
+        // the transform only if HidHide is actually present; if the driver was
+        // removed, fall back to Default so there is never a duplicate pointer.
+        _changingPressureMode = true;
+        if (_config.InjectionEnabled && HidHide.IsInstalled)
+        {
+            if (HidHide.Engage(HidHide.ToInstancePath(_rawButtons.AcceptedDeviceName)))
+            {
+                _pressureCustom = true;
+                PressureModeToggle.IsChecked = true;
+            }
+        }
+        else if (_config.InjectionEnabled)
+        {
+            _config.InjectionEnabled = false;
+        }
+        _changingPressureMode = false;
         UpdatePressureModeUi();
         AutoStartToggle.IsChecked = _config.AutoStartEnabled;
         UpdateAutoStartUi();
         RefreshBindingUi();
 
-        _reader.StatusChanged += text => Dispatcher.BeginInvoke(() => DeviceStatus.Text = text);
-        _reader.PenChanged += OnPen;
+        _rawButtons.PenChanged += OnPen;
         _rawButtons.SideButtonPressed += OnSideButton;
         // Fed straight from the HID thread; the host marshals onto its own
         // dispatcher, so the main UI thread is not involved in the menu at all.
@@ -77,7 +95,6 @@ public partial class MainWindow : Window
         _rawButtons.PenDataChanged += data =>
             UpdateLiveStatus(data.X, data.Y, data.Pressure, data.MaxPressure, null);
         _rawButtons.StatusChanged += text => Dispatcher.BeginInvoke(() => DeviceStatus.Text = text);
-        _reader.Start();
         _rawButtons.Start();
         ConfigureActivePen();
 
@@ -105,19 +122,22 @@ public partial class MainWindow : Window
         _settingsReady = true;
     }
 
-    // The vendor pen stream (COL06) is only used for the optional pressure
-    // transform and to dismiss the menu when the pen leaves range. Position,
-    // taps and side buttons all come from the universal RawButtonReader.
+    // Full pen state from the universal Col05 reader: dismisses the menu when the
+    // pen leaves range and, while the pressure transform is engaged, injects one
+    // transformed pen. Injection runs only when Custom is active (the native pen
+    // is hidden by HidHide), so there is never a duplicate pointer.
     private void OnPen(PenSample sample)
     {
         if (_penInRange && !sample.InRange) _radialMenu.Close();
         _penInRange = sample.InRange;
 
-        if (!_config.InjectionEnabled) return;
+        if (!_pressureCustom) return;
         try
         {
+            var layout = _rawButtons.ActiveLayout;
+            var maxPressure = layout.MaxPressure > 0 ? layout.MaxPressure : 4095;
             _synthetic ??= new SyntheticPen();
-            _synthetic.Inject(sample, _config.TransformPressure(sample.Pressure));
+            _synthetic.Inject(sample, _config.TransformPressure(sample.Pressure, maxPressure), layout.MaxX, layout.MaxY);
         }
         catch (Exception ex)
         {
@@ -304,10 +324,59 @@ public partial class MainWindow : Window
         HideButton.Content = Localization.T("Minimize");
     }
 
-    private void PressureModeToggle_OnChanged(object sender, RoutedEventArgs e)
+    // Custom engages the pressure transform, which needs HidHide to hide the native
+    // pen (otherwise the injected pen would be a second pointer). Turning Custom on
+    // checks for the driver, offers to install it if missing, and only stays on if
+    // cloaking actually engages; otherwise it snaps back to Default.
+    private async void PressureModeToggle_OnChanged(object sender, RoutedEventArgs e)
     {
+        if (_changingPressureMode) return;
+
+        if (PressureModeToggle.IsChecked == true)
+        {
+            if (!await EnablePressureCustomAsync())
+            {
+                _changingPressureMode = true;
+                PressureModeToggle.IsChecked = false;
+                _changingPressureMode = false;
+            }
+        }
+        else
+        {
+            _pressureCustom = false;
+            HidHide.Disengage();
+        }
         UpdatePressureModeUi();
         MarkDirty();
+    }
+
+    // Returns true only when the transform is actually engaged (HidHide cloaking on
+    // with the native pen hidden). Offers to install HidHide when it is absent.
+    private async Task<bool> EnablePressureCustomAsync()
+    {
+        if (!HidHide.IsInstalled)
+        {
+            var answer = MessageBox.Show(this, Localization.T("HidHideNeededBody"),
+                Localization.T("HidHideNeededTitle"), MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (answer != MessageBoxResult.Yes) return false;
+
+            var progress = new Progress<string>(text => DeviceStatus.Text = text);
+            var installed = await HidHide.DownloadAndInstallAsync(progress, CancellationToken.None);
+            if (!installed || !HidHide.IsInstalled)
+            {
+                DeviceStatus.Text = Localization.T("HidHideMissing");
+                return false;
+            }
+        }
+
+        var instancePath = HidHide.ToInstancePath(_rawButtons.AcceptedDeviceName);
+        if (!HidHide.Engage(instancePath))
+        {
+            DeviceStatus.Text = Localization.T("HidHideMissing");
+            return false;
+        }
+        _pressureCustom = true;
+        return true;
     }
 
     private void UpdatePressureModeUi()
@@ -346,7 +415,8 @@ public partial class MainWindow : Window
     protected override void OnClosing(CancelEventArgs e) { e.Cancel = true; Hide(); }
     private void CloseApplication()
     {
-        _rawButtons.Dispose(); _reader.Dispose(); _radialMenu.Dispose(); _synthetic?.Dispose(); _tray.Visible = false; _tray.Dispose();
+        HidHide.Disengage(); // restore the native pen for other apps after we exit
+        _rawButtons.Dispose(); _radialMenu.Dispose(); _synthetic?.Dispose(); _tray.Visible = false; _tray.Dispose();
         System.Windows.Application.Current.Shutdown();
     }
 }

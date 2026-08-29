@@ -70,8 +70,20 @@ public sealed class RawButtonReader : IDisposable
     public event Action<System.Drawing.Point>? PenMoved;
     public event Action<PenData>? PenDataChanged;
 
+    /// <summary>Full decoded pen state for the optional pressure injection — fed
+    /// from the same live Col05 stream as everything else, not a separate device.</summary>
+    public event Action<PenSample>? PenChanged;
+
     public event Action<int, System.Drawing.Point>? SideButtonPressed;
     public event Action<string>? StatusChanged;
+
+    /// <summary>The report layout in force, so consumers can read the active pen's
+    /// pressure/coordinate ranges (e.g. to normalise injected pressure).</summary>
+    public PenReportLayout ActiveLayout => _layout;
+
+    /// <summary>Raw-input device name of the accepted pen, used to hide that exact
+    /// device via HidHide when the pressure transform is engaged.</summary>
+    public string? AcceptedDeviceName { get; private set; }
 
     public RawButtonReader(Window window)
     {
@@ -159,6 +171,13 @@ public sealed class RawButtonReader : IDisposable
                         : 0;
                     UpdatePenPoint(x, y);
                     PenDataChanged?.Invoke(new PenData(x, y, pressure, layout.MaxPressure));
+                    PenChanged?.Invoke(new PenSample(
+                        x, y, pressure,
+                        (bits & layout.TipMask) != 0,
+                        (bits & layout.Button1Mask) != 0,
+                        false, false, false,
+                        (bits & layout.InRangeMask) != 0,
+                        0, 0, 0));
                 }
                 UpdateButtons((bits & layout.Button0Mask) != 0, (bits & layout.Button1Mask) != 0);
                 UpdateTip((bits & layout.TipMask) != 0);
@@ -221,6 +240,7 @@ public sealed class RawButtonReader : IDisposable
         result = GetRawInputDeviceInfo(device, RidiDeviceName, name, ref length) != uint.MaxValue &&
                  _deviceMatch(name.ToString());
         _deviceCache[device] = result;
+        if (result) AcceptedDeviceName = name.ToString();
         Log.Write("RAW-PEN", $"Raw input device {(result ? "accepted" : "ignored")}: {name}");
         return result;
     }
