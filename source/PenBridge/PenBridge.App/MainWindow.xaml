@@ -38,6 +38,28 @@
         </Setter.Value>
       </Setter>
     </Style>
+    <!-- GroupBox variant with a left-aligned header, so the header sits above the
+         left edge of the content instead of being centred over the box. -->
+    <Style x:Key="LeftHeaderGroupBox" TargetType="GroupBox">
+      <Setter Property="Foreground" Value="#5FCCFF"/>
+      <Setter Property="BorderBrush" Value="#333333"/>
+      <Setter Property="FontFamily" Value="Consolas"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="GroupBox">
+            <Grid>
+              <Border BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                      CornerRadius="4" Margin="0,7,0,0">
+                <ContentPresenter ContentSource="Content" Margin="{TemplateBinding Padding}"/>
+              </Border>
+              <Border HorizontalAlignment="Left" VerticalAlignment="Top" Background="#0C0C0C" Margin="10,0,0,0" Padding="5,0">
+                <ContentPresenter ContentSource="Header" RecognizesAccessKey="True"/>
+              </Border>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
     <Style TargetType="Button">
       <Setter Property="Foreground" Value="#3A96DD"/>
       <Setter Property="Background" Value="#1E1E1E"/>
@@ -307,7 +329,7 @@
       </Grid>
     </GroupBox>
 
-    <GroupBox x:Name="StartupGroup" Header="Startup" Margin="0,16,0,0" Padding="14,8" HorizontalAlignment="Left" MinWidth="170">
+    <GroupBox x:Name="StartupGroup" Style="{StaticResource LeftHeaderGroupBox}" Header="Startup" Margin="0,8,0,0" Padding="14,12" HorizontalAlignment="Left">
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
         <ToggleButton x:Name="AutoStartToggle" Style="{StaticResource PressureModeToggleStyle}"
                       Checked="AutoStartToggle_OnChanged" Unchecked="AutoStartToggle_OnChanged"/>

@@ -31,7 +31,6 @@ public partial class MainWindow : Window
     private bool _syncing;
     private DispatcherTimer? _rescanTimer;
     private bool _settingsReady;
-    private bool _changingAutoStart;
 
     public MainWindow()
     {
@@ -332,28 +331,12 @@ public partial class MainWindow : Window
         }
     }
 
+    // Toggling only marks a pending change; the system autostart entry is written
+    // in Save_OnClick, so nothing changes on the machine until the user saves.
     private void AutoStartToggle_OnChanged(object sender, RoutedEventArgs e)
     {
         UpdateAutoStartUi();
-        if (!_settingsReady || _changingAutoStart) return;
-
-        try
-        {
-            var enabled = AutoStartToggle.IsChecked == true;
-            AutoStartManager.SetEnabled(enabled);
-            _config.AutoStartEnabled = enabled;
-            _config.Save();
-            DeviceStatus.Text = Localization.T(enabled ? "AutoStartEnabled" : "AutoStartDisabled");
-        }
-        catch (Exception ex)
-        {
-            Log.Write("AUTOSTART", "Failed to change autostart", ex);
-            _changingAutoStart = true;
-            AutoStartToggle.IsChecked = AutoStartManager.IsEnabled();
-            _changingAutoStart = false;
-            UpdateAutoStartUi();
-            DeviceStatus.Text = "Autostart: " + ex.Message;
-        }
+        MarkDirty();
     }
 
     private void UpdateAutoStartUi()

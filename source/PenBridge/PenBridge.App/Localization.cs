@@ -13,11 +13,11 @@ internal static class Localization
 
     private static readonly Dictionary<string, Dictionary<string, string>> Text = new()
     {
-        ["PenDatabase"] = L("Pen database", "База пер", "База перьев"),
+        ["PenDatabase"] = L("Feathers database", "База пер", "База перьев"),
         ["Sync"] = L("Sync with OTD…", "Синхронізувати з OTD…", "Синхронизировать с OTD…"),
         ["NotSynced"] = L("Not synchronized", "Не синхронізовано", "Не синхронизировано"),
         ["Subtitle"] = L("Independent Lenovo WACF2200 controller — no Wacom runtime", "Незалежний контролер Lenovo WACF2200 — без Wacom runtime", "Независимый контроллер Lenovo WACF2200 — без Wacom runtime"),
-        ["DetectedPens"] = L("Detected pens", "Виявлені пера", "Обнаруженные перья"),
+        ["DetectedPens"] = L("Detected feathers", "Виявлені пера", "Обнаруженные перья"),
         ["Status"] = L("Status", "Стан", "Статус"),
         ["Refresh"] = L("Refresh", "Оновити", "Обновить"),
         ["Pressure"] = L("Pressure", "Тиск", "Давление"),
