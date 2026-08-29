@@ -245,7 +245,7 @@
     <Grid Margin="24">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <StackPanel>
-      <TextBlock Text="Pen Menu" FontSize="28" FontWeight="Bold" Foreground="#F2F2F2"/>
+      <TextBlock Text="Sky Feather" FontSize="28" FontWeight="Bold" Foreground="#F2F2F2"/>
       <TextBlock x:Name="SubtitleText" Text="Independent Lenovo WACF2200 controller — no Wacom runtime" Foreground="#2C6F94" Margin="0,3,0,18"/>
       <Grid>
         <Grid.ColumnDefinitions><ColumnDefinition Width="5*"/><ColumnDefinition Width="7*"/></Grid.ColumnDefinitions>
@@ -307,7 +307,7 @@
       </Grid>
     </GroupBox>
 
-    <GroupBox x:Name="StartupGroup" Header="Startup" Margin="0,16,0,0" Padding="12">
+    <GroupBox x:Name="StartupGroup" Header="Startup" Margin="0,16,0,0" Padding="14,8" HorizontalAlignment="Left" MinWidth="170">
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
         <ToggleButton x:Name="AutoStartToggle" Style="{StaticResource PressureModeToggleStyle}"
                       Checked="AutoStartToggle_OnChanged" Unchecked="AutoStartToggle_OnChanged"/>
