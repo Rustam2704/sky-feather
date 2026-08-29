@@ -71,7 +71,6 @@ public sealed class RawButtonReader : IDisposable
     public event Action<PenData>? PenDataChanged;
 
     public event Action<int, System.Drawing.Point>? SideButtonPressed;
-    public event Action<int>? SideButtonReleased;
     public event Action<string>? StatusChanged;
 
     public RawButtonReader(Window window)
@@ -173,7 +172,7 @@ public sealed class RawButtonReader : IDisposable
         return IntPtr.Zero;
     }
 
-    public void UpdatePenPoint(int x, int y)
+    private void UpdatePenPoint(int x, int y)
     {
         if (x == 0 && y == 0) return;
         var point = PenScreenMapper.Map(x, y, _layout.MaxX, _layout.MaxY);
@@ -204,12 +203,12 @@ public sealed class RawButtonReader : IDisposable
         if (button0 != _button0)
         {
             _button0 = button0;
-            if (button0 && LastPenPoint is { } point0) SideButtonPressed?.Invoke(0, point0); else if (!button0) SideButtonReleased?.Invoke(0);
+            if (button0 && LastPenPoint is { } point0) SideButtonPressed?.Invoke(0, point0);
         }
         if (button1 != _button1)
         {
             _button1 = button1;
-            if (button1 && LastPenPoint is { } point1) SideButtonPressed?.Invoke(1, point1); else if (!button1) SideButtonReleased?.Invoke(1);
+            if (button1 && LastPenPoint is { } point1) SideButtonPressed?.Invoke(1, point1);
         }
     }
 
@@ -246,6 +245,4 @@ public sealed class RawButtonReader : IDisposable
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetRawInputDeviceInfo(IntPtr device, uint command, StringBuilder? data, ref uint size);
-
-    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
 }

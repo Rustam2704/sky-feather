@@ -71,6 +71,6 @@ public static class GenericDigitizerProbe
 
     private static string SafeName(HidDevice device)
     {
-        try { return device.GetProductName(); } catch { return "Стилус"; }
+        try { return device.GetProductName(); } catch { return Localization.T("Stylus"); }
     }
 }
