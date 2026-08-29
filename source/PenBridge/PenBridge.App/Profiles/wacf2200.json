@@ -8,8 +8,8 @@
   "report": {
     "reportId": 20,
     "statusByteOffset": 1,
-    "button0Mask": 2,
-    "button1Mask": 8,
+    "button0Mask": 8,
+    "button1Mask": 2,
     "tipMask": 1,
     "xOffset": 2,
     "yOffset": 4,
