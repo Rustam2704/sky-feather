@@ -290,7 +290,6 @@ public partial class MainWindow : Window
     {
         PenDatabaseMenuItem.Content = Localization.T("PenDatabase");
         SyncMenuItem.Header = Localization.T("Sync");
-        SubtitleText.Text = Localization.T("Subtitle");
         StatusGroup.Header = Localization.T("Status");
         DetectedPensGroup.Header = Localization.T("DetectedPens");
         RefreshPensButton.Content = Localization.T("Refresh");
