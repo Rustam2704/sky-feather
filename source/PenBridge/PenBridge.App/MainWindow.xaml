@@ -1,0 +1,334 @@
+<Window x:Class="SkyFeather.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Sky Feather" Width="900" Height="760" Icon="Assets/sky-feather.ico"
+        FontFamily="Consolas" FontSize="13" Background="#0C0C0C" Foreground="#3A96DD">
+  <Window.Resources>
+    <!-- Command-prompt (cmd.exe / Campbell) palette: near-black ground, light
+         grey text, bright-blue accent, monospaced. -->
+    <Style TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#3A96DD"/>
+      <Setter Property="FontFamily" Value="Consolas"/>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="Foreground" Value="#3A96DD"/>
+      <Setter Property="FontFamily" Value="Consolas"/>
+    </Style>
+    <Style TargetType="GroupBox">
+      <Setter Property="Foreground" Value="#5FCCFF"/>
+      <Setter Property="BorderBrush" Value="#333333"/>
+      <Setter Property="FontFamily" Value="Consolas"/>
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="VerticalContentAlignment" Value="Stretch"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="GroupBox">
+            <Grid>
+              <Border BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                      CornerRadius="4" Margin="0,7,0,0">
+                <ContentPresenter ContentSource="Content" Margin="{TemplateBinding Padding}"
+                                  HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                  VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+              </Border>
+              <Border HorizontalAlignment="Center" VerticalAlignment="Top" Background="#0C0C0C" Padding="5,0">
+                <ContentPresenter ContentSource="Header" RecognizesAccessKey="True"/>
+              </Border>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="Foreground" Value="#3A96DD"/>
+      <Setter Property="Background" Value="#1E1E1E"/>
+      <Setter Property="BorderBrush" Value="#3A96DD"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="FontFamily" Value="Consolas"/>
+      <Setter Property="SnapsToDevicePixels" Value="True"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Chrome" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                    Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Chrome" Property="Background" Value="#00A5E6"/>
+                <Setter Property="Foreground" Value="#FFFFFF"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Chrome" Property="Background" Value="#33C5FF"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Foreground" Value="#3A5261"/>
+                <Setter TargetName="Chrome" Property="Background" Value="#161616"/>
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="#26343D"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="DarkScrollBar" TargetType="ScrollBar">
+      <Setter Property="Width" Value="9"/>
+      <Setter Property="Background" Value="#141414"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ScrollBar">
+            <Grid Background="{TemplateBinding Background}">
+              <Track x:Name="PART_Track" IsDirectionReversed="True" Focusable="False">
+                <Track.DecreaseRepeatButton>
+                  <RepeatButton Command="ScrollBar.PageUpCommand" Background="Transparent" Focusable="False">
+                    <RepeatButton.Template><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"/></ControlTemplate></RepeatButton.Template>
+                  </RepeatButton>
+                </Track.DecreaseRepeatButton>
+                <Track.Thumb>
+                  <Thumb Background="#2C6F94">
+                    <Thumb.Template><ControlTemplate TargetType="Thumb"><Border Background="{TemplateBinding Background}" CornerRadius="3" Margin="2,0"/></ControlTemplate></Thumb.Template>
+                  </Thumb>
+                </Track.Thumb>
+                <Track.IncreaseRepeatButton>
+                  <RepeatButton Command="ScrollBar.PageDownCommand" Background="Transparent" Focusable="False">
+                    <RepeatButton.Template><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"/></ControlTemplate></RepeatButton.Template>
+                  </RepeatButton>
+                </Track.IncreaseRepeatButton>
+              </Track>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="DarkContextMenu" TargetType="ContextMenu">
+      <Setter Property="Background" Value="#141414"/>
+      <Setter Property="Foreground" Value="#3A96DD"/>
+      <Setter Property="BorderBrush" Value="#333333"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="2"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ContextMenu">
+            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}">
+              <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="PressureModeToggleStyle" TargetType="ToggleButton">
+      <Setter Property="Width" Value="44"/>
+      <Setter Property="Height" Value="24"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ToggleButton">
+            <Border x:Name="Track" Background="#171717" BorderBrush="#555555" BorderThickness="1" CornerRadius="12">
+              <Grid Margin="2">
+                <Border x:Name="Thumb" Width="18" HorizontalAlignment="Left" Background="#777777" CornerRadius="9"/>
+              </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Track" Property="BorderBrush" Value="#00B7FF"/>
+                <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right"/>
+                <Setter TargetName="Thumb" Property="Background" Value="#00B7FF"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+
+  <DockPanel Background="#0C0C0C">
+    <Grid DockPanel.Dock="Top" Background="#141414">
+      <Button x:Name="PenDatabaseMenuItem" HorizontalAlignment="Left" Height="40" Padding="14,0"
+              Content="Pen database" Click="PenDatabaseButton_OnClick">
+        <Button.ContextMenu>
+          <ContextMenu Style="{StaticResource DarkContextMenu}" Placement="Custom"
+                       Opacity="0" RenderTransformOrigin="0.5,0">
+            <ContextMenu.RenderTransform><ScaleTransform ScaleY="0.97"/></ContextMenu.RenderTransform>
+            <ContextMenu.Triggers>
+              <EventTrigger RoutedEvent="ContextMenu.Opened">
+                <BeginStoryboard><Storyboard>
+                  <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.2"/>
+                  <DoubleAnimation Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleY)" From="0.97" To="1" Duration="0:0:0.2"/>
+                </Storyboard></BeginStoryboard>
+              </EventTrigger>
+            </ContextMenu.Triggers>
+            <ContextMenu.Resources>
+              <Style TargetType="MenuItem">
+                <Setter Property="Foreground" Value="#3A96DD"/>
+                <Setter Property="Background" Value="#141414"/>
+                <Setter Property="FontFamily" Value="Consolas"/>
+                <Setter Property="FontSize" Value="13"/>
+                <Setter Property="Padding" Value="14,7"/>
+                <Setter Property="Template">
+                  <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                      <Border x:Name="ItemBorder" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                        <ContentPresenter ContentSource="Header"/>
+                      </Border>
+                      <ControlTemplate.Triggers>
+                        <Trigger Property="IsHighlighted" Value="True">
+                          <Setter TargetName="ItemBorder" Property="Background" Value="#00B7FF"/>
+                          <Setter Property="Foreground" Value="#FFFFFF"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                          <Setter Property="Foreground" Value="#2C6F94"/>
+                          <Setter Property="Opacity" Value="0.75"/>
+                        </Trigger>
+                      </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                  </Setter.Value>
+                </Setter>
+              </Style>
+            </ContextMenu.Resources>
+            <MenuItem x:Name="SyncMenuItem" Header="Sync with OTD…" Click="Sync_OnClick"/>
+            <Separator IsHitTestVisible="False" Focusable="False" Margin="4,2">
+              <Separator.Template>
+                <ControlTemplate TargetType="Separator"><Border Height="1" Background="#333333"/></ControlTemplate>
+              </Separator.Template>
+            </Separator>
+            <MenuItem x:Name="SyncStatusItem" Header="Not synchronized" IsEnabled="False"/>
+          </ContextMenu>
+        </Button.ContextMenu>
+      </Button>
+      <Button x:Name="LanguageButton" HorizontalAlignment="Right" Width="40" Height="40" Padding="0"
+              Content="🌐" FontFamily="Segoe UI Emoji" FontSize="17" ToolTip="Language" Click="LanguageButton_OnClick">
+        <Button.ContextMenu>
+          <ContextMenu Style="{StaticResource DarkContextMenu}" Placement="Custom" Width="78"
+                       Opacity="0" RenderTransformOrigin="0.5,0">
+            <ContextMenu.RenderTransform><ScaleTransform ScaleY="0.97"/></ContextMenu.RenderTransform>
+            <ContextMenu.Triggers>
+              <EventTrigger RoutedEvent="ContextMenu.Opened">
+                <BeginStoryboard><Storyboard>
+                  <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.2"/>
+                  <DoubleAnimation Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleY)" From="0.97" To="1" Duration="0:0:0.2"/>
+                </Storyboard></BeginStoryboard>
+              </EventTrigger>
+            </ContextMenu.Triggers>
+            <ContextMenu.Resources>
+              <Style TargetType="MenuItem">
+                <Setter Property="Foreground" Value="#3A96DD"/>
+                <Setter Property="Background" Value="#141414"/>
+                <Setter Property="FontFamily" Value="Consolas"/>
+                <Setter Property="FontSize" Value="13"/>
+                <Setter Property="Padding" Value="18,7"/>
+                <Setter Property="Template">
+                  <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                      <Border x:Name="ItemBorder" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                        <ContentPresenter ContentSource="Header" HorizontalAlignment="Center"/>
+                      </Border>
+                      <ControlTemplate.Triggers>
+                        <Trigger Property="IsHighlighted" Value="True">
+                          <Setter TargetName="ItemBorder" Property="Background" Value="#00B7FF"/>
+                          <Setter Property="Foreground" Value="#FFFFFF"/>
+                        </Trigger>
+                      </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                  </Setter.Value>
+                </Setter>
+              </Style>
+            </ContextMenu.Resources>
+            <MenuItem Header="EN" Tag="EN" Click="Language_OnClick"/>
+            <MenuItem Header="UA" Tag="UA" Click="Language_OnClick"/>
+            <MenuItem Header="RU" Tag="RU" Click="Language_OnClick"/>
+          </ContextMenu>
+        </Button.ContextMenu>
+      </Button>
+    </Grid>
+    <Grid Margin="24">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <StackPanel>
+      <TextBlock Text="Pen Menu" FontSize="28" FontWeight="Bold" Foreground="#F2F2F2"/>
+      <TextBlock x:Name="SubtitleText" Text="Independent Lenovo WACF2200 controller — no Wacom runtime" Foreground="#2C6F94" Margin="0,3,0,18"/>
+      <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="5*"/><ColumnDefinition Width="7*"/></Grid.ColumnDefinitions>
+        <GroupBox x:Name="StatusGroup" Header="Status" Background="#141414" Padding="12">
+          <StackPanel VerticalAlignment="Center">
+            <TextBlock x:Name="DeviceStatus" Text="Searching for pen…" Foreground="#3B78FF" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="LiveStatus" Text="X —  Y —  Pressure —" Foreground="#2C6F94" Margin="0,4,0,0"/>
+          </StackPanel>
+        </GroupBox>
+        <GroupBox x:Name="DetectedPensGroup" Grid.Column="1" Header="Detected pens" Background="#141414" Padding="12" Margin="8,0,0,0">
+          <Grid>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <StackPanel>
+              <ScrollViewer Height="46" Margin="0,0,8,0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <ScrollViewer.Resources><Style TargetType="ScrollBar" BasedOn="{StaticResource DarkScrollBar}"/></ScrollViewer.Resources>
+                <StackPanel x:Name="PenList"/>
+              </ScrollViewer>
+            </StackPanel>
+            <Button x:Name="RefreshPensButton" Grid.Column="1" Content="Refresh" Padding="14,5" VerticalAlignment="Top" Click="RescanPens_OnClick"/>
+          </Grid>
+        </GroupBox>
+      </Grid>
+    </StackPanel>
+
+    <Grid Grid.Row="1">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="390"/><ColumnDefinition Width="430"/></Grid.ColumnDefinitions>
+      <StackPanel>
+
+    <GroupBox x:Name="PressureGroup" Header="Pressure" Margin="0,16,0,0" Padding="12">
+      <Grid>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
+          <ToggleButton x:Name="PressureModeToggle" Style="{StaticResource PressureModeToggleStyle}"
+                        Checked="PressureModeToggle_OnChanged" Unchecked="PressureModeToggle_OnChanged"/>
+          <TextBlock x:Name="PressureModeText" Text="Default" Margin="9,0,0,0" VerticalAlignment="Center" Foreground="#888888"/>
+        </StackPanel>
+        <Grid x:Name="PressureEditorPanel" Grid.Row="1" Margin="0,8,0,0">
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="88"/><ColumnDefinition Width="250"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+          <TextBlock x:Name="PressureDescription" Grid.ColumnSpan="3" Text="Curve: 0 — fast, 3 — linear, 6 — soft"/>
+          <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="8,10,0,0" HorizontalAlignment="Left">
+            <Slider x:Name="PressurePreset" Orientation="Vertical" Height="130" Minimum="0" Maximum="6" TickFrequency="1" IsSnapToTickEnabled="True" ValueChanged="PressurePreset_OnValueChanged"/>
+            <TextBlock x:Name="PressureValue" Text="3" FontSize="24" FontWeight="Bold" Foreground="#3B78FF" Margin="18,0,0,0" VerticalAlignment="Center"/>
+          </StackPanel>
+          <Canvas x:Name="PressureCurveSurface" Grid.Row="1" Grid.Column="1" Width="230" Height="92" Margin="0,10,0,0" VerticalAlignment="Center"/>
+        </Grid>
+      </Grid>
+    </GroupBox>
+
+    <GroupBox x:Name="SideButtonsGroup" Header="Side buttons" Margin="0,16,0,0" Padding="12">
+      <Grid>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <Button x:Name="LowerBindingButton" Padding="10,7" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Click="LowerBinding_OnClick">
+          <Button.ContentTemplate><DataTemplate><TextBlock Text="{Binding}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/></DataTemplate></Button.ContentTemplate>
+        </Button>
+        <Button x:Name="UpperBindingButton" Grid.Row="1" Padding="10,7" Margin="0,8,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Click="UpperBinding_OnClick">
+          <Button.ContentTemplate><DataTemplate><TextBlock Text="{Binding}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/></DataTemplate></Button.ContentTemplate>
+        </Button>
+      </Grid>
+    </GroupBox>
+
+    <GroupBox x:Name="StartupGroup" Header="Startup" Margin="0,16,0,0" Padding="12">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
+        <ToggleButton x:Name="AutoStartToggle" Style="{StaticResource PressureModeToggleStyle}"
+                      Checked="AutoStartToggle_OnChanged" Unchecked="AutoStartToggle_OnChanged"/>
+        <TextBlock x:Name="AutoStartText" Text="Off" Margin="9,0,0,0" VerticalAlignment="Center" Foreground="#888888"/>
+      </StackPanel>
+    </GroupBox>
+      </StackPanel>
+
+    <GroupBox x:Name="RadialEditorGroup" Grid.Column="1" Header="Radial Menu — click a sector to change its binding" Margin="12,16,0,0" Padding="10" MinHeight="410">
+      <Grid>
+        <Canvas x:Name="RadialEditorSurface" Width="378" Height="378" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </Grid>
+    </GroupBox>
+    </Grid>
+
+    <Grid Grid.Row="2" Margin="0,16,0,0">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="SaveButton" Content="Save" Padding="20,8" IsEnabled="False" Click="Save_OnClick"/>
+        <Button x:Name="HideButton" Content="Minimize" Padding="20,8" Margin="8,0,0,0" Click="Hide_OnClick"/>
+      </StackPanel>
+    </Grid>
+    </Grid>
+  </DockPanel>
+</Window>

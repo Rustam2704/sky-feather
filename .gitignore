@@ -1,0 +1,8 @@
+bin/
+obj/
+outputs/
+source/tools/
+source/upstream/OpenTabletDriver/
+source/vendor/
+source/current-state/
+*.user

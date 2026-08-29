@@ -1,0 +1,18 @@
+{
+  "name": "Lenovo WACF2200",
+  "pathKeyword": "WACF2200",
+  "buttonCount": 2,
+  "maxX": 30182,
+  "maxY": 18864,
+  "maxPressure": 4095,
+  "report": {
+    "reportId": 20,
+    "statusByteOffset": 1,
+    "button0Mask": 2,
+    "button1Mask": 8,
+    "tipMask": 1,
+    "xOffset": 2,
+    "yOffset": 4,
+    "pressureOffset": 6
+  }
+}
