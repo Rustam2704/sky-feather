@@ -8,10 +8,10 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw 'Run this migration script as Administrator.'
 }
 
-$penBridge = Join-Path $env:LOCALAPPDATA 'Programs\PenBridge\PenBridge.exe'
-if (-not (Test-Path -LiteralPath $penBridge)) { throw "PenBridge is not installed: $penBridge" }
+$skyFeather = Join-Path $env:LOCALAPPDATA 'Programs\SkyFeather\sky-feather.exe'
+if (-not (Test-Path -LiteralPath $skyFeather)) { throw "SkyFeather is not installed: $skyFeather" }
 
-$stateDirectory = Join-Path $env:LOCALAPPDATA ('PenBridge\migration-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$stateDirectory = Join-Path $env:LOCALAPPDATA ('SkyFeather\migration-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $stateDirectory -Force | Out-Null
 reg.exe export 'HKCU\Software\Wacom' (Join-Path $stateDirectory 'wacom-user.reg') /y | Out-Null
 Get-PnpDevice -PresentOnly | Where-Object InstanceId -Like '*WACF2200*' |
@@ -34,14 +34,14 @@ if ($PSCmdlet.ShouldProcess('Wacom runtime and Lenovo Pen Settings', 'Stop and r
         pnputil.exe /delete-driver $driver.Driver /uninstall /force
     }
 
-    $configPath = Join-Path $env:LOCALAPPDATA 'PenBridge\settings.json'
+    $configPath = Join-Path $env:LOCALAPPDATA 'SkyFeather\settings.json'
     if (Test-Path -LiteralPath $configPath) {
         $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
         $config.InjectionEnabled = $true
         $config | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $configPath -Encoding utf8
     }
-    Get-Process PenBridge -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Process -FilePath $penBridge
+    Get-Process SkyFeather -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Process -FilePath $skyFeather
     Write-Output "Migration backup: $stateDirectory"
     Write-Output 'Restart Windows to complete the driver switch to Microsoft hidi2c.'
 }

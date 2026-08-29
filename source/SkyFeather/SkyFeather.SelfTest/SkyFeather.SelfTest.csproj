@@ -4,5 +4,5 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
-  <ItemGroup><ProjectReference Include="..\PenBridge.App\PenBridge.App.csproj" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="..\SkyFeather.App\SkyFeather.App.csproj" /></ItemGroup>
 </Project>

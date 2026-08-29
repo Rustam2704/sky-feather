@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 
-namespace PenBridge.ButtonProbe;
+namespace SkyFeather.ButtonProbe;
 
 // Diagnostic only: shows what the WACF2200 side buttons actually emit.
 // Registers Raw Input for every top level collection the device exposes, and
@@ -17,7 +17,7 @@ internal static class Program
     private const uint RidevInputSink = 0x00000100;
 
     private static readonly string LogPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PenBridge", "logs", "buttonprobe.log");
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SkyFeather", "logs", "buttonprobe.log");
 
     private static ProbeForm _form;
     private static IntPtr _mouseHook, _keyboardHook;
@@ -189,7 +189,7 @@ internal static class Program
 
         public ProbeForm()
         {
-            Text = "PenBridge button probe — press the pen side buttons";
+            Text = "Sky Feather button probe — press the pen side buttons";
             Width = 900; Height = 600; TopMost = true;
             Controls.Add(_box);
         }

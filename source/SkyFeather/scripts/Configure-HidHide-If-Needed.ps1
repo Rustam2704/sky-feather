@@ -1,6 +1,6 @@
 [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
 param(
-    [string]$PenBridgePath = (Join-Path $env:LOCALAPPDATA 'Programs\PenBridge\PenBridge.exe'),
+    [string]$SkyFeatherPath = (Join-Path $env:LOCALAPPDATA 'Programs\SkyFeather\sky-feather.exe'),
     [string]$HidHideInstaller = (Join-Path $PSScriptRoot '..\..\third-party\HidHide\release\HidHide_1.5.230_x64.exe')
 )
 
@@ -24,7 +24,7 @@ if (-not (Test-Path -LiteralPath $cli)) {
     return
 }
 
-if ($PSCmdlet.ShouldProcess($physicalPen.InstanceId, 'Hide only the duplicate physical pen from ordinary apps and allow PenBridge')) {
-    & $cli --app-reg $PenBridgePath --dev-hide $physicalPen.InstanceId --cloak-on
+if ($PSCmdlet.ShouldProcess($physicalPen.InstanceId, 'Hide only the duplicate physical pen from ordinary apps and allow SkyFeather')) {
+    & $cli --app-reg $SkyFeatherPath --dev-hide $physicalPen.InstanceId --cloak-on
     Write-Output "Hidden duplicate collection: $($physicalPen.InstanceId)"
 }
