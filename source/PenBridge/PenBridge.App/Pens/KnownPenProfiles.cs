@@ -4,8 +4,8 @@ namespace SkyFeather.Pens;
 
 /// <summary>
 /// Our own hand-tuned pen profiles, taking priority over the OTD database. Each
-/// profile is a bundled JSON file under <c>Profiles/</c> (embedded resource), so
-/// adding a stylus is a new file, not a code change.
+/// profile is a JSON file in the <c>Profiles/</c> folder next to the exe, loaded
+/// from disk at runtime, so adding or tuning a stylus is a file edit — no rebuild.
 ///
 /// Integrated AES/I2C pens (like the WACF2200) are not enumerated with a normal
 /// VID/PID — their hardware id is a bare name — so profiles are matched by a
@@ -35,7 +35,7 @@ public static class KnownPenProfiles
         var caps = new Dictionary<string, PenCapabilities>(StringComparer.OrdinalIgnoreCase);
         var layouts = new Dictionary<string, PenReportLayout>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var profile in LoadBundledProfiles())
+        foreach (var profile in LoadProfiles())
         {
             caps[profile.PathKeyword] = new PenCapabilities(
                 profile.Name, profile.ButtonCount, profile.MaxX, profile.MaxY, profile.MaxPressure, PenProfileSource.Builtin);
@@ -52,24 +52,25 @@ public static class KnownPenProfiles
             ?? new PenReportLayout(0, 1, 0, 0, 0, 2, 4, 1, 1, -1, 0);
     }
 
-    private static IEnumerable<DeviceProfileDto> LoadBundledProfiles()
+    private static IEnumerable<DeviceProfileDto> LoadProfiles()
     {
         var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
-        var assembly = typeof(KnownPenProfiles).Assembly;
-        foreach (var name in assembly.GetManifestResourceNames())
+        var directory = AppPaths.ProfilesDirectory;
+        if (!Directory.Exists(directory))
         {
-            if (!name.Contains(".Profiles.", StringComparison.Ordinal) ||
-                !name.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) continue;
-
+            Log.Write("PROFILE", $"Profiles folder not found: {directory}");
+            yield break;
+        }
+        foreach (var file in Directory.EnumerateFiles(directory, "*.json"))
+        {
             DeviceProfileDto? dto = null;
             try
             {
-                using var stream = assembly.GetManifestResourceStream(name);
-                if (stream is not null) dto = JsonSerializer.Deserialize<DeviceProfileDto>(stream, options);
+                dto = JsonSerializer.Deserialize<DeviceProfileDto>(File.ReadAllText(file), options);
             }
             catch (Exception ex)
             {
-                Log.Write("PROFILE", $"Failed to load bundled profile {name}", ex);
+                Log.Write("PROFILE", $"Failed to load profile {file}", ex);
             }
             if (dto is not null) yield return dto;
         }

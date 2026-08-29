@@ -14,9 +14,9 @@ internal static class AppPaths
     public static string PensDirectory => Path.Combine(Root, "pens");
 
     /// <summary>
-    /// The previous app's settings file. Kept only so the radial-menu layout can
-    /// be migrated across the rename on first run; nothing else reads it.
+    /// Per-model pen profiles (pressure range, coordinate range, report layout),
+    /// shipped next to the exe. They are loaded from disk at runtime, so adding or
+    /// tuning a stylus is a JSON edit — no rebuild.
     /// </summary>
-    public static string LegacySettings => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PenBridge", "settings.json");
+    public static string ProfilesDirectory => Path.Combine(AppContext.BaseDirectory, "Profiles");
 }

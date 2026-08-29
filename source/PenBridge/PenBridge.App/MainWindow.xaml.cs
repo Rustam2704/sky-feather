@@ -74,8 +74,8 @@ public partial class MainWindow : Window
         // dispatcher, so the main UI thread is not involved in the menu at all.
         _rawButtons.PenTapped += point => _radialMenu.Tap(point);
         _rawButtons.PenMoved += point => _radialMenu.Hover(point);
-        _rawButtons.PenDataChanged += (x, y, pressure, maximum) =>
-            UpdateLiveStatus(x, y, pressure, maximum, null);
+        _rawButtons.PenDataChanged += data =>
+            UpdateLiveStatus(data.X, data.Y, data.Pressure, data.MaxPressure, null);
         _rawButtons.StatusChanged += text => Dispatcher.BeginInvoke(() => DeviceStatus.Text = text);
         _reader.Start();
         _rawButtons.Start();
@@ -214,12 +214,7 @@ public partial class MainWindow : Window
             Stroke = linearBrush,
             StrokeThickness = 1
         });
-        var gamma = preset switch
-        {
-            0 => 2.20, 1 => 1.60, 2 => 1.25,
-            4 => 0.80, 5 => 0.64, 6 => 0.50,
-            _ => 1.0
-        };
+        var gamma = Config.PressureGamma(preset);
         var curve = new Polyline
         {
             Stroke = selectedBrush,

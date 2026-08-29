@@ -59,7 +59,7 @@ internal static class Localization
         , ["ButtonsShort"] = L("btn.", "кн.", "кн.")
         , ["AutoStartEnabled"] = L("Autostart enabled", "Автозапуск увімкнено", "Автозапуск включён")
         , ["AutoStartDisabled"] = L("Autostart disabled", "Автозапуск вимкнено", "Автозапуск выключен")
-        , ["DbOfferTitle"] = L("Sky Feather — pen database", "Sky Feather — база пер", "Sky Feather — база перьев")
+        , ["DbOfferTitle"] = L("Sky Feather — feathers database", "Sky Feather — база пер", "Sky Feather — база перьев")
         , ["DbOfferBody"] = L("Download the OpenTabletDriver pen database? It adds support for other styluses and is updated rarely. You can do this later from the Pen database menu.", "Завантажити базу пер OpenTabletDriver? Вона додає підтримку інших стилусів і оновлюється рідко. Пізніше це можна зробити через меню «База пер».", "Скачать базу перьев OpenTabletDriver? Она добавляет поддержку других стилусов и обновляется редко. Позже это можно сделать через меню «База перьев».")
         , ["PenConnected"] = L("Pen connected", "Перо підключено", "Перо подключено")
         , ["PenReconnecting"] = L("Pen error; retrying", "Помилка пера; повтор", "Ошибка пера; повтор")

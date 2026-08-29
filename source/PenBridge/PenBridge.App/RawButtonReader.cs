@@ -6,20 +6,26 @@ using SkyFeather.Pens;
 
 namespace SkyFeather;
 
+/// <summary>One decoded digitizer sample: position in physical pixels, raw
+/// pressure and the layout's full-scale pressure. Used for the live readout.</summary>
+public readonly record struct PenData(int X, int Y, int Pressure, int MaxPressure);
+
 /// <summary>
-/// Receives the WACF2200 side-button reports (COL07) through Windows Raw Input.
+/// Reads the active pen's digitizer reports through Windows Raw Input and turns
+/// them into position, tip, side-button and live-data events. This is the single
+/// input path for the whole app; nothing opens the HID device directly.
 ///
-/// This is the primary button path, because COL07 is normally held open
-/// exclusively by the Windows pen service, which makes a direct HID open fail
-/// with a sharing violation. Raw Input is served by the HID class driver's own
-/// input queue, so it keeps working regardless of who owns the file handle.
+/// Raw Input is used rather than a direct HID open because the digitizer
+/// collection is normally held open exclusively by the Windows pen service, so a
+/// direct open fails with a sharing violation. Raw Input is served by the HID
+/// class driver's own input queue and keeps working regardless of who owns the
+/// file handle.
 ///
-/// The original version of this class registered usage page 0x01 / usage 0x02
-/// (GenericDesktop Mouse) and only accepted RIM_TYPEMOUSE messages. Raw Input
-/// routes devices by their *top level collection*, and COL07's top level
-/// collection is 0x00FF/0x0002 (vendor defined), so nothing was ever delivered
-/// and the side buttons appeared dead. Vendor collections arrive as
-/// RIM_TYPEHID carrying the raw report bytes, not as RAWMOUSE.
+/// Which device to accept and how to decode each report is not hard-coded: it is
+/// supplied per pen through <see cref="Configure"/> as a device-name match and a
+/// <see cref="PenReportLayout"/>. Registration is on the Digitizer/Pen usage
+/// (0x000D/0x0002); reports arrive as RIM_TYPEHID carrying the raw report bytes,
+/// which are parsed at the offsets and masks the layout describes.
 /// </summary>
 public sealed class RawButtonReader : IDisposable
 {
@@ -62,7 +68,7 @@ public sealed class RawButtonReader : IDisposable
 
     /// <summary>Pen moved while hovering, in physical screen pixels.</summary>
     public event Action<System.Drawing.Point>? PenMoved;
-    public event Action<int, int, int, int>? PenDataChanged;
+    public event Action<PenData>? PenDataChanged;
 
     public event Action<int, System.Drawing.Point>? SideButtonPressed;
     public event Action<int>? SideButtonReleased;
@@ -153,7 +159,7 @@ public sealed class RawButtonReader : IDisposable
                         ? (ushort)(Marshal.ReadByte(report, layout.PressureOffset) | Marshal.ReadByte(report, layout.PressureOffset + 1) << 8)
                         : 0;
                     UpdatePenPoint(x, y);
-                    PenDataChanged?.Invoke(x, y, pressure, layout.MaxPressure);
+                    PenDataChanged?.Invoke(new PenData(x, y, pressure, layout.MaxPressure));
                 }
                 UpdateButtons((bits & layout.Button0Mask) != 0, (bits & layout.Button1Mask) != 0);
                 UpdateTip((bits & layout.TipMask) != 0);

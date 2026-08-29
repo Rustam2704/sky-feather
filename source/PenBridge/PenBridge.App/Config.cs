@@ -36,36 +36,8 @@ public sealed class Config
         {
             Log.Write("CONFIG", "Invalid settings ignored; defaults loaded", ex);
         }
-        var config = TryMigrateFromPreviousApp() ?? new Config();
-        config.IsFreshInstall = true;
+        var config = new Config { IsFreshInstall = true };
         return config;
-    }
-
-    // First run after the rename: carry the radial-menu layout over from the old
-    // app's settings so the user does not lose their bindings. Only the radial
-    // menu and its centre are migrated; everything else starts fresh.
-    private static Config? TryMigrateFromPreviousApp()
-    {
-        try
-        {
-            if (!File.Exists(AppPaths.LegacySettings)) return null;
-            var legacy = JsonSerializer.Deserialize<Config>(File.ReadAllText(AppPaths.LegacySettings), JsonOptions);
-            if (legacy is null) return null;
-
-            var migrated = new Config
-            {
-                Radial = legacy.Radial.Count == 8 ? legacy.Radial : DefaultRadial(),
-                RadialCenter = legacy.RadialCenter
-            };
-            migrated.Save();
-            Log.Write("CONFIG", "Migrated radial-menu settings from the previous app");
-            return migrated;
-        }
-        catch (Exception ex)
-        {
-            Log.Write("CONFIG", "Radial-menu migration failed; defaults used", ex);
-            return null;
-        }
     }
 
     public void Save()
@@ -79,9 +51,14 @@ public sealed class Config
     public double TransformPressure(int raw, int maximum = 4095)
     {
         var x = Math.Clamp(raw / (double)maximum, 0, 1);
-        var gamma = PressurePreset switch { 0 => 2.20, 1 => 1.60, 2 => 1.25, 4 => 0.80, 5 => 0.64, 6 => 0.50, _ => 1.0 };
-        return Math.Pow(x, gamma);
+        return Math.Pow(x, PressureGamma(PressurePreset));
     }
+
+    /// <summary>Maps a pressure preset (0 = fast, 3 = linear, 6 = soft) to the
+    /// gamma exponent applied to the normalised pressure. Shared by the runtime
+    /// transform and the settings-window curve preview so they never drift apart.</summary>
+    public static double PressureGamma(int preset) =>
+        preset switch { 0 => 2.20, 1 => 1.60, 2 => 1.25, 4 => 0.80, 5 => 0.64, 6 => 0.50, _ => 1.0 };
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
 

@@ -4,7 +4,7 @@
   "buttonCount": 2,
   "maxX": 30182,
   "maxY": 18864,
-  "maxPressure": 4095,
+  "maxPressure": 2500,
   "report": {
     "reportId": 20,
     "statusByteOffset": 1,
