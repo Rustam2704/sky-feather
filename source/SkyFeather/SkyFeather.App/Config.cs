@@ -6,7 +6,6 @@ namespace SkyFeather;
 public sealed class Config
 {
     public int Version { get; set; } = 1;
-    public bool InjectionEnabled { get; set; }
     public bool AutoStartEnabled { get; set; } = true;
 
     /// <summary>True when no saved settings existed yet (fresh install or the

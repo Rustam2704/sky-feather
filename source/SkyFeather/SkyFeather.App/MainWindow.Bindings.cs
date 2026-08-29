@@ -31,7 +31,6 @@ public partial class MainWindow
     private void Save_OnClick(object sender, RoutedEventArgs e)
     {
         _config.PressurePreset = (int)PressurePreset.Value;
-        _config.InjectionEnabled = PressureModeToggle.IsChecked == true;
         _config.AutoStartEnabled = AutoStartToggle.IsChecked == true;
         try { AutoStartManager.SetEnabled(_config.AutoStartEnabled); }
         catch (Exception ex) { Log.Write("AUTOSTART", "Failed to apply autostart on save", ex); }

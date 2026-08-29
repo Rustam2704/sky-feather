@@ -1,9 +1,9 @@
 <Window x:Class="SkyFeather.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Sky Feather" Width="900" Height="760" Icon="Assets/sky-feather.ico"
-        WindowStyle="None" AllowsTransparency="True"
-        FontFamily="Consolas" FontSize="13" Background="#330C0C0C" Foreground="#3A96DD">
+        Title="Sky Feather" Width="900" Height="660" Icon="Assets/sky-feather.ico"
+        WindowStyle="None" AllowsTransparency="True" ResizeMode="CanResize" StateChanged="Window_OnStateChanged"
+        FontFamily="Consolas" FontSize="13" Background="#D90C0C0C" Foreground="#3A96DD">
   <Window.Resources>
     <!-- Command-prompt (cmd.exe / Campbell) palette: near-black ground, light
          grey text, bright-blue accent, monospaced. -->
@@ -220,7 +220,8 @@
           </ContextMenu>
         </Button.ContextMenu>
       </Button>
-      <Button x:Name="LanguageButton" HorizontalAlignment="Right" Width="40" Height="40" Padding="0"
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+      <Button x:Name="LanguageButton" Width="40" Height="40" Padding="0"
               Content="🌐" FontFamily="Segoe UI Emoji" FontSize="17" ToolTip="Language" Click="LanguageButton_OnClick">
         <Button.ContextMenu>
           <ContextMenu Style="{StaticResource DarkContextMenu}" Placement="Custom" Width="78"
@@ -264,6 +265,13 @@
           </ContextMenu>
         </Button.ContextMenu>
       </Button>
+      <Button x:Name="MinimizeWindowButton" Width="40" Height="40" Padding="0" Content="─"
+              FontFamily="Segoe UI Symbol" FontSize="14" ToolTip="Minimize" Click="MinimizeWindow_OnClick"/>
+      <Button x:Name="MaximizeWindowButton" Width="40" Height="40" Padding="0" Content="□"
+              FontFamily="Segoe UI Symbol" FontSize="15" ToolTip="Maximize" Click="MaximizeWindow_OnClick"/>
+      <Button x:Name="CloseWindowButton" Width="40" Height="40" Padding="0" Content="×"
+              FontFamily="Segoe UI Symbol" FontSize="18" ToolTip="Close" Click="CloseWindow_OnClick"/>
+      </StackPanel>
     </Grid>
     <Grid Margin="24">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -300,7 +308,7 @@
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
           <ToggleButton x:Name="PressureModeToggle" Style="{StaticResource PressureModeToggleStyle}"
-                        Checked="PressureModeToggle_OnChanged" Unchecked="PressureModeToggle_OnChanged"/>
+                        IsChecked="False" IsEnabled="False"/>
           <TextBlock x:Name="PressureModeText" Text="Default" Margin="9,0,0,0" VerticalAlignment="Center" Foreground="#888888"/>
         </StackPanel>
         <Grid x:Name="PressureEditorPanel" Grid.Row="1" Margin="0,8,0,0">

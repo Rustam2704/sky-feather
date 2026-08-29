@@ -81,8 +81,7 @@ public sealed class RawButtonReader : IDisposable
     /// pressure/coordinate ranges (e.g. to normalise injected pressure).</summary>
     public PenReportLayout ActiveLayout => _layout;
 
-    /// <summary>Raw-input device name of the accepted pen, used to hide that exact
-    /// device via HidHide when the pressure transform is engaged.</summary>
+    /// <summary>Raw-input device name of the accepted pen.</summary>
     public string? AcceptedDeviceName { get; private set; }
 
     public RawButtonReader(Window window)

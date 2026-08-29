@@ -16,11 +16,9 @@ public partial class MainWindow : Window
 {
     private readonly Config _config = Config.Load();
     private readonly RawButtonReader _rawButtons;
-    private SyntheticPen? _synthetic;
     private readonly System.Windows.Forms.NotifyIcon _tray;
     private readonly System.Drawing.Icon _trayIcon;
     private DateTime _lastUi = DateTime.MinValue;
-    private DateTime _lastInjectionError = DateTime.MinValue;
     private readonly RadialMenuHost _radialMenu;
     // Debounces each side button so one physical press fires once.
     private readonly DateTime[] _lastButtonFire = [DateTime.MinValue, DateTime.MinValue];
@@ -30,10 +28,6 @@ public partial class MainWindow : Window
     private bool _syncing;
     private DispatcherTimer? _rescanTimer;
     private bool _settingsReady;
-    // True while the pressure transform is actively engaged (Custom + HidHide cloak on).
-    private bool _pressureCustom;
-    // Guards the pressure toggle handler against re-entrancy when we revert it.
-    private bool _changingPressureMode;
 
     public MainWindow()
     {
@@ -64,23 +58,7 @@ public partial class MainWindow : Window
             Log.Write("CONFIG", "Initial settings save failed", ex);
         }
         PressurePreset.Value = _config.PressurePreset;
-        // Reconcile the saved Custom preference with the live driver state: engage
-        // the transform only if HidHide is actually present; if the driver was
-        // removed, fall back to Default so there is never a duplicate pointer.
-        _changingPressureMode = true;
-        if (_config.InjectionEnabled && HidHide.IsInstalled)
-        {
-            if (HidHide.Engage(HidHide.ToInstancePath(_rawButtons.AcceptedDeviceName)))
-            {
-                _pressureCustom = true;
-                PressureModeToggle.IsChecked = true;
-            }
-        }
-        else if (_config.InjectionEnabled)
-        {
-            _config.InjectionEnabled = false;
-        }
-        _changingPressureMode = false;
+        PressureModeToggle.IsChecked = false;
         UpdatePressureModeUi();
         AutoStartToggle.IsChecked = _config.AutoStartEnabled;
         UpdateAutoStartUi();
@@ -123,29 +101,12 @@ public partial class MainWindow : Window
     }
 
     // Full pen state from the universal Col05 reader: dismisses the menu when the
-    // pen leaves range and, while the pressure transform is engaged, injects one
-    // transformed pen. Injection runs only when Custom is active (the native pen
-    // is hidden by HidHide), so there is never a duplicate pointer.
+    // pen leaves range. Custom pressure injection is disabled because it creates
+    // a second system pen alongside the native digitizer.
     private void OnPen(PenSample sample)
     {
         if (_penInRange && !sample.InRange) _radialMenu.Close();
         _penInRange = sample.InRange;
-
-        if (!_pressureCustom) return;
-        try
-        {
-            var layout = _rawButtons.ActiveLayout;
-            var maxPressure = layout.MaxPressure > 0 ? layout.MaxPressure : 4095;
-            _synthetic ??= new SyntheticPen();
-            _synthetic.Inject(sample, _config.TransformPressure(sample.Pressure, maxPressure), layout.MaxX, layout.MaxY);
-        }
-        catch (Exception ex)
-        {
-            if ((DateTime.UtcNow - _lastInjectionError).TotalSeconds < 5) return;
-            _lastInjectionError = DateTime.UtcNow;
-            Log.Write("INJECTION", "Synthetic pen injection failed", ex);
-            Dispatcher.BeginInvoke(() => DeviceStatus.Text = "Injection: " + ex.Message);
-        }
     }
 
     private void UpdateLiveStatus(int x, int y, int pressure, int maximum, string? suffix)
@@ -180,9 +141,37 @@ public partial class MainWindow : Window
     }
 
     private const int WmDeviceChange = 0x0219;
+    private const int WmNcHitTest = 0x0084;
+    private const int HtLeft = 10, HtRight = 11, HtTop = 12, HtTopLeft = 13,
+        HtTopRight = 14, HtBottom = 15, HtBottomLeft = 16, HtBottomRight = 17;
 
     private IntPtr DeviceChangeHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (msg == WmNcHitTest && WindowState == WindowState.Normal)
+        {
+            var packed = lParam.ToInt64();
+            var screenPoint = new Point((short)(packed & 0xFFFF), (short)((packed >> 16) & 0xFFFF));
+            var point = PointFromScreen(screenPoint);
+            const double edge = 7;
+            var left = point.X >= 0 && point.X < edge;
+            var right = point.X <= ActualWidth && point.X > ActualWidth - edge;
+            var top = point.Y >= 0 && point.Y < edge;
+            var bottom = point.Y <= ActualHeight && point.Y > ActualHeight - edge;
+            var hit = top && left ? HtTopLeft
+                : top && right ? HtTopRight
+                : bottom && left ? HtBottomLeft
+                : bottom && right ? HtBottomRight
+                : left ? HtLeft
+                : right ? HtRight
+                : top ? HtTop
+                : bottom ? HtBottom
+                : 0;
+            if (hit != 0)
+            {
+                handled = true;
+                return new IntPtr(hit);
+            }
+        }
         if (msg == WmDeviceChange && _rescanTimer is not null)
         {
             // Coalesce the burst of messages a single plug/unplug produces.
@@ -201,6 +190,19 @@ public partial class MainWindow : Window
     private void TopBar_OnMouseDown(object sender, MouseButtonEventArgs e)
     {
         if (e.ChangedButton == MouseButton.Left) DragMove();
+    }
+
+    private void MinimizeWindow_OnClick(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+
+    private void MaximizeWindow_OnClick(object sender, RoutedEventArgs e) =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+
+    private void CloseWindow_OnClick(object sender, RoutedEventArgs e) => Close();
+
+    private void Window_OnStateChanged(object? sender, EventArgs e)
+    {
+        if (MaximizeWindowButton is not null)
+            MaximizeWindowButton.Content = WindowState == WindowState.Maximized ? "❐" : "□";
     }
     private void PressurePreset_OnValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
@@ -330,66 +332,6 @@ public partial class MainWindow : Window
         HideButton.Content = Localization.T("Minimize");
     }
 
-    // Custom engages the pressure transform, which needs HidHide to hide the native
-    // pen (otherwise the injected pen would be a second pointer). Turning Custom on
-    // checks for the driver, offers to install it if missing, and only stays on if
-    // cloaking actually engages; otherwise it snaps back to Default.
-    private async void PressureModeToggle_OnChanged(object sender, RoutedEventArgs e)
-    {
-        if (_changingPressureMode) return;
-
-        if (PressureModeToggle.IsChecked == true)
-        {
-            if (!await EnablePressureCustomAsync())
-            {
-                _changingPressureMode = true;
-                PressureModeToggle.IsChecked = false;
-                _changingPressureMode = false;
-            }
-        }
-        else
-        {
-            _pressureCustom = false;
-            HidHide.Disengage();
-        }
-        UpdatePressureModeUi();
-        MarkDirty();
-    }
-
-    // Returns true only when the transform is actually engaged (HidHide cloaking on
-    // with the native pen hidden). Offers to install HidHide when it is absent.
-    private async Task<bool> EnablePressureCustomAsync()
-    {
-        if (!HidHide.IsInstalled)
-        {
-            var answer = MessageBox.Show(this, Localization.T("HidHideNeededBody"),
-                Localization.T("HidHideNeededTitle"), MessageBoxButton.YesNo, MessageBoxImage.Question);
-            if (answer != MessageBoxResult.Yes) return false;
-
-            DeviceStatus.Text = Localization.T("HidHideDownloading");
-            var progress = new Progress<string>(text => DeviceStatus.Text = text);
-            var installed = await HidHide.DownloadAndInstallAsync(progress, CancellationToken.None);
-            if (!installed || !HidHide.IsInstalled)
-            {
-                DeviceStatus.Text = Localization.T("HidHideMissing");
-                MessageBox.Show(this, Localization.T("HidHideMissing"),
-                    Localization.T("HidHideNeededTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
-                return false;
-            }
-            MessageBox.Show(this, Localization.T("HidHideInstalled"),
-                Localization.T("HidHideNeededTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
-        }
-
-        var instancePath = HidHide.ToInstancePath(_rawButtons.AcceptedDeviceName);
-        if (!HidHide.Engage(instancePath))
-        {
-            DeviceStatus.Text = Localization.T("HidHideMissing");
-            return false;
-        }
-        _pressureCustom = true;
-        return true;
-    }
-
     private void UpdatePressureModeUi()
     {
         if (PressureEditorPanel is null) return;
@@ -426,8 +368,7 @@ public partial class MainWindow : Window
     protected override void OnClosing(CancelEventArgs e) { e.Cancel = true; Hide(); }
     private void CloseApplication()
     {
-        HidHide.Disengage(); // restore the native pen for other apps after we exit
-        _rawButtons.Dispose(); _radialMenu.Dispose(); _synthetic?.Dispose(); _tray.Visible = false; _tray.Dispose();
+        _rawButtons.Dispose(); _radialMenu.Dispose(); _tray.Visible = false; _tray.Dispose();
         System.Windows.Application.Current.Shutdown();
     }
 }
