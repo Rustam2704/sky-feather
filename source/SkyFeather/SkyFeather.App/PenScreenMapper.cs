@@ -6,17 +6,19 @@ namespace SkyFeather;
 /// Maps a raw digitizer coordinate (0..maxX, 0..maxY in the panel's fixed
 /// physical frame) to a virtual-desktop pixel.
 ///
-/// The mapping is taken from Windows, not hand-computed: <see cref="Resolve"/>
-/// asks the pointer-device API which monitor the pen is bound to
-/// (<c>displayRect</c>) and how that display is currently rotated
-/// (<c>displayOrientation</c>). That is what keeps the pen correct when the
-/// screen is rotated, when an external (non-touch) monitor is the primary, or
-/// when the display is scaled — Windows recomputes those values, so we never
-/// hard-code an orientation. The result is cached and rebuilt on demand via
-/// <see cref="Invalidate"/> (called on WM_DISPLAYCHANGE / WM_POINTERDEVICECHANGE).
+/// The mapping is taken from Windows, not hand-computed. <see cref="Resolve"/>
+/// asks the pointer-device API (<c>GetPointerDevices</c>) which monitor the pen
+/// is bound to and how that display is currently rotated
+/// (<c>displayOrientation</c>, a DISPLAYCONFIG_ROTATION value). The monitor's
+/// on-screen rectangle comes from <c>GetMonitorInfo</c> — that gives both its
+/// position on the virtual desktop (so a non-primary touchscreen maps correctly)
+/// and its current, already-rotated size. That is what keeps the pen correct
+/// under screen rotation, multiple monitors and display scaling: we never
+/// hard-code an orientation, we read Windows' current mapping.
 ///
-/// If the pointer-device API yields nothing (no digitizer enumerated), it falls
-/// back to a plain stretch onto the primary screen so the app still works.
+/// The result is cached and rebuilt via <see cref="Invalidate"/> (called on
+/// WM_DISPLAYCHANGE / WM_POINTERDEVICECHANGE). If no pointer device is exposed it
+/// falls back to a plain stretch onto the primary screen so the app still works.
 /// </summary>
 internal static class PenScreenMapper
 {
@@ -67,16 +69,22 @@ internal static class PenScreenMapper
             var chosen = Pick(devices, PointerDeviceType.IntegratedPen, PointerDeviceType.ExternalPen)
                       ?? Pick(devices, PointerDeviceType.Touch)
                       ?? (devices.Length > 0 ? devices[0] : (PointerDeviceInfo?)null);
-            if (chosen is not { } device) return null;
+            if (chosen is not { } device || device.Monitor == IntPtr.Zero) return null;
 
-            if (!GetPointerDeviceRects(device.Device, out _, out var displayRect)) return null;
-            var width = displayRect.Right - displayRect.Left;
-            var height = displayRect.Bottom - displayRect.Top;
+            // rcMonitor is the display's rectangle on the virtual desktop in
+            // physical pixels: its Left/Top place a non-primary touchscreen
+            // correctly, and its width/height are the current (already-rotated)
+            // size. (displayRect from GetPointerDeviceRects gives only the
+            // resolution with a 0,0 origin, so it cannot place a second monitor.)
+            var info = new MonitorInfo { CbSize = Marshal.SizeOf<MonitorInfo>() };
+            if (!GetMonitorInfo(device.Monitor, ref info)) return null;
+            var r = info.RcMonitor;
+            var width = r.Right - r.Left;
+            var height = r.Bottom - r.Top;
             if (width <= 0 || height <= 0) return null;
 
-            var mapping = new PenMapping(displayRect.Left, displayRect.Top, width, height, device.DisplayOrientation);
-            Log.Write("PEN-MAP", $"display={displayRect.Left},{displayRect.Top} {width}x{height} orientation={device.DisplayOrientation}");
-            return mapping;
+            Log.Write("PEN-MAP", $"monitor=({r.Left},{r.Top} {width}x{height}) orientation={device.DisplayOrientation} type={device.PointerDeviceType}");
+            return new PenMapping(r.Left, r.Top, width, height, device.DisplayOrientation);
         }
         catch (Exception ex)
         {
@@ -93,7 +101,7 @@ internal static class PenScreenMapper
         return null;
     }
 
-    // One resolved digitizer-to-display mapping: the target rectangle in
+    // One resolved digitizer-to-display mapping: the target monitor rectangle in
     // virtual-desktop pixels plus the display's current rotation.
     private sealed record PenMapping(int Left, int Top, int Width, int Height, uint Orientation)
     {
@@ -102,13 +110,16 @@ internal static class PenScreenMapper
             var nx = Math.Clamp(x / maxX, 0, 1);
             var ny = Math.Clamp(y / maxY, 0, 1);
             // Rotate the normalised point from the panel's fixed frame into the
-            // display's current frame. Orientation is DMDO_* (0/1/2/3).
+            // display's current frame. Orientation is a DISPLAYCONFIG_ROTATION
+            // value describing the display's *clockwise* rotation: 1 = identity,
+            // 2 = 90°, 3 = 180°, 4 = 270°. The formulas are the inverse image
+            // rotation (derived from the definition, not tuned to a device).
             var (u, v) = Orientation switch
             {
-                1 => (ny, 1 - nx),     // 90°
-                2 => (1 - nx, 1 - ny), // 180°
-                3 => (1 - ny, nx),     // 270°
-                _ => (nx, ny)          // 0°
+                2 => (ny, 1 - nx),     // 90° clockwise
+                3 => (1 - nx, 1 - ny), // 180°
+                4 => (1 - ny, nx),     // 270° clockwise
+                _ => (nx, ny)          // 1 = identity (and 0 = touch injection)
             };
             return new System.Drawing.Point(
                 Left + (int)Math.Round(u * (Width - 1)),
@@ -133,15 +144,19 @@ internal static class PenScreenMapper
         public IntPtr Monitor;
         public uint StartingCursorId;
         public ushort MaxActiveContacts;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string ProductString;
+        // WCHAR productString[POINTER_DEVICE_PRODUCT_STRING_MAX]; the constant is 520.
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 520)] public string ProductString;
     }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int Left, Top, Right, Bottom; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo { public int CbSize; public Rect RcMonitor; public Rect RcWork; public uint DwFlags; }
+
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetPointerDevices(ref uint deviceCount, [Out] PointerDeviceInfo[]? pointerDevices);
 
     [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool GetPointerDeviceRects(IntPtr device, out Rect pointerDeviceRect, out Rect displayRect);
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfo lpmi);
 }
