@@ -129,18 +129,19 @@ public partial class MainWindow : Window
         else _ = Task.Run(() => ActionExecutor.Execute(binding.Kind, binding.Value));
     }
 
-    // Paint the native title bar dark to match the window (WPF does not style the
-    // caption itself). DWMWA_USE_IMMERSIVE_DARK_MODE = 20 on Windows 10 20H1+/11.
+    // The window is borderless (WindowStyle=None), so there is no native caption
+    // to theme. This installs the message hook that handles edge-resize hit
+    // testing and device / display-change notifications.
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
         var hwnd = new WindowInteropHelper(this).Handle;
-        int on = 1;
-        DwmSetWindowAttribute(hwnd, 20, ref on, sizeof(int));
         HwndSource.FromHwnd(hwnd)?.AddHook(DeviceChangeHook);
     }
 
     private const int WmDeviceChange = 0x0219;
+    private const int WmDisplayChange = 0x007E;
+    private const int WmPointerDeviceChange = 0x0238;
     private const int WmNcHitTest = 0x0084;
     private const int HtLeft = 10, HtRight = 11, HtTop = 12, HtTopLeft = 13,
         HtTopRight = 14, HtBottom = 15, HtBottomLeft = 16, HtBottomRight = 17;
@@ -178,11 +179,12 @@ public partial class MainWindow : Window
             _rescanTimer.Stop();
             _rescanTimer.Start();
         }
+        // Rotation, resolution and monitor changes move where the pen maps on
+        // screen; drop the cached mapping so it is re-read from Windows.
+        if (msg is WmDisplayChange or WmPointerDeviceChange) PenScreenMapper.Invalidate();
         return IntPtr.Zero;
     }
 
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
     private void ShowSettings() { Show(); WindowState = WindowState.Normal; Activate(); }
 

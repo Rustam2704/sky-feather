@@ -56,10 +56,11 @@ public sealed class RawButtonReader : IDisposable
     private int _movedX = int.MinValue, _movedY = int.MinValue;
 
     /// <summary>
-    /// Where the pen actually is, in physical screen pixels. The system cursor
-    /// does not follow the pen while it hovers — it stays wherever it last
-    /// landed — so the menu must be placed from the report, not from
-    /// Cursor.Position.
+    /// The pen's latest position in physical screen pixels. It is taken from the
+    /// raw report (delivered globally via an input sink), not from the OS pointer
+    /// messages, because the menu must open at the pen even while the pen hovers
+    /// over another application — where WM_POINTER would be delivered to that
+    /// application, not to us.
     /// </summary>
     public System.Drawing.Point? LastPenPoint { get; private set; }
 

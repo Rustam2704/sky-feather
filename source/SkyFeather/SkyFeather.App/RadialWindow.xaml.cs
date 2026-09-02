@@ -106,9 +106,10 @@ public partial class RadialWindow : Window
         var centerY = Math.Clamp(p.Y, working.Top + radiusY, working.Bottom - radiusY);
         var x = centerX - pixelWidth / 2;
         var y = centerY - pixelHeight / 2;
-        Show();
-        // Raise above the Start menu / taskbar flyouts without taking focus.
+        // Put the hidden HWND at its final coordinates before making it visible,
+        // so no frame can be rendered at the previous/off-screen position.
         SetWindowPos(hwnd, HwndTopmost, x, y, 0, 0, SwpNoSize | SwpNoActivate);
+        Show();
         _armed = true;
         InstallDismissHooks();
     }
