@@ -32,24 +32,6 @@ internal static class UpdateService
 
     private const string RepositoryUrl = "https://github.com/Rustam2704/sky-feather";
 
-    /// <summary>
-    /// Velopack's startup bookkeeping. Must run before any window exists: on the
-    /// first launch after an install or update it may handle the event and exit
-    /// the process outright.
-    /// </summary>
-    public static void RunStartupHooks()
-    {
-        try
-        {
-            VelopackApp.Build().Run();
-        }
-        catch (Exception ex)
-        {
-            // Never let update plumbing stop the app from starting.
-            Log.Write("UPDATE", "Velopack startup hooks failed", ex);
-        }
-    }
-
     public static string CurrentVersion =>
         typeof(UpdateService).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
 

@@ -6,3 +6,6 @@ source/upstream/OpenTabletDriver/
 source/vendor/
 source/current-state/
 *.user
+
+# Локальные артефакты упаковки релизов (vpk)
+build/
