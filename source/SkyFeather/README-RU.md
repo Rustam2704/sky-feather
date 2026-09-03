@@ -1,13 +1,23 @@
-# Исходники SkyFeather
+# Исходники Sky Feather
 
-Основное WPF-приложение находится в `SkyFeather.App`. Оно напрямую читает HID-коллекции Lenovo WACF2200 и не обращается к службе Wacom.
+Основное WPF-приложение находится в `SkyFeather.App`. Оно читает перо через
+Windows Raw Input (коллекция Digitizer/Pen), разбирая отчёты по профилю
+конкретной модели, и не обращается к службе Wacom. Профили лежат JSON-файлами в
+папке `Profiles` рядом с exe и подхватываются на лету — поддержка нового пера
+добавляется новым файлом, без пересборки.
 
 Сборка выполняется локальным .NET SDK из `source\tools\dotnet-sdk`:
 
 ```powershell
-dotnet publish .\SkyFeather.App\SkyFeather.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ..\..\outputs\SkyFeather
+dotnet publish .\SkyFeather.App\SkyFeather.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ..\..\outputs\sky-feather
 ```
 
-`SkyFeather.Probe` содержит диагностический HID-пробник. `SkyFeather.SelfTest` содержит автономную проверку преобразования давления и Synthetic Pen API.
+Вспомогательные проекты (в сборку приложения не входят): `SkyFeather.Probe` и
+`SkyFeather.ButtonProbe` — диагностические HID-пробники. `SkyFeather.SelfTest`
+проверял Synthetic Pen API; этот API удалён вместе с инъекцией давления, поэтому
+проект сейчас не компилируется и оставлен как есть до возможного возврата к
+редактированию нажатия.
 
-Миграция не полагается на номера `oemNN.inf`: `Migrate-From-Wacom.ps1` находит все установленные пакеты с издателем Wacom и удаляет их. `Restore-Wacom.ps1` устанавливает обратно все INF из `source\vendor\wacom-drivers-all`.
+Миграция не полагается на номера `oemNN.inf`: `Migrate-From-Wacom.ps1` находит все
+установленные пакеты с издателем Wacom и удаляет их. `Restore-Wacom.ps1`
+устанавливает обратно все INF из `source\vendor\wacom-drivers-all`.

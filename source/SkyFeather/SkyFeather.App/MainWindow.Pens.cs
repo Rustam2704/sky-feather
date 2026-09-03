@@ -1,31 +1,34 @@
-using System.ComponentModel;
-using System.Threading;
-using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Shapes;
 using SkyFeather.Pens;
 
 namespace SkyFeather;
 
 public partial class MainWindow
 {
-    private void RescanPens_OnClick(object sender, RoutedEventArgs e)
+    private void RescanPens_OnClick(object sender, RoutedEventArgs e) => RescanAll();
+
+    /// <summary>
+    /// One full rescan of the connected pens. A single resolver is shared by all
+    /// three steps so the machine's HID devices are enumerated once, not once per
+    /// step.
+    /// </summary>
+    private void RescanAll()
     {
-        RefreshPenList();
-        ApplyCapabilities();
-        ConfigureActivePen();
+        var resolver = new PenProfileResolver(_otdIndex);
+        RefreshPenList(resolver);
+        ApplyCapabilities(resolver);
+        ConfigureActivePen(resolver);
     }
 
     // Binds the button reader to the active pen's device + report layout, so the
     // capture follows the pen in use instead of a single hard-coded device.
-    private void ConfigureActivePen()
+    private void ConfigureActivePen(PenProfileResolver resolver)
     {
         try
         {
-            var binding = new PenProfileResolver(_otdIndex).ResolveActiveInput();
+            var binding = resolver.ResolveActiveInput();
             if (binding is not null)
                 _rawButtons.Configure(
                     name => name.Contains(binding.DeviceKeyword, StringComparison.OrdinalIgnoreCase),
@@ -39,11 +42,10 @@ public partial class MainWindow
 
     // Rebuilds the "detected pens" list. The active pen (the one Pen Menu will
     // use) is marked; the rest are just shown.
-    private void RefreshPenList()
+    private void RefreshPenList(PenProfileResolver resolver)
     {
         try
         {
-            var resolver = new PenProfileResolver(_otdIndex);
             var pens = resolver.ScanConnected();
             var active = resolver.ResolveConnected();
             PenList.Children.Clear();
@@ -83,11 +85,11 @@ public partial class MainWindow
     // Resolve the connected pen and grey out the binding fields it cannot use
     // (e.g. a one-button pen has no upper binding). WACF2200 resolves to two
     // buttons, so its UI is unchanged.
-    private void ApplyCapabilities()
+    private void ApplyCapabilities(PenProfileResolver resolver)
     {
         try
         {
-            var caps = new PenProfileResolver(_otdIndex).ResolveConnected();
+            var caps = resolver.ResolveConnected();
             LowerBindingButton.IsEnabled = caps.ButtonCount >= 1;
             UpperBindingButton.IsEnabled = caps.ButtonCount >= 2;
             Log.Write("PEN", $"Capabilities: {caps.Name} buttons={caps.ButtonCount} src={caps.Source}");
@@ -120,7 +122,7 @@ public partial class MainWindow
             var progress = new Progress<string>(text => DeviceStatus.Text = text);
             _otdIndex = await _otdSync.SyncAsync(progress, CancellationToken.None);
             UpdateSyncStatus();
-            ApplyCapabilities();
+            ApplyCapabilities(new PenProfileResolver(_otdIndex));
         }
         catch (Exception ex)
         {

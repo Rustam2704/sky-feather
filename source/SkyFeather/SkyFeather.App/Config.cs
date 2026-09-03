@@ -8,8 +8,8 @@ public sealed class Config
     public int Version { get; set; } = 1;
     public bool AutoStartEnabled { get; set; } = true;
 
-    /// <summary>True when no saved settings existed yet (fresh install or the
-    /// first run after the rename). Used to apply on-by-default preferences once.</summary>
+    /// <summary>True when no saved settings existed yet, i.e. the first run after
+    /// a fresh install. Used to apply on-by-default preferences exactly once.</summary>
     [JsonIgnore] public bool IsFreshInstall { get; set; }
     public string Language { get; set; } = "EN";
     public int PressurePreset { get; set; } = 3;

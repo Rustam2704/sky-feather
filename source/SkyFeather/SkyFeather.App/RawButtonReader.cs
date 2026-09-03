@@ -71,19 +71,12 @@ public sealed class RawButtonReader : IDisposable
     public event Action<System.Drawing.Point>? PenMoved;
     public event Action<PenData>? PenDataChanged;
 
-    /// <summary>Full decoded pen state for the optional pressure injection — fed
-    /// from the same live Col05 stream as everything else, not a separate device.</summary>
+    /// <summary>The full decoded pen state from the same Col05 stream. Used to
+    /// dismiss the radial menu when the pen leaves range.</summary>
     public event Action<PenSample>? PenChanged;
 
     public event Action<int, System.Drawing.Point>? SideButtonPressed;
     public event Action<string>? StatusChanged;
-
-    /// <summary>The report layout in force, so consumers can read the active pen's
-    /// pressure/coordinate ranges (e.g. to normalise injected pressure).</summary>
-    public PenReportLayout ActiveLayout => _layout;
-
-    /// <summary>Raw-input device name of the accepted pen.</summary>
-    public string? AcceptedDeviceName { get; private set; }
 
     public RawButtonReader(Window window)
     {
@@ -240,7 +233,6 @@ public sealed class RawButtonReader : IDisposable
         result = GetRawInputDeviceInfo(device, RidiDeviceName, name, ref length) != uint.MaxValue &&
                  _deviceMatch(name.ToString());
         _deviceCache[device] = result;
-        if (result) AcceptedDeviceName = name.ToString();
         Log.Write("RAW-PEN", $"Raw input device {(result ? "accepted" : "ignored")}: {name}");
         return result;
     }

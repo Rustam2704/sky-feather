@@ -71,10 +71,9 @@ public partial class MainWindow : Window
         _rawButtons.PenTapped += point => _radialMenu.Tap(point);
         _rawButtons.PenMoved += point => _radialMenu.Hover(point);
         _rawButtons.PenDataChanged += data =>
-            UpdateLiveStatus(data.X, data.Y, data.Pressure, data.MaxPressure, null);
+            UpdateLiveStatus(data.X, data.Y, data.Pressure, data.MaxPressure);
         _rawButtons.StatusChanged += text => Dispatcher.BeginInvoke(() => DeviceStatus.Text = text);
         _rawButtons.Start();
-        ConfigureActivePen();
 
         _trayIcon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!)
             ?? System.Drawing.SystemIcons.Application;
@@ -91,11 +90,10 @@ public partial class MainWindow : Window
         _tray.ContextMenuStrip = menu;
 
         UpdateSyncStatus();
-        ApplyCapabilities();
-        RefreshPenList();
+        RescanAll();
         // Debounced re-scan when devices are plugged/unplugged.
         _rescanTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(800) };
-        _rescanTimer.Tick += (_, _) => { _rescanTimer!.Stop(); RefreshPenList(); ApplyCapabilities(); ConfigureActivePen(); };
+        _rescanTimer.Tick += (_, _) => { _rescanTimer!.Stop(); RescanAll(); };
         Loaded += OnLoaded;
         _settingsReady = true;
     }
@@ -109,17 +107,18 @@ public partial class MainWindow : Window
         _penInRange = sample.InRange;
     }
 
-    private void UpdateLiveStatus(int x, int y, int pressure, int maximum, string? suffix)
+    private void UpdateLiveStatus(int x, int y, int pressure, int maximum)
     {
         if ((DateTime.UtcNow - _lastUi).TotalMilliseconds <= 80) return;
         _lastUi = DateTime.UtcNow;
         var pressureText = maximum > 0 ? $"{pressure}/{maximum}" : pressure.ToString();
         Dispatcher.BeginInvoke(() =>
-            LiveStatus.Text = $"X {x}  Y {y}  {Localization.T("PressureLive")} {pressureText}{suffix}");
+            LiveStatus.Text = $"X {x}  Y {y}  {Localization.T("PressureLive")} {pressureText}");
     }
 
     private void OnSideButton(int hardwareButton, System.Drawing.Point penPoint)
     {
+        if (hardwareButton < 0 || hardwareButton >= _lastButtonFire.Length) return;
         var now = DateTime.UtcNow;
         if ((now - _lastButtonFire[hardwareButton]).TotalMilliseconds < 300) return;
         _lastButtonFire[hardwareButton] = now;
@@ -282,7 +281,7 @@ public partial class MainWindow : Window
         _config.Save();
         ApplyLocalization();
         RefreshBindingUi();
-        RefreshPenList();
+        RefreshPenList(new PenProfileResolver(_otdIndex));
         UpdateSyncStatus();
         DrawPressureCurve((int)PressurePreset.Value);
     }
@@ -332,6 +331,9 @@ public partial class MainWindow : Window
         UpdateAutoStartUi();
         SaveButton.Content = Localization.T("Save");
         HideButton.Content = Localization.T("Minimize");
+        MinimizeWindowButton.ToolTip = Localization.T("Minimize");
+        MaximizeWindowButton.ToolTip = Localization.T("Maximize");
+        CloseWindowButton.ToolTip = Localization.T("Close");
     }
 
     private void UpdatePressureModeUi()

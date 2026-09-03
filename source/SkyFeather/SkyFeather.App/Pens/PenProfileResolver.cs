@@ -11,8 +11,17 @@ namespace SkyFeather.Pens;
 public sealed class PenProfileResolver
 {
     private readonly OtdProfileIndex _otd;
+    private IReadOnlyList<HidDevice>? _devices;
 
     public PenProfileResolver(OtdProfileIndex otd) => _otd = otd;
+
+    /// <summary>
+    /// The HID devices, enumerated once per resolver instance. A single rescan
+    /// asks this resolver for the pen list, the active capabilities and the input
+    /// binding, so all three read the same snapshot instead of walking every HID
+    /// device on the machine three times over.
+    /// </summary>
+    private IReadOnlyList<HidDevice> Devices => _devices ??= DeviceList.Local.GetHidDevices().ToList();
 
     public PenCapabilities Resolve(int vendorId, int productId, string? deviceName = null)
     {
@@ -34,7 +43,7 @@ public sealed class PenProfileResolver
     public PenCapabilities ResolveConnected()
     {
         HidDevice? fallback = null;
-        foreach (var device in DeviceList.Local.GetHidDevices())
+        foreach (var device in Devices)
         {
             // Path-keyword profiles first: integrated AES/I2C pens (WACF2200) have
             // no normal VID/PID, so they are recognised by their device path.
@@ -70,7 +79,7 @@ public sealed class PenProfileResolver
     public IReadOnlyList<PenCapabilities> ScanConnected()
     {
         var found = new Dictionary<string, PenCapabilities>(StringComparer.OrdinalIgnoreCase);
-        foreach (var device in DeviceList.Local.GetHidDevices())
+        foreach (var device in Devices)
         {
             var path = SafePath(device);
 
@@ -110,7 +119,7 @@ public sealed class PenProfileResolver
     /// </summary>
     public PenInputBinding? ResolveActiveInput()
     {
-        foreach (var device in DeviceList.Local.GetHidDevices())
+        foreach (var device in Devices)
         {
             var path = SafePath(device);
             foreach (var (keyword, layout) in KnownPenProfiles.LayoutByPathKeyword)
