@@ -3,6 +3,18 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- The referenced application is a WPF/WinForms assembly; these are needed
+         to resolve its public API surface, not because the test shows any UI. -->
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="..\SkyFeather.App\SkyFeather.App.csproj" /></ItemGroup>
+  <!-- Pen profiles are read from a Profiles folder next to the executable, so
+       copy the application's profiles here to make the profile checks real. -->
+  <ItemGroup>
+    <Content Include="..\SkyFeather.App\Profiles\*.json" Link="Profiles\%(Filename)%(Extension)">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
 </Project>
