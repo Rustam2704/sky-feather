@@ -357,6 +357,8 @@
     </Grid>
 
     <Grid Grid.Row="2" Margin="0,16,0,0">
+      <TextBlock x:Name="VersionText" HorizontalAlignment="Left" VerticalAlignment="Center"
+                 Foreground="#2C6F94"/>
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
         <Button x:Name="SaveButton" Content="Save" Padding="20,8" IsEnabled="False" Click="Save_OnClick"/>
         <Button x:Name="HideButton" Content="Minimize" Padding="20,8" Margin="8,0,0,0" Click="Hide_OnClick"/>

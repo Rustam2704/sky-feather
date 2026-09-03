@@ -63,6 +63,7 @@ public partial class MainWindow : Window
         AutoStartToggle.IsChecked = _config.AutoStartEnabled;
         UpdateAutoStartUi();
         RefreshBindingUi();
+        VersionText.Text = $"v{UpdateService.CurrentVersion}";
 
         _rawButtons.PenChanged += OnPen;
         _rawButtons.SideButtonPressed += OnSideButton;
