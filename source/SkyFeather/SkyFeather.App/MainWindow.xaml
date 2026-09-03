@@ -168,7 +168,8 @@
 
   <DockPanel Background="Transparent">
     <Grid DockPanel.Dock="Top" Background="#141414" MouseLeftButtonDown="TopBar_OnMouseDown">
-      <Button x:Name="PenDatabaseMenuItem" HorizontalAlignment="Left" Height="40" Padding="14,0"
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+      <Button x:Name="PenDatabaseMenuItem" Height="40" Padding="14,0"
               Content="Pen database" Click="PenDatabaseButton_OnClick">
         <Button.ContextMenu>
           <ContextMenu Style="{StaticResource DarkContextMenu}" Placement="Custom"
@@ -220,6 +221,9 @@
           </ContextMenu>
         </Button.ContextMenu>
       </Button>
+      <Button x:Name="UpdatesButton" Height="40" Padding="14,0" Content="Check for updates"
+              Click="CheckUpdates_OnClick"/>
+      </StackPanel>
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
       <Button x:Name="LanguageButton" Width="40" Height="40" Padding="0"
               Content="🌐" FontFamily="Segoe UI Emoji" FontSize="17" ToolTip="Language" Click="LanguageButton_OnClick">

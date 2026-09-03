@@ -10,6 +10,14 @@ public partial class App : System.Windows.Application
     protected override void OnStartup(StartupEventArgs e)
     {
         _singleInstance = new Mutex(true, @"Local\SkyFeather.SingleInstance", out _ownsMutex);
+        if (!_ownsMutex && Array.Exists(e.Args,
+                argument => argument.Equals(UpdateService.PostUpdateArgument, StringComparison.OrdinalIgnoreCase)))
+        {
+            // The updater starts the new build while the previous one is still
+            // shutting down. Give it a moment to release the mutex instead of
+            // exiting at once, which would leave the user with nothing running.
+            _ownsMutex = _singleInstance.WaitOne(TimeSpan.FromSeconds(15));
+        }
         if (!_ownsMutex)
         {
             Shutdown();

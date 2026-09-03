@@ -63,6 +63,21 @@ internal static class Localization
         , ["UnknownStylus"] = L("Unknown stylus", "Невідомий стилус", "Неизвестный стилус")
         , ["PenNotFound"] = L("No pen found", "Перо не знайдено", "Перо не найдено")
         , ["Stylus"] = L("Stylus", "Стилус", "Стилус")
+        , ["CheckUpdates"] = L("Check for updates", "Перевірити оновлення", "Проверить обновления")
+        , ["UpdateChecking"] = L("Checking for updates…", "Перевірка оновлень…", "Проверка обновлений…")
+        , ["UpdateUpToDate"] = L("You have the latest version: ", "Встановлено найновішу версію: ", "Установлена последняя версия: ")
+        , ["UpdateAvailableTitle"] = L("Update available", "Доступне оновлення", "Доступно обновление")
+        , ["UpdateAvailableBody"] = L(
+            "Version {1} is available; you have {0}. Install it now? The application will restart, and if the new version fails to start it is rolled back automatically.",
+            "Доступна версія {1}, у вас {0}. Встановити зараз? Застосунок перезапуститься, а якщо нова версія не запуститься — відкат виконається автоматично.",
+            "Доступна версия {1}, у вас {0}. Установить сейчас? Приложение перезапустится, а если новая версия не запустится — откат произойдёт автоматически.")
+        , ["UpdateDownloading"] = L("Downloading update:", "Завантаження оновлення:", "Загрузка обновления:")
+        , ["UpdatePostponed"] = L("Update postponed", "Оновлення відкладено", "Обновление отложено")
+        , ["UpdateFailed"] = L("Update failed: ", "Оновлення не вдалося: ", "Обновление не удалось: ")
+        , ["UpdateNotInstalled"] = L(
+            "Updates are only available in an installed copy (this one runs from a build folder)",
+            "Оновлення доступні лише у встановленій копії (ця запущена з теки збірки)",
+            "Обновления доступны только в установленной копии (эта запущена из папки сборки)")
         , ["Maximize"] = L("Maximize", "Розгорнути", "Развернуть")
         , ["Close"] = L("Close", "Закрити", "Закрыть")
     };

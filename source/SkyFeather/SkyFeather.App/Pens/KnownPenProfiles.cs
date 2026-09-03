@@ -52,13 +52,24 @@ public static class KnownPenProfiles
             ?? new PenReportLayout(0, 1, 0, 0, 0, 2, 4, 1, 1, -1, 0);
     }
 
+    // Shipped profiles first, then the user's. A user profile with the same
+    // keyword overwrites the bundled one, and because it lives outside the
+    // installation folder it also survives an update.
     private static IEnumerable<DeviceProfileDto> LoadProfiles()
     {
+        foreach (var profile in LoadProfilesFrom(AppPaths.ProfilesDirectory, shipped: true))
+            yield return profile;
+        foreach (var profile in LoadProfilesFrom(AppPaths.UserProfilesDirectory, shipped: false))
+            yield return profile;
+    }
+
+    private static IEnumerable<DeviceProfileDto> LoadProfilesFrom(string directory, bool shipped)
+    {
         var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
-        var directory = AppPaths.ProfilesDirectory;
         if (!Directory.Exists(directory))
         {
-            Log.Write("PROFILE", $"Profiles folder not found: {directory}");
+            // The shipped folder must be there; the user one is optional.
+            if (shipped) Log.Write("PROFILE", $"Profiles folder not found: {directory}");
             yield break;
         }
         foreach (var file in Directory.EnumerateFiles(directory, "*.json"))

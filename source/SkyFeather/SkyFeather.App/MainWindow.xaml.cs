@@ -331,6 +331,7 @@ public partial class MainWindow : Window
         UpdateAutoStartUi();
         SaveButton.Content = Localization.T("Save");
         HideButton.Content = Localization.T("Minimize");
+        UpdatesButton.Content = Localization.T("CheckUpdates");
         MinimizeWindowButton.ToolTip = Localization.T("Minimize");
         MaximizeWindowButton.ToolTip = Localization.T("Maximize");
         CloseWindowButton.ToolTip = Localization.T("Close");
@@ -370,9 +371,17 @@ public partial class MainWindow : Window
     }
 
     protected override void OnClosing(CancelEventArgs e) { e.Cancel = true; Hide(); }
-    private void CloseApplication()
+    /// <summary>Gives up the tray icon, the input hooks and the menu thread.
+    /// Shared by the normal exit and by the update restart, which replaces this
+    /// process and must not leave a ghost tray icon or a live hook behind.</summary>
+    private void ReleaseResources()
     {
         _rawButtons.Dispose(); _radialMenu.Dispose(); _tray.Visible = false; _tray.Dispose();
+    }
+
+    private void CloseApplication()
+    {
+        ReleaseResources();
         System.Windows.Application.Current.Shutdown();
     }
 }
