@@ -1,0 +1,277 @@
+// Restyled controls from `Window.Resources` of MainWindow.xaml: command-prompt palette
+// (near-black ground, bright-blue accent, monospaced).
+
+/// Colours and the monospaced family shared by the settings window.
+export global Sf {
+    out property <string> mono: "monospace";
+    out property <color> text: #3A96DD;
+    out property <color> header: #5FCCFF;
+    out property <color> border: #333333;
+    out property <color> ground: #0C0C0C;
+    out property <color> panel: #141414;
+    out property <color> accent: #00B7FF;
+    out property <color> muted: #2C6F94;
+}
+
+/// Restyled `Button` (normal / hover / pressed / disabled triggers of the XAML style).
+export component SfButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <length> pad-x: 12px;
+    in property <length> pad-y: 5px;
+    in property <length> font-size: 13px;
+    /// Empty = the default (proportional) family; the XAML window buttons use "Segoe UI …".
+    in property <string> font-family: Sf.mono;
+    in property <TextHorizontalAlignment> text-align: center;
+    out property <bool> has-hover: touch.has-hover;
+    out property <bool> pressed: touch.pressed;
+    callback clicked();
+
+    background: !root.enabled ? #161616 : root.pressed ? #33C5FF : root.has-hover ? #00A5E6 : #1E1E1E;
+    border-width: 1px;
+    border-color: root.enabled ? #3A96DD : #26343D;
+
+    HorizontalLayout {
+        padding-left: root.pad-x;
+        padding-right: root.pad-x;
+        padding-top: root.pad-y;
+        padding-bottom: root.pad-y;
+        Text {
+            text: root.text;
+            font-family: root.font-family;
+            font-size: root.font-size;
+            color: !root.enabled ? #3A5261 : root.has-hover ? #FFFFFF : #3A96DD;
+            horizontal-alignment: root.text-align;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    @children
+}
+
+/// `GroupBox` with the header cut into the top border; `left-header` is the LeftHeaderGroupBox variant.
+export component SfGroupBox inherits Rectangle {
+    in property <string> header;
+    in property <bool> left-header: false;
+    in property <length> pad-x: 12px;
+    in property <length> pad-y: 12px;
+
+    VerticalLayout {
+        padding-top: 7px;
+        Rectangle {
+            border-width: 1px;
+            border-color: Sf.border;
+            border-radius: 4px;
+            VerticalLayout {
+                padding-left: root.pad-x + 1px;
+                padding-right: root.pad-x + 1px;
+                padding-top: root.pad-y + 1px;
+                padding-bottom: root.pad-y + 1px;
+                @children
+            }
+        }
+    }
+
+    Rectangle {
+        x: root.left-header ? 10px : (root.width - self.width) / 2;
+        y: 0px;
+        width: header-text.preferred-width + 10px;
+        height: header-text.preferred-height;
+        background: Sf.ground;
+        header-text := Text {
+            x: 5px;
+            text: root.header;
+            font-family: Sf.mono;
+            color: Sf.header;
+        }
+    }
+}
+
+/// The 44x24 pill toggle (PressureModeToggleStyle).
+export component SfToggle inherits Rectangle {
+    in property <bool> enabled: true;
+    in-out property <bool> checked: false;
+    /// Fired only by a user click, after `checked` flipped.
+    callback toggled();
+
+    width: 44px;
+    height: 24px;
+    background: #171717;
+    border-width: 1px;
+    border-color: root.checked ? Sf.accent : #555555;
+    border-radius: 12px;
+
+    Rectangle {
+        x: root.checked ? root.width - self.width - 3px : 3px;
+        y: 3px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: root.checked ? Sf.accent : #777777;
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}
+
+/// Dark context menu (DarkContextMenu) with the 0.2 s fade / scale-in. Place it as a direct child of
+/// the window root; `menu-x` / `menu-y` are window coordinates, `show()` opens it.
+export component SfMenu inherits Rectangle {
+    in property <length> menu-x;
+    in property <length> menu-y;
+    in property <length> menu-width: 100px;
+    property <bool> open-state: popup.is-open;
+
+    x: 0px;
+    y: 0px;
+    width: 0px;
+    height: 0px;
+
+    public function show() {
+        popup.show();
+    }
+
+    public function close() {
+        popup.close();
+    }
+
+    popup := PopupWindow {
+        x: root.menu-x;
+        y: root.menu-y;
+        width: root.menu-width;
+        Rectangle {
+            opacity: root.open-state ? 1 : 0;
+            transform-origin: { x: self.width / 2, y: 0px };
+            transform-scale-y: root.open-state ? 100% : 97%;
+            animate opacity, transform-scale-y {
+                duration: 200ms;
+                easing: ease-out;
+            }
+            background: Sf.panel;
+            border-width: 1px;
+            border-color: Sf.border;
+            VerticalLayout {
+                padding: 3px;
+                @children
+            }
+        }
+    }
+}
+
+export component SfMenuItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> centered: false;
+    in property <length> pad-x: 14px;
+    callback clicked();
+
+    background: root.enabled && touch.has-hover ? Sf.accent : Sf.panel;
+    opacity: root.enabled ? 1 : 0.75;
+
+    HorizontalLayout {
+        padding-left: root.pad-x;
+        padding-right: root.pad-x;
+        padding-top: 7px;
+        padding-bottom: 7px;
+        Text {
+            text: root.text;
+            font-family: Sf.mono;
+            color: !root.enabled ? Sf.muted : touch.has-hover ? #FFFFFF : Sf.text;
+            horizontal-alignment: root.centered ? center : left;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component SfMenuSeparator inherits Rectangle {
+    height: 5px;
+    Rectangle {
+        x: 4px;
+        y: 2px;
+        width: root.width - 8px;
+        height: 1px;
+        background: Sf.border;
+    }
+}
+
+/// Thin dark vertical scroll area (DarkScrollBar: 9 px track #141414, thumb #2C6F94, radius 3).
+export component SfScrollArea inherits Rectangle {
+    property <bool> bar-visible: flick.content-height > root.height;
+    property <length> track-height: root.height;
+    property <length> thumb-height: max(20px, root.track-height * root.height / max(1px, flick.content-height));
+    property <length> thumb-travel: max(0px, root.track-height - root.thumb-height);
+    property <length> scroll-range: max(1px, flick.content-height - root.height);
+    clip: true;
+
+    flick := Flickable {
+        x: 0px;
+        y: 0px;
+        width: root.width - (root.bar-visible ? 9px : 0px);
+        height: root.height;
+        interactive: false;
+        @children
+    }
+
+    if root.bar-visible: Rectangle {
+        x: root.width - 9px;
+        y: 0px;
+        width: 9px;
+        height: root.height;
+        background: Sf.panel;
+
+        thumb := Rectangle {
+            property <length> grab: 0px;
+            x: 2px;
+            y: root.thumb-travel * (-flick.content-y) / root.scroll-range;
+            width: 5px;
+            height: root.thumb-height;
+            border-radius: 3px;
+            background: #2C6F94;
+
+            thumb-touch := TouchArea {
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down) {
+                        thumb.grab = self.mouse-y;
+                    }
+                }
+                moved => {
+                    if (self.pressed && root.thumb-travel > 0px) {
+                        flick.content-y = -max(0px, min(root.scroll-range,
+                            (thumb.y + self.mouse-y - thumb.grab) / root.thumb-travel * root.scroll-range));
+                    }
+                }
+            }
+        }
+    }
+
+    // The wheel scrolls the (non-interactive) flickable; no touch-drag scrolling.
+    TouchArea {
+        width: root.width - 9px;
+        scroll-event(e) => {
+            flick.content-y = max(-max(0px, flick.content-height - root.height), min(0px, flick.content-y + e.delta-y));
+            accept
+        }
+    }
+}

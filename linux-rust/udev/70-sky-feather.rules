@@ -1,0 +1,7 @@
+# Sky Feather: lets the logged-in user read the pen's raw HID reports (hidraw)
+# and create the virtual input device that sends key chords (uinput).
+# Install: sudo cp 70-sky-feather.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+# One line per pen profile in Profiles/ (the keyword is the pen's ACPI name).
+SUBSYSTEM=="hidraw", KERNELS=="i2c-WACF2200:*", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNELS=="i2c-ELAN2513:*", TAG+="uaccess"
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

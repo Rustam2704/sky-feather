@@ -1,0 +1,19 @@
+{
+  "name": "ELAN2513 pen",
+  "pathKeyword": "ELAN2513",
+  "buttonCount": 2,
+  "maxX": 21248,
+  "maxY": 12032,
+  "maxPressure": 4096,
+  "report": {
+    "reportId": 7,
+    "statusByteOffset": 1,
+    "button0Mask": 24,
+    "button1Mask": 4,
+    "tipMask": 2,
+    "inRangeMask": 1,
+    "xOffset": 2,
+    "yOffset": 4,
+    "pressureOffset": 6
+  }
+}

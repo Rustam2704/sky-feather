@@ -1,0 +1,162 @@
+// MainWindow.Bindings.cs
+use std::rc::Rc;
+
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+use sky_feather_base::localization::t;
+use sky_feather_base::{ButtonBinding, RadialBinding, log};
+use sky_feather_input::auto_start_manager;
+use sky_feather_radial::radial_renderer::{CENTER_REGION, region_at, render_editor};
+
+use super::MainWindowLogic;
+use crate::binding_editor_window;
+
+impl MainWindowLogic {
+    pub(super) fn lower_binding_on_click(self: &Rc<Self>) {
+        let current = self.config().lower_button.clone();
+        let this = Rc::downgrade(self);
+        binding_editor_window::show(&t("LowerTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
+            let Some(logic) = this.upgrade() else { return };
+            logic.config().lower_button = ButtonBinding::new(&name, kind, &value);
+            logic.persist_bindings();
+        });
+    }
+
+    pub(super) fn upper_binding_on_click(self: &Rc<Self>) {
+        let current = self.config().upper_button.clone();
+        let this = Rc::downgrade(self);
+        binding_editor_window::show(&t("UpperTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
+            let Some(logic) = this.upgrade() else { return };
+            logic.config().upper_button = ButtonBinding::new(&name, kind, &value);
+            logic.persist_bindings();
+        });
+    }
+
+    pub(super) fn save_on_click(&self) {
+        let enabled = self.window.get_auto_start_toggle_checked();
+        let snapshot = {
+            let mut config = self.config();
+            config.pressure_preset = self.window.get_pressure_preset_value();
+            config.auto_start_enabled = enabled;
+            if let Err(err) = auto_start_manager::set_enabled(enabled) {
+                log::write_err("AUTOSTART", "Failed to apply autostart on save", &err);
+            }
+            if let Err(err) = config.save() {
+                log::write_err("CONFIG", "Settings save failed", &err);
+                return;
+            }
+            config.clone()
+        };
+        if let Some(radial_menu) = self.radial_menu() {
+            radial_menu.refresh(snapshot);
+        }
+        self.window.set_save_button_enabled(false);
+        let path = sky_feather_base::Config::config_path();
+        self.set_device_status(format!("{}{}", t("SettingsSaved"), path.display()));
+    }
+
+    fn persist_bindings(&self) {
+        let snapshot = {
+            let config = self.config();
+            if let Err(err) = config.save() {
+                log::write_err("CONFIG", "Settings save failed", &err);
+                return;
+            }
+            config.clone()
+        };
+        self.refresh_binding_ui();
+        if let Some(radial_menu) = self.radial_menu() {
+            radial_menu.refresh(snapshot);
+        }
+        self.set_device_status(t("BindingSaved"));
+    }
+
+    pub(super) fn refresh_binding_ui(&self) {
+        {
+            let config = self.config();
+            self.window.set_lower_binding_button_text(format!("{}: {}", t("Lower"), config.lower_button.name).into());
+            self.window.set_upper_binding_button_text(format!("{}: {}", t("Upper"), config.upper_button.name).into());
+        }
+        self.draw_radial_editor();
+    }
+
+    // Rendered by the same routine as the live menu, so the preview is identical to what
+    // the pen shows. On top of that shared visual the editor adds click-to-edit and a
+    // hover that brightens the sector label (per-sector tooltips are not in the markup).
+    fn draw_radial_editor(&self) {
+        let pixmap = {
+            let config = self.config();
+            render_editor(&config.radial, "×", 25.0, self.radial_hovered.get(), 2.0)
+        };
+        let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(pixmap.width(), pixmap.height());
+        for (target, source) in buffer.make_mut_slice().iter_mut().zip(pixmap.pixels()) {
+            let color = source.demultiply();
+            *target = Rgba8Pixel { r: color.red(), g: color.green(), b: color.blue(), a: color.alpha() };
+        }
+        self.window.set_radial_editor_image(Image::from_rgba8(buffer));
+    }
+
+    // MouseEnter / MouseLeave of the sectors: the hovered region changes the rendering
+    // and the cursor.
+    fn set_radial_hovered(&self, region: i32) {
+        if region == self.radial_hovered.get() {
+            return;
+        }
+        self.radial_hovered.set(region);
+        self.window.set_radial_editor_hand(region >= 0);
+        self.draw_radial_editor();
+    }
+
+    pub(super) fn radial_editor_on_moved(&self, x: f32, y: f32) {
+        self.set_radial_hovered(region_at(f64::from(x), f64::from(y)));
+    }
+
+    pub(super) fn radial_editor_on_exited(&self) {
+        self.set_radial_hovered(-1);
+    }
+
+    pub(super) fn radial_editor_on_clicked(self: &Rc<Self>, x: f32, y: f32) {
+        let region = region_at(f64::from(x), f64::from(y));
+        if region == CENTER_REGION {
+            self.edit_radial_center();
+        } else if let Ok(index) = usize::try_from(region) {
+            if index < self.config().radial.len() {
+                self.edit_radial(index);
+            }
+        }
+    }
+
+    fn edit_radial(self: &Rc<Self>, index: usize) {
+        let current = self.config().radial[index].clone();
+        let this = Rc::downgrade(self);
+        let position = current.position.clone();
+        binding_editor_window::show(
+            &format!("Radial Menu — {}", current.position),
+            &current.name,
+            current.kind,
+            &current.value,
+            move |name, kind, value| {
+                let Some(logic) = this.upgrade() else { return };
+                if let Some(slot) = logic.config().radial.get_mut(index) {
+                    *slot = RadialBinding::new(&position, &name, kind, &value);
+                }
+                logic.persist_bindings();
+            },
+        );
+    }
+
+    fn edit_radial_center(self: &Rc<Self>) {
+        let current = self.config().radial_center.clone();
+        let this = Rc::downgrade(self);
+        binding_editor_window::show(
+            &format!("Radial Menu — {}", t("Center")),
+            &current.name,
+            current.kind,
+            &current.value,
+            move |name, kind, value| {
+                let Some(logic) = this.upgrade() else { return };
+                logic.config().radial_center = ButtonBinding::new(&name, kind, &value);
+                logic.persist_bindings();
+            },
+        );
+    }
+}

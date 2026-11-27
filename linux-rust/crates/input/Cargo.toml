@@ -1,0 +1,12 @@
+[package]
+name = "sky-feather-input"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+evdev = "0.13.2"
+libc = "0.2.191"
+sky-feather-base = { version = "1.0.2", path = "../base" }
+udev = "0.9.3"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }

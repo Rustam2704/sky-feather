@@ -1,0 +1,12 @@
+[package]
+name = "sky-feather-radial"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cosmic-text = "0.19.0"
+sky-feather-base = { version = "1.0.2", path = "../base" }
+sky-feather-input = { version = "1.0.2", path = "../input" }
+smithay-client-toolkit = "0.21.1"
+tiny-skia = "0.12.0"
+wayland-client = "0.31.15"

@@ -1,0 +1,163 @@
+//! Translation of `Pens/KnownPenProfiles.cs`.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::LazyLock;
+
+use sky_feather_base::{app_paths, log};
+
+use crate::device_profile::DeviceProfileDto;
+use crate::{PenCapabilities, PenProfileSource, PenReportLayout};
+
+/// Our own hand-tuned pen profiles, taking priority over the OTD database. Each
+/// profile is a JSON file in the `Profiles/` folder next to the exe, loaded
+/// from disk at runtime, so adding or tuning a stylus is a file edit — no rebuild.
+///
+/// Integrated AES/I2C pens (like the WACF2200) are not enumerated with a normal
+/// VID/PID — their hardware id is a bare name — so profiles are matched by a
+/// substring of the device path. That also lets one profile pin a device quirk:
+/// the WACF2200's lower button rides the Invert bit, which generic discovery
+/// would misread as "pen inverted".
+pub struct KnownPenProfiles {
+    profiles: HashMap<(i32, i32), PenCapabilities>,
+    by_path_keyword: Vec<(String, PenCapabilities)>,
+    layout_by_path_keyword: Vec<(String, PenReportLayout)>,
+    default_layout: PenReportLayout,
+}
+
+static INSTANCE: LazyLock<KnownPenProfiles> = LazyLock::new(KnownPenProfiles::load);
+
+impl KnownPenProfiles {
+    /// Hand-tuned profiles keyed by VID/PID, for USB pens that expose them.
+    pub fn profiles() -> &'static HashMap<(i32, i32), PenCapabilities> {
+        &INSTANCE.profiles
+    }
+
+    /// Capabilities keyed by a substring of the device path (keywords compare
+    /// case-insensitively; load order is preserved).
+    pub fn by_path_keyword() -> &'static [(String, PenCapabilities)] {
+        &INSTANCE.by_path_keyword
+    }
+
+    /// Input report layouts keyed by device-path keyword. Only devices
+    /// with an entry here can have their buttons captured.
+    pub fn layout_by_path_keyword() -> &'static [(String, PenReportLayout)] {
+        &INSTANCE.layout_by_path_keyword
+    }
+
+    /// A layout to start the reader with before the active pen is
+    /// resolved. Just needs to be non-null; the real one is set on connect.
+    pub fn default_layout() -> &'static PenReportLayout {
+        &INSTANCE.default_layout
+    }
+
+    fn load() -> Self {
+        let mut caps: Vec<(String, PenCapabilities)> = Vec::new();
+        let mut layouts: Vec<(String, PenReportLayout)> = Vec::new();
+
+        for profile in load_profiles() {
+            set_by_keyword(
+                &mut caps,
+                &profile.path_keyword,
+                PenCapabilities::new(
+                    profile.name.clone(),
+                    profile.button_count,
+                    profile.max_x,
+                    profile.max_y,
+                    profile.max_pressure,
+                    PenProfileSource::Builtin,
+                ),
+            );
+
+            let r = &profile.report;
+            set_by_keyword(
+                &mut layouts,
+                &profile.path_keyword,
+                PenReportLayout {
+                    report_id: r.report_id,
+                    status_byte_offset: r.status_byte_offset.max(0) as usize,
+                    button0_mask: r.button0_mask,
+                    button1_mask: r.button1_mask,
+                    tip_mask: r.tip_mask,
+                    x_offset: r.x_offset.max(0) as usize,
+                    y_offset: r.y_offset.max(0) as usize,
+                    max_x: f64::from(profile.max_x),
+                    max_y: f64::from(profile.max_y),
+                    pressure_offset: usize::try_from(r.pressure_offset).ok(),
+                    max_pressure: profile.max_pressure,
+                    in_range_mask: r.in_range_mask,
+                },
+            );
+        }
+
+        let default_layout = layouts.first().map(|(_, layout)| layout.clone()).unwrap_or(PenReportLayout {
+            report_id: 0,
+            status_byte_offset: 1,
+            button0_mask: 0,
+            button1_mask: 0,
+            tip_mask: 0,
+            x_offset: 2,
+            y_offset: 4,
+            max_x: 1.0,
+            max_y: 1.0,
+            pressure_offset: None,
+            max_pressure: 0,
+            in_range_mask: 0,
+        });
+
+        Self {
+            profiles: HashMap::new(),
+            by_path_keyword: caps,
+            layout_by_path_keyword: layouts,
+            default_layout,
+        }
+    }
+}
+
+/// Insert-or-replace by keyword, case-insensitively; a replaced entry keeps its position.
+fn set_by_keyword<T>(list: &mut Vec<(String, T)>, keyword: &str, value: T) {
+    let lowered = keyword.to_lowercase();
+    match list.iter_mut().find(|(existing, _)| existing.to_lowercase() == lowered) {
+        Some(slot) => slot.1 = value,
+        None => list.push((keyword.to_string(), value)),
+    }
+}
+
+// Shipped profiles first, then the user's. A user profile with the same
+// keyword overwrites the bundled one, and because it lives outside the
+// installation folder it also survives an update.
+fn load_profiles() -> Vec<DeviceProfileDto> {
+    let mut all = load_profiles_from(&app_paths::profiles_directory(), true);
+    all.extend(load_profiles_from(&app_paths::user_profiles_directory(), false));
+    all
+}
+
+fn load_profiles_from(directory: &Path, shipped: bool) -> Vec<DeviceProfileDto> {
+    let mut result = Vec::new();
+    if !directory.is_dir() {
+        // The shipped folder must be there; the user one is optional.
+        if shipped {
+            log::write("PROFILE", &format!("Profiles folder not found: {}", directory.display()));
+        }
+        return result;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return result;
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    for file in files {
+        let loaded = std::fs::read_to_string(&file)
+            .map_err(|e| e.to_string())
+            .and_then(|text| serde_json::from_str::<DeviceProfileDto>(&text).map_err(|e| e.to_string()));
+        match loaded {
+            Ok(dto) => result.push(dto),
+            Err(err) => log::write_err("PROFILE", &format!("Failed to load profile {}", file.display()), &err),
+        }
+    }
+    result
+}

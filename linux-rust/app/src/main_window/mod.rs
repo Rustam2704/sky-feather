@@ -1,0 +1,551 @@
+// MainWindow.xaml.cs
+//
+// The partial class MainWindow becomes `MainWindowLogic`, shared as `Rc<MainWindowLogic>`
+// on the UI thread (interior mutability through `Cell` / `RefCell`). Each C# method keeps
+// its name in snake_case in the module of its C# file.
+//
+// Threading:
+// - Slint UI objects live on the main thread only.
+// - Reader-thread handlers never touch UI objects. They capture `Arc<RadialMenuHost>`,
+//   `Arc<Mutex<Config>>` (the one shared config: the UI edits it under the lock, then calls
+//   `host.refresh(config.clone())`), atomics and a `slint::Weak<MainWindow>` used only
+//   through `upgrade_in_event_loop`.
+// - Work from other threads reaches the UI through `post`, which runs a closure on the UI
+//   thread with the logic object.
+mod bindings;
+mod pens;
+mod updates;
+
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use i_slint_backend_winit::WinitWindowAccessor;
+use i_slint_backend_winit::winit::window::ResizeDirection;
+use slint::{CloseRequestResponse, Color, ComponentHandle, SharedString, TimerMode};
+use sky_feather_base::localization::{self, t};
+use sky_feather_base::{ActionKind, Config, PenSample, Point, log};
+use sky_feather_input::action_executor;
+use sky_feather_input::auto_start_manager;
+use sky_feather_input::device_monitor::DeviceMonitor;
+use sky_feather_input::raw_button_reader::{Handlers, PenData, RawButtonReader};
+use sky_feather_pens::otd_profile_index::OtdProfileIndex;
+use sky_feather_radial::radial_menu_host::RadialMenuHost;
+
+use crate::{AppTray, ConfirmDialog, MainWindow, tray, update_service};
+
+thread_local! {
+    // The one logic object of the UI thread, reached by `post`.
+    static LOGIC: RefCell<Weak<MainWindowLogic>> = const { RefCell::new(Weak::new()) };
+    // The open yes/no dialog (see `confirm`).
+    static CONFIRM: RefCell<Option<ConfirmDialog>> = const { RefCell::new(None) };
+}
+
+/// Dispatcher.BeginInvoke: runs `action` on the UI thread with the logic object. Safe to
+/// call from any thread; does nothing once the event loop or the window is gone.
+pub fn post(action: impl FnOnce(&Rc<MainWindowLogic>) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || {
+        let logic = LOGIC.with(|cell| cell.borrow().upgrade());
+        if let Some(logic) = logic {
+            action(&logic);
+        }
+    });
+}
+
+/// The callback of a confirm dialog, taken out once it fires.
+type Answer = Rc<RefCell<Option<Box<dyn FnOnce(bool)>>>>;
+
+/// `MessageBox.Show(.., YesNo)`: shows the question and calls `on_answer(true)` for Yes,
+/// `on_answer(false)` for No or when the dialog is closed.
+fn confirm(title: &str, body: &str, on_answer: impl FnOnce(bool) + 'static) {
+    let dialog = match ConfirmDialog::new() {
+        Ok(dialog) => dialog,
+        Err(err) => {
+            log::write_err("UI", "Confirm dialog creation failed", &err);
+            return;
+        }
+    };
+    dialog.set_window_title(title.into());
+    dialog.set_body_text(body.into());
+    dialog.set_yes_text("Yes".into());
+    dialog.set_no_text("No".into());
+    let answer: Answer = Rc::new(RefCell::new(Some(Box::new(on_answer))));
+    let weak = dialog.as_weak();
+    {
+        let answer = Rc::clone(&answer);
+        dialog.on_answered(move |yes| {
+            if let Some(dialog) = weak.upgrade() {
+                let _ = dialog.hide();
+            }
+            let callback = answer.borrow_mut().take();
+            if let Some(callback) = callback {
+                callback(yes);
+            }
+        });
+    }
+    dialog.window().on_close_requested(move || {
+        let callback = answer.borrow_mut().take();
+        if let Some(callback) = callback {
+            callback(false);
+        }
+        CloseRequestResponse::HideWindow
+    });
+    if let Err(err) = dialog.show() {
+        log::write_err("UI", "Confirm dialog could not be shown", &err);
+        return;
+    }
+    CONFIRM.with(|slot| *slot.borrow_mut() = Some(dialog));
+}
+
+pub struct MainWindowLogic {
+    window: MainWindow,
+    /// The one shared config; reader threads read the bindings under the lock.
+    config: Arc<Mutex<Config>>,
+    reader: RefCell<Option<RawButtonReader>>,
+    radial_menu: RefCell<Option<Arc<RadialMenuHost>>>,
+    tray: RefCell<Option<AppTray>>,
+    device_monitor: RefCell<Option<DeviceMonitor>>,
+    otd_index: RefCell<Arc<OtdProfileIndex>>,
+    /// `_syncing`
+    syncing: Cell<bool>,
+    /// `_updating`
+    updating: Cell<bool>,
+    /// `_rescanTimer`: single-shot 800 ms debounce for device hot-plug.
+    rescan_timer: slint::Timer,
+    settings_ready: Cell<bool>,
+    /// Whether the `Loaded` event (first show) has happened.
+    loaded: Cell<bool>,
+    /// The hovered region of the radial editor (-1 none).
+    radial_hovered: Cell<i32>,
+}
+
+impl MainWindowLogic {
+    pub fn new() -> Option<Rc<Self>> {
+        let window = match MainWindow::new() {
+            Ok(window) => window,
+            Err(err) => {
+                log::write_err("UI", "Main window creation failed", &err);
+                return None;
+            }
+        };
+        let mut config = Config::load();
+        localization::set_language(&config.language);
+
+        // Autostart is on by default: enable it on the first run, then honour the
+        // system entry (i.e. the user's later choice) on subsequent runs.
+        if config.is_fresh_install {
+            if let Err(err) = auto_start_manager::set_enabled(true) {
+                log::write_err("AUTOSTART", "Failed to enable by default", &err);
+            }
+            config.auto_start_enabled = true;
+        } else {
+            config.auto_start_enabled = auto_start_manager::is_enabled();
+        }
+        if let Err(err) = config.save() {
+            log::write_err("CONFIG", "Initial settings save failed", &err);
+        }
+
+        let radial_menu = Arc::new(RadialMenuHost::new(config.clone()));
+        let preset = config.pressure_preset;
+        let auto_start_enabled = config.auto_start_enabled;
+        let config = Arc::new(Mutex::new(config));
+
+        let logic = Rc::new(Self {
+            window,
+            config: Arc::clone(&config),
+            reader: RefCell::new(None),
+            radial_menu: RefCell::new(Some(Arc::clone(&radial_menu))),
+            tray: RefCell::new(None),
+            device_monitor: RefCell::new(None),
+            otd_index: RefCell::new(Arc::new(OtdProfileIndex::load())),
+            syncing: Cell::new(false),
+            updating: Cell::new(false),
+            rescan_timer: slint::Timer::default(),
+            settings_ready: Cell::new(false),
+            loaded: Cell::new(false),
+            radial_hovered: Cell::new(-1),
+        });
+        LOGIC.with(|cell| *cell.borrow_mut() = Rc::downgrade(&logic));
+        logic.wire();
+        logic.apply_localization();
+
+        logic.window.set_pressure_preset_value(preset);
+        logic.window.set_pressure_value_text(preset.to_string().into());
+        logic.draw_pressure_curve(preset);
+        logic.window.set_pressure_mode_toggle_checked(false);
+        logic.update_pressure_mode_ui();
+        logic.window.set_auto_start_toggle_checked(auto_start_enabled);
+        logic.update_auto_start_ui();
+        logic.refresh_binding_ui();
+        logic.window.set_version_text_text(format!("v{}", update_service::current_version()).into());
+
+        *logic.reader.borrow_mut() = Some(RawButtonReader::new(Self::reader_handlers(&logic.window, &config, &radial_menu)));
+
+        *logic.tray.borrow_mut() = tray::create();
+
+        logic.update_sync_status();
+        logic.rescan_all();
+        // Debounced re-scan when devices are plugged/unplugged.
+        match DeviceMonitor::start(Box::new(|| post(|logic| logic.on_device_change()))) {
+            Ok(monitor) => *logic.device_monitor.borrow_mut() = Some(monitor),
+            Err(err) => log::write_err("PEN", "Device monitor failed to start", &err),
+        }
+        logic.settings_ready.set(true);
+        Some(logic)
+    }
+
+    /// The handlers of the original's `RawButtonReader` events. They run on the reader
+    /// threads: nothing here touches a UI object except through `upgrade_in_event_loop`.
+    fn reader_handlers(window: &MainWindow, config: &Arc<Mutex<Config>>, radial_menu: &Arc<RadialMenuHost>) -> Handlers {
+        let pen_in_range = Arc::new(AtomicBool::new(false));
+        let last_ui: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        // Debounces each side button so one physical press fires once.
+        let last_button_fire: Arc<Mutex<[Option<Instant>; 2]>> = Arc::new(Mutex::new([None, None]));
+
+        // Fed straight from the HID thread; the host marshals onto its own thread, so the
+        // main UI thread is not involved in the menu at all.
+        let tapped_host = Arc::clone(radial_menu);
+        let moved_host = Arc::clone(radial_menu);
+        let range_host = Arc::clone(radial_menu);
+        let button_host = Arc::clone(radial_menu);
+        let button_config = Arc::clone(config);
+        let data_window = window.as_weak();
+        let status_window = window.as_weak();
+        Handlers {
+            pen_tapped: Box::new(move |point: Point| tapped_host.tap(point)),
+            pen_moved: Box::new(move |point: Point| moved_host.hover(point)),
+            pen_data_changed: Box::new(move |data: PenData| {
+                Self::update_live_status(&data_window, &last_ui, data.x, data.y, data.pressure, data.max_pressure);
+            }),
+            pen_changed: Box::new(move |sample: PenSample| Self::on_pen(&pen_in_range, &range_host, sample)),
+            side_button_pressed: Box::new(move |hardware_button: i32, pen_point: Point| {
+                Self::on_side_button(&button_config, &button_host, &last_button_fire, hardware_button, pen_point);
+            }),
+            status_changed: Box::new(move |text: String| {
+                let _ = status_window.upgrade_in_event_loop(move |window| window.set_device_status_text(text.into()));
+            }),
+        }
+    }
+
+    /// Connects every callback of the markup to its method. Callbacks hold a weak
+    /// reference so the window and the logic do not keep each other alive.
+    fn wire(self: &Rc<Self>) {
+        macro_rules! bind {
+            ($setter:ident, $method:ident) => {{
+                let this = Rc::downgrade(self);
+                self.window.$setter(move || {
+                    if let Some(logic) = this.upgrade() {
+                        logic.$method();
+                    }
+                });
+            }};
+            ($setter:ident, $method:ident, $($arg:ident),+) => {{
+                let this = Rc::downgrade(self);
+                self.window.$setter(move |$($arg),+| {
+                    if let Some(logic) = this.upgrade() {
+                        logic.$method($($arg),+);
+                    }
+                });
+            }};
+        }
+        bind!(on_top_bar_drag_started, top_bar_on_mouse_down);
+        bind!(on_resize_started, resize_started, direction);
+        bind!(on_minimize_window_clicked, minimize_window_on_click);
+        bind!(on_maximize_window_clicked, maximize_window_on_click);
+        bind!(on_close_window_clicked, close_window_on_click);
+        bind!(on_sync_clicked, sync_on_click);
+        bind!(on_check_updates_clicked, check_updates_on_click);
+        bind!(on_language_selected, language_on_click, language);
+        bind!(on_rescan_pens_clicked, rescan_pens_on_click);
+        bind!(on_pressure_preset_changed, pressure_preset_on_value_changed, value);
+        bind!(on_lower_binding_clicked, lower_binding_on_click);
+        bind!(on_upper_binding_clicked, upper_binding_on_click);
+        bind!(on_auto_start_toggle_changed, auto_start_toggle_on_changed);
+        bind!(on_radial_editor_moved, radial_editor_on_moved, x, y);
+        bind!(on_radial_editor_exited, radial_editor_on_exited);
+        bind!(on_radial_editor_clicked, radial_editor_on_clicked, x, y);
+        bind!(on_save_clicked, save_on_click);
+        bind!(on_hide_clicked, hide_on_click);
+        // OnClosing: cancel and hide; the application keeps running in the tray.
+        self.window.window().on_close_requested(|| CloseRequestResponse::HideWindow);
+    }
+
+    // Full pen state from the universal reader: dismisses the menu when the pen leaves
+    // range. Custom pressure injection is disabled because it creates a second system pen
+    // alongside the native digitizer.
+    fn on_pen(pen_in_range: &AtomicBool, radial_menu: &RadialMenuHost, sample: PenSample) {
+        let was_in_range = pen_in_range.swap(sample.in_range, Ordering::Relaxed);
+        if was_in_range && !sample.in_range {
+            radial_menu.close();
+        }
+    }
+
+    fn update_live_status(
+        window: &slint::Weak<MainWindow>,
+        last_ui: &Mutex<Option<Instant>>,
+        x: i32,
+        y: i32,
+        pressure: i32,
+        maximum: i32,
+    ) {
+        {
+            let mut last = last_ui.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            if matches!(*last, Some(previous) if now.duration_since(previous) <= Duration::from_millis(80)) {
+                return;
+            }
+            *last = Some(now);
+        }
+        let pressure_text = if maximum > 0 { format!("{pressure}/{maximum}") } else { pressure.to_string() };
+        let text = format!("X {x}  Y {y}  {} {pressure_text}", t("PressureLive"));
+        let _ = window.upgrade_in_event_loop(move |window| window.set_live_status_text(text.into()));
+    }
+
+    fn on_side_button(
+        config: &Mutex<Config>,
+        radial_menu: &RadialMenuHost,
+        last_button_fire: &Mutex<[Option<Instant>; 2]>,
+        hardware_button: i32,
+        pen_point: Point,
+    ) {
+        let Some(slot) = usize::try_from(hardware_button).ok().filter(|slot| *slot < 2) else {
+            return;
+        };
+        let now = Instant::now();
+        {
+            let mut fired = last_button_fire.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(fired[slot], Some(previous) if now.duration_since(previous) < Duration::from_millis(300)) {
+                return;
+            }
+            fired[slot] = Some(now);
+        }
+        log::write("BUTTON", &format!("Side button {hardware_button} pressed at {},{}", pen_point.x, pen_point.y));
+        let binding = {
+            let config = config.lock().unwrap_or_else(PoisonError::into_inner);
+            if hardware_button == 0 { config.lower_button.clone() } else { config.upper_button.clone() }
+        };
+        if binding.kind == ActionKind::RadialMenu {
+            radial_menu.show(Some(pen_point));
+        } else {
+            std::thread::spawn(move || action_executor::execute(binding.kind, &binding.value));
+        }
+    }
+
+    /// The shared config under its lock.
+    fn config(&self) -> MutexGuard<'_, Config> {
+        self.config.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_device_status(&self, text: impl Into<SharedString>) {
+        self.window.set_device_status_text(text.into());
+    }
+
+    /// `window.Show()`; the `Loaded` event (the first-run offer) follows the first show.
+    pub fn show(self: &Rc<Self>) {
+        if let Err(err) = self.window.show() {
+            log::write_err("UI", "Main window could not be shown", &err);
+            return;
+        }
+        if !self.loaded.replace(true) {
+            post(|logic| logic.on_loaded());
+        }
+    }
+
+    // Device hot-plug: the monitor's burst of events restarts one single-shot timer.
+    fn on_device_change(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        self.rescan_timer.start(TimerMode::SingleShot, Duration::from_millis(800), move || {
+            if let Some(logic) = this.upgrade() {
+                logic.rescan_all();
+            }
+        });
+    }
+
+    pub fn show_settings(self: &Rc<Self>) {
+        self.show();
+        self.window.window().set_minimized(false);
+        self.window.window().with_winit_window(|window| window.focus_window());
+    }
+
+    // The window is borderless, so the top bar acts as the title bar.
+    fn top_bar_on_mouse_down(&self) {
+        self.window.window().with_winit_window(|window| {
+            if let Err(err) = window.drag_window() {
+                log::write_err("UI", "Window drag failed", &err);
+            }
+        });
+    }
+
+    // The edge-resize hit testing of the original's WM_NCHITTEST hook: the markup's edge
+    // areas report the direction and the window manager runs the resize.
+    fn resize_started(&self, direction: SharedString) {
+        let direction = match direction.as_str() {
+            "n" => ResizeDirection::North,
+            "s" => ResizeDirection::South,
+            "w" => ResizeDirection::West,
+            "e" => ResizeDirection::East,
+            "nw" => ResizeDirection::NorthWest,
+            "ne" => ResizeDirection::NorthEast,
+            "sw" => ResizeDirection::SouthWest,
+            "se" => ResizeDirection::SouthEast,
+            _ => return,
+        };
+        self.window.window().with_winit_window(|window| {
+            if let Err(err) = window.drag_resize_window(direction) {
+                log::write_err("UI", "Window resize failed", &err);
+            }
+        });
+    }
+
+    fn minimize_window_on_click(&self) {
+        self.window.window().set_minimized(true);
+    }
+
+    fn maximize_window_on_click(&self) {
+        let window = self.window.window();
+        window.set_maximized(!window.is_maximized());
+        self.window_on_state_changed();
+    }
+
+    fn close_window_on_click(&self) {
+        let _ = self.window.hide();
+    }
+
+    // Keeps the maximize glyph of the markup in step with the window state.
+    fn window_on_state_changed(&self) {
+        self.window.set_window_maximized(self.window.window().is_maximized());
+    }
+
+    fn pressure_preset_on_value_changed(&self, value: i32) {
+        self.window.set_pressure_value_text(value.to_string().into());
+        self.draw_pressure_curve(value);
+        self.mark_dirty();
+    }
+
+    // The Save button is only active once a saveable setting has changed since
+    // the last save (or since the window opened).
+    fn mark_dirty(&self) {
+        if self.settings_ready.get() {
+            self.window.set_save_button_enabled(true);
+        }
+    }
+
+    // The axes and the diagonal are in the markup; this builds the SVG path of the
+    // 65-point polyline of the selected curve and the four graph labels.
+    fn draw_pressure_curve(&self, preset: i32) {
+        const LEFT: f64 = 28.0;
+        const TOP: f64 = 8.0;
+        const RIGHT: f64 = 158.0;
+        const BOTTOM: f64 = 68.0;
+        let gamma = Config::pressure_gamma(preset);
+        let mut commands = String::new();
+        for i in 0..=64 {
+            let input = f64::from(i) / 64.0;
+            let output = input.powf(gamma);
+            let x = LEFT + input * (RIGHT - LEFT);
+            let y = BOTTOM - output * (BOTTOM - TOP);
+            commands.push_str(if i == 0 { "M " } else { " L " });
+            commands.push_str(&format!("{x:.3} {y:.3}"));
+        }
+        self.window.set_pressure_curve_commands(commands.into());
+        self.window.set_graph_width_text(t("GraphWidth").into());
+        self.window.set_graph_pressure_text(t("GraphPressure").into());
+        self.window.set_graph_linear_text(t("GraphLinear").into());
+        self.window.set_graph_selected_text(t("GraphSelected").into());
+    }
+
+    fn hide_on_click(&self) {
+        let _ = self.window.hide();
+    }
+
+    fn language_on_click(&self, language: SharedString) {
+        self.config().language = language.to_string();
+        localization::set_language(&language);
+        let saved = self.config().save();
+        if let Err(err) = saved {
+            log::write_err("CONFIG", "Settings save failed", &err);
+            return;
+        }
+        self.apply_localization();
+        self.refresh_binding_ui();
+        let resolver = self.new_resolver();
+        self.refresh_pen_list(&resolver);
+        self.update_sync_status();
+        self.draw_pressure_curve(self.window.get_pressure_preset_value());
+    }
+
+    fn apply_localization(&self) {
+        let window = &self.window;
+        window.set_pen_database_menu_item_text(t("PenDatabase").into());
+        window.set_sync_menu_item_text(t("Sync").into());
+        window.set_status_group_text(t("Status").into());
+        window.set_detected_pens_group_text(t("DetectedPens").into());
+        window.set_refresh_pens_button_text(t("Refresh").into());
+        window.set_pressure_group_text(t("Pressure").into());
+        window.set_pressure_description_text(t("PressureDescription").into());
+        window.set_side_buttons_group_text(t("SideButtons").into());
+        window.set_startup_group_text(t("Startup").into());
+        window.set_radial_editor_group_text(t("RadialEditor").into());
+        self.update_pressure_mode_ui();
+        self.update_auto_start_ui();
+        window.set_save_button_text(t("Save").into());
+        window.set_hide_button_text(t("Minimize").into());
+        window.set_updates_button_text(t("CheckUpdates").into());
+        window.set_minimize_window_button_tooltip(t("Minimize").into());
+        window.set_maximize_window_button_tooltip(t("Maximize").into());
+        window.set_close_window_button_tooltip(t("Close").into());
+    }
+
+    fn update_pressure_mode_ui(&self) {
+        let custom = self.window.get_pressure_mode_toggle_checked();
+        self.window.set_pressure_editor_panel_enabled(custom);
+        self.window.set_pressure_mode_text_text(t(if custom { "Custom" } else { "Default" }).into());
+        self.window.set_pressure_mode_text_color(if custom {
+            Color::from_rgb_u8(0x00, 0xB7, 0xFF)
+        } else {
+            Color::from_rgb_u8(0x88, 0x88, 0x88)
+        });
+    }
+
+    // Toggling only marks a pending change; the system autostart entry is written
+    // in save_on_click, so nothing changes on the machine until the user saves.
+    fn auto_start_toggle_on_changed(&self) {
+        self.update_auto_start_ui();
+        self.mark_dirty();
+    }
+
+    fn update_auto_start_ui(&self) {
+        let enabled = self.window.get_auto_start_toggle_checked();
+        self.window.set_auto_start_text_text(t(if enabled { "EnabledState" } else { "DisabledState" }).into());
+        self.window.set_auto_start_text_color(if enabled {
+            Color::from_rgb_u8(0x00, 0xB7, 0xFF)
+        } else {
+            Color::from_rgb_u8(0x88, 0x88, 0x88)
+        });
+    }
+
+    /// Gives up the tray icon, the input hooks and the menu thread.
+    /// Shared by the normal exit and by the update restart, which replaces this
+    /// process and must not leave a ghost tray icon or a live hook behind.
+    pub fn release_resources(&self) {
+        self.device_monitor.borrow_mut().take();
+        // The reader drops first: its handlers hold the radial host.
+        self.reader.borrow_mut().take();
+        self.radial_menu.borrow_mut().take();
+        self.tray.borrow_mut().take();
+    }
+
+    pub fn close_application(&self) {
+        self.release_resources();
+        if let Err(err) = slint::quit_event_loop() {
+            log::write_err("UI", "Event loop could not be stopped", &err);
+        }
+    }
+
+    /// The shared radial host, if it has not been released yet.
+    fn radial_menu(&self) -> Option<Arc<RadialMenuHost>> {
+        self.radial_menu.borrow().clone()
+    }
+}

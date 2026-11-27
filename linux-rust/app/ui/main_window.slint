@@ -1,0 +1,780 @@
+// MainWindow.xaml translated to Slint. Naming: every x:Name element's dynamic facet is a root
+// property `<name>-<facet>`, every XAML event handler is a root callback (see the brief).
+import { Slider, Palette } from "std-widgets.slint";
+import { Sf, SfButton, SfGroupBox, SfToggle, SfMenu, SfMenuItem, SfMenuSeparator, SfScrollArea } from "widgets.slint";
+
+export struct PenLine {
+    text: string,
+    color: color,
+}
+
+export component MainWindow inherits Window {
+    title: "Sky Feather";
+    preferred-width: 900px;
+    preferred-height: 660px;
+    no-frame: true;
+    background: #0C0C0CD9;
+    default-font-size: 13px;
+
+    // ---- window chrome -------------------------------------------------
+    in property <bool> window-maximized: false;
+    callback top-bar-drag-started();
+    callback resize-started(string);
+    callback minimize-window-clicked();
+    callback maximize-window-clicked();
+    callback close-window-clicked();
+    in property <string> minimize-window-button-tooltip: "Minimize";
+    in property <string> maximize-window-button-tooltip: "Maximize";
+    in property <string> close-window-button-tooltip: "Close";
+
+    // ---- top bar ---------------------------------------------------------
+    in property <string> pen-database-menu-item-text: "Pen database";
+    in property <string> sync-menu-item-text: "Sync with OTD…";
+    in property <bool> sync-menu-item-enabled: true;
+    in property <string> sync-status-item-text: "Not synchronized";
+    in property <string> updates-button-text: "Check for updates";
+    in property <bool> updates-button-enabled: true;
+    callback sync-clicked();
+    callback check-updates-clicked();
+    callback language-selected(string);
+
+    // ---- status / detected pens -------------------------------------------
+    in property <string> status-group-text: "Status";
+    in property <string> device-status-text: "Searching for pen…";
+    in property <string> live-status-text: "X —  Y —  Pressure —";
+    in property <string> detected-pens-group-text: "Detected pens";
+    in property <string> refresh-pens-button-text: "Refresh";
+    in property <[PenLine]> pen-list;
+    callback rescan-pens-clicked();
+
+    // ---- pressure ----------------------------------------------------------
+    in property <string> pressure-group-text: "Pressure";
+    in-out property <bool> pressure-mode-toggle-checked: false;
+    in property <bool> pressure-mode-toggle-enabled: false;
+    in property <string> pressure-mode-text-text: "Default";
+    in property <color> pressure-mode-text-color: #888888;
+    in property <bool> pressure-editor-panel-enabled: false;
+    in property <string> pressure-description-text: "Curve: 0 — fast, 3 — linear, 6 — soft";
+    in-out property <int> pressure-preset-value: 3;
+    in property <string> pressure-value-text: "3";
+    in property <string> pressure-curve-commands;
+    in property <string> graph-width-text;
+    in property <string> graph-pressure-text;
+    in property <string> graph-linear-text;
+    in property <string> graph-selected-text;
+    callback pressure-preset-changed(int);
+
+    // ---- side buttons ------------------------------------------------------
+    in property <string> side-buttons-group-text: "Side buttons";
+    in property <string> lower-binding-button-text;
+    in property <bool> lower-binding-button-enabled: true;
+    in property <string> upper-binding-button-text;
+    in property <bool> upper-binding-button-enabled: true;
+    callback lower-binding-clicked();
+    callback upper-binding-clicked();
+
+    // ---- startup -----------------------------------------------------------
+    in property <string> startup-group-text: "Startup";
+    in-out property <bool> auto-start-toggle-checked: false;
+    in property <string> auto-start-text-text: "Off";
+    in property <color> auto-start-text-color: #888888;
+    callback auto-start-toggle-changed();
+
+    // ---- radial editor -----------------------------------------------------
+    in property <string> radial-editor-group-text: "Radial Menu — click a sector to change its binding";
+    in property <image> radial-editor-image;
+    in property <bool> radial-editor-hand: false;
+    callback radial-editor-moved(length, length);
+    callback radial-editor-exited();
+    callback radial-editor-clicked(length, length);
+
+    // ---- bottom row --------------------------------------------------------
+    in property <string> version-text-text;
+    in property <string> save-button-text: "Save";
+    in property <bool> save-button-enabled: false;
+    in property <string> hide-button-text: "Minimize";
+    callback save-clicked();
+    callback hide-clicked();
+
+    // PlaceMenuInsideWindow: x clamped to [0, max(0, window width - menu width)].
+    pure function place-menu-x(wanted: length, menu-width: length) -> length {
+        return max(0px, min(wanted, max(0px, root.width - menu-width)));
+    }
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+        preset-slider.value = root.pressure-preset-value;
+    }
+
+    changed pressure-preset-value => {
+        preset-slider.value = root.pressure-preset-value;
+    }
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // ---- top bar (40 px) ----
+        Rectangle {
+            height: 40px;
+            background: Sf.panel;
+
+            TouchArea {
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                        root.top-bar-drag-started();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: stretch;
+                pen-db-button := SfButton {
+                    height: 40px;
+                    pad-x: 14px;
+                    pad-y: 0px;
+                    text: root.pen-database-menu-item-text;
+                    clicked => {
+                        pen-db-menu.show();
+                    }
+                }
+
+                SfButton {
+                    height: 40px;
+                    pad-x: 14px;
+                    pad-y: 0px;
+                    text: root.updates-button-text;
+                    enabled: root.updates-button-enabled;
+                    clicked => {
+                        root.check-updates-clicked();
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                language-button := SfButton {
+                    width: 40px;
+                    height: 40px;
+                    pad-x: 0px;
+                    pad-y: 0px;
+                    text: "🌐";
+                    font-family: "";
+                    font-size: 17px;
+                    clicked => {
+                        language-menu.show();
+                    }
+                    Tooltip {
+                        text: @markdown("Language");
+                    }
+                }
+
+                SfButton {
+                    width: 40px;
+                    height: 40px;
+                    pad-x: 0px;
+                    pad-y: 0px;
+                    text: "─";
+                    font-family: "";
+                    font-size: 14px;
+                    clicked => {
+                        root.minimize-window-clicked();
+                    }
+                    Tooltip {
+                        text: @markdown("\{root.minimize-window-button-tooltip}");
+                    }
+                }
+
+                SfButton {
+                    width: 40px;
+                    height: 40px;
+                    pad-x: 0px;
+                    pad-y: 0px;
+                    text: root.window-maximized ? "❐" : "□";
+                    font-family: "";
+                    font-size: 15px;
+                    clicked => {
+                        root.maximize-window-clicked();
+                    }
+                    Tooltip {
+                        text: @markdown("\{root.maximize-window-button-tooltip}");
+                    }
+                }
+
+                SfButton {
+                    width: 40px;
+                    height: 40px;
+                    pad-x: 0px;
+                    pad-y: 0px;
+                    text: "×";
+                    font-family: "";
+                    font-size: 18px;
+                    clicked => {
+                        root.close-window-clicked();
+                    }
+                    Tooltip {
+                        text: @markdown("\{root.close-window-button-tooltip}");
+                    }
+                }
+            }
+        }
+
+        // ---- content (Grid Margin=24) ----
+        VerticalLayout {
+            padding: 24px;
+            spacing: 0px;
+
+            // row 0: status (5*) + detected pens (7*)
+            HorizontalLayout {
+                spacing: 8px;
+                SfGroupBox {
+                    horizontal-stretch: 5;
+                    preferred-width: 0px;
+                    header: root.status-group-text;
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: root.device-status-text;
+                            font-family: Sf.mono;
+                            color: #3B78FF;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: root.live-status-text;
+                            font-family: Sf.mono;
+                            color: Sf.muted;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                SfGroupBox {
+                    horizontal-stretch: 7;
+                    preferred-width: 0px;
+                    header: root.detected-pens-group-text;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SfScrollArea {
+                            height: 46px;
+                            horizontal-stretch: 1;
+                            VerticalLayout {
+                                alignment: start;
+                                for line in root.pen-list: Text {
+                                    text: line.text;
+                                    font-family: Sf.mono;
+                                    color: line.color;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: start;
+                            SfButton {
+                                text: root.refresh-pens-button-text;
+                                pad-x: 14px;
+                                pad-y: 5px;
+                                clicked => {
+                                    root.rescan-pens-clicked();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // row 1: left column 390 + radial editor column 430
+            HorizontalLayout {
+                alignment: start;
+                spacing: 0px;
+
+                VerticalLayout {
+                    min-width: 390px;
+                    max-width: 390px;
+                    alignment: start;
+                    spacing: 0px;
+
+                    // Pressure
+                    VerticalLayout {
+                        padding-top: 16px;
+                        SfGroupBox {
+                            header: root.pressure-group-text;
+                            VerticalLayout {
+                                spacing: 0px;
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 9px;
+                                    SfToggle {
+                                        checked <=> root.pressure-mode-toggle-checked;
+                                        enabled: root.pressure-mode-toggle-enabled;
+                                    }
+
+                                    Text {
+                                        text: root.pressure-mode-text-text;
+                                        font-family: Sf.mono;
+                                        color: root.pressure-mode-text-color;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                // PressureEditorPanel
+                                Rectangle {
+                                    opacity: root.pressure-editor-panel-enabled ? 1.0 : 0.35;
+                                    VerticalLayout {
+                                        padding-top: 8px;
+                                        Text {
+                                            text: root.pressure-description-text;
+                                            font-family: Sf.mono;
+                                            color: Sf.text;
+                                            overflow: elide;
+                                        }
+
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 0px;
+                                            // column 0 (88 px): slider + value
+                                            Rectangle {
+                                                min-width: 88px;
+                                                max-width: 88px;
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-top: 10px;
+                                                    spacing: 18px;
+                                                    alignment: start;
+                                                    preset-slider := Slider {
+                                                        orientation: vertical;
+                                                        minimum: 0;
+                                                        maximum: 6;
+                                                        step: 1;
+                                                        min-height: 130px;
+                                                        max-height: 130px;
+                                                        width: 20px;
+                                                        enabled: root.pressure-editor-panel-enabled;
+                                                        changed(v) => {
+                                                            root.pressure-preset-value = Math.round(v);
+                                                            root.pressure-preset-changed(root.pressure-preset-value);
+                                                        }
+                                                    }
+
+                                                    Text {
+                                                        text: root.pressure-value-text;
+                                                        font-family: Sf.mono;
+                                                        font-size: 24px;
+                                                        font-weight: 700;
+                                                        color: #3B78FF;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+
+                                            // column 1 (250 px): the 230x92 curve canvas
+                                            Rectangle {
+                                                min-width: 250px;
+                                                max-width: 250px;
+                                                VerticalLayout {
+                                                    padding-top: 10px;
+                                                    alignment: center;
+                                                    Rectangle {
+                                                        width: 230px;
+                                                        height: 92px;
+                                                        // axes
+                                                        Path {
+                                                            width: 230px;
+                                                            height: 92px;
+                                                            viewbox-width: 230;
+                                                            viewbox-height: 92;
+                                                            commands: "M 28 8 L 28 68";
+                                                            stroke: #666666;
+                                                            stroke-width: 1px;
+                                                        }
+
+                                                        Path {
+                                                            width: 230px;
+                                                            height: 92px;
+                                                            viewbox-width: 230;
+                                                            viewbox-height: 92;
+                                                            commands: "M 28 68 L 158 68";
+                                                            stroke: #666666;
+                                                            stroke-width: 1px;
+                                                        }
+
+                                                        // linear diagonal
+                                                        Path {
+                                                            width: 230px;
+                                                            height: 92px;
+                                                            viewbox-width: 230;
+                                                            viewbox-height: 92;
+                                                            commands: "M 28 68 L 158 8";
+                                                            stroke: #888888;
+                                                            stroke-width: 1px;
+                                                        }
+
+                                                        // selected curve
+                                                        Path {
+                                                            width: 230px;
+                                                            height: 92px;
+                                                            viewbox-width: 230;
+                                                            viewbox-height: 92;
+                                                            commands: root.pressure-curve-commands;
+                                                            stroke: #3B96FF;
+                                                            stroke-width: 2px;
+                                                        }
+
+                                                        Text {
+                                                            x: 0px;
+                                                            y: 0px;
+                                                            text: root.graph-width-text;
+                                                            font-family: Sf.mono;
+                                                            font-size: 10px;
+                                                            color: #666666;
+                                                        }
+
+                                                        Text {
+                                                            x: 72px;
+                                                            y: 70px;
+                                                            text: root.graph-pressure-text;
+                                                            font-family: Sf.mono;
+                                                            font-size: 10px;
+                                                            color: #666666;
+                                                        }
+
+                                                        Text {
+                                                            x: 166px;
+                                                            y: 14px;
+                                                            text: root.graph-linear-text;
+                                                            font-family: Sf.mono;
+                                                            font-size: 10px;
+                                                            color: #888888;
+                                                        }
+
+                                                        Text {
+                                                            x: 166px;
+                                                            y: 39px;
+                                                            text: root.graph-selected-text;
+                                                            font-family: Sf.mono;
+                                                            font-size: 10px;
+                                                            color: #3B96FF;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Side buttons
+                    VerticalLayout {
+                        padding-top: 16px;
+                        SfGroupBox {
+                            header: root.side-buttons-group-text;
+                            VerticalLayout {
+                                spacing: 8px;
+                                SfButton {
+                                    text: root.lower-binding-button-text;
+                                    enabled: root.lower-binding-button-enabled;
+                                    text-align: left;
+                                    pad-x: 10px;
+                                    pad-y: 7px;
+                                    clicked => {
+                                        root.lower-binding-clicked();
+                                    }
+                                }
+
+                                SfButton {
+                                    text: root.upper-binding-button-text;
+                                    enabled: root.upper-binding-button-enabled;
+                                    text-align: left;
+                                    pad-x: 10px;
+                                    pad-y: 7px;
+                                    clicked => {
+                                        root.upper-binding-clicked();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Startup (left header, shrinks to its content)
+                    VerticalLayout {
+                        padding-top: 8px;
+                        HorizontalLayout {
+                            alignment: start;
+                            SfGroupBox {
+                                header: root.startup-group-text;
+                                left-header: true;
+                                pad-x: 14px;
+                                pad-y: 12px;
+                                HorizontalLayout {
+                                    spacing: 9px;
+                                    alignment: start;
+                                    SfToggle {
+                                        checked <=> root.auto-start-toggle-checked;
+                                        toggled => {
+                                            root.auto-start-toggle-changed();
+                                        }
+                                    }
+
+                                    Text {
+                                        text: root.auto-start-text-text;
+                                        font-family: Sf.mono;
+                                        color: root.auto-start-text-color;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Radial editor column (430 px; the group has Margin 12,16,0,0)
+                VerticalLayout {
+                    min-width: 430px;
+                    max-width: 430px;
+                    padding-left: 12px;
+                    padding-top: 16px;
+                    SfGroupBox {
+                        min-height: 410px;
+                        header: root.radial-editor-group-text;
+                        pad-x: 10px;
+                        pad-y: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 378px;
+                                    height: 378px;
+                                    Image {
+                                        width: 378px;
+                                        height: 378px;
+                                        source: root.radial-editor-image;
+                                    }
+
+                                    radial-touch := TouchArea {
+                                        mouse-cursor: root.radial-editor-hand ? MouseCursor.pointer : MouseCursor.default;
+                                        moved => {
+                                            root.radial-editor-moved(self.mouse-x, self.mouse-y);
+                                        }
+                                        clicked => {
+                                            root.radial-editor-clicked(self.mouse-x, self.mouse-y);
+                                        }
+                                    }
+
+                                    // pointer left the surface
+                                    property <bool> hovered: radial-touch.has-hover;
+                                    changed hovered => {
+                                        if (!self.hovered) {
+                                            root.radial-editor-exited();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // row 2: version + Save / Minimize (Margin 0,16,0,0)
+            HorizontalLayout {
+                padding-top: 16px;
+                spacing: 8px;
+                Text {
+                    text: root.version-text-text;
+                    font-family: Sf.mono;
+                    color: Sf.muted;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                SfButton {
+                    text: root.save-button-text;
+                    enabled: root.save-button-enabled;
+                    pad-x: 20px;
+                    pad-y: 8px;
+                    clicked => {
+                        root.save-clicked();
+                    }
+                }
+
+                SfButton {
+                    text: root.hide-button-text;
+                    pad-x: 20px;
+                    pad-y: 8px;
+                    clicked => {
+                        root.hide-clicked();
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- menus (window-level popups, under their buttons, clamped inside the window) ----
+    pen-db-menu := SfMenu {
+        menu-width: 240px;
+        menu-x: root.place-menu-x(pen-db-button.absolute-position.x, self.menu-width);
+        menu-y: pen-db-button.absolute-position.y + pen-db-button.height;
+        SfMenuItem {
+            text: root.sync-menu-item-text;
+            enabled: root.sync-menu-item-enabled;
+            clicked => {
+                root.sync-clicked();
+            }
+        }
+
+        SfMenuSeparator { }
+
+        SfMenuItem {
+            text: root.sync-status-item-text;
+            enabled: false;
+        }
+    }
+
+    language-menu := SfMenu {
+        menu-width: 78px;
+        menu-x: root.place-menu-x(language-button.absolute-position.x + language-button.width - self.menu-width, self.menu-width);
+        menu-y: language-button.absolute-position.y + language-button.height;
+        SfMenuItem {
+            text: "EN";
+            centered: true;
+            pad-x: 18px;
+            clicked => {
+                root.language-selected("EN");
+            }
+        }
+
+        SfMenuItem {
+            text: "UA";
+            centered: true;
+            pad-x: 18px;
+            clicked => {
+                root.language-selected("UA");
+            }
+        }
+
+        SfMenuItem {
+            text: "RU";
+            centered: true;
+            pad-x: 18px;
+            clicked => {
+                root.language-selected("RU");
+            }
+        }
+    }
+
+    // ---- resize strips (7 px), only while not maximized ----
+    TouchArea {
+        x: 7px;
+        y: 0px;
+        width: root.width - 14px;
+        height: 7px;
+        enabled: !root.window-maximized;
+        mouse-cursor: MouseCursor.ns-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.resize-started("n");
+            }
+        }
+    }
+
+    TouchArea {
+        x: 7px;
+        y: root.height - 7px;
+        width: root.width - 14px;
+        height: 7px;
+        enabled: !root.window-maximized;
+        mouse-cursor: MouseCursor.ns-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.resize-started("s");
+            }
+        }
+    }
+
+    TouchArea {
+        x: 0px;
+        y: 7px;
+        width: 7px;
+        height: root.height - 14px;
+        enabled: !root.window-maximized;
+        mouse-cursor: MouseCursor.ew-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.resize-started("w");
+            }
+        }
+    }
+
+    TouchArea {
+        x: root.width - 7px;
+        y: 7px;
+        width: 7px;
+        height: root.height - 14px;
+        enabled: !root.window-maximized;
+        mouse-cursor: MouseCursor.ew-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.resize-started("e");
+            }
+        }
+    }
+
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: 7px;
+        height: 7px;
+        enabled: !root.window-maximized;
+        mouse-cursor: MouseCursor.nwse-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.resize-started("nw");
+            }
+        }
+    }
+
+    TouchArea {
+        x: root.width - 7px;
+        y: 0px;
+        width: 7px;
+        height: 7px;
+        enabled: !root.window-maximized;
+        mouse-cursor: MouseCursor.nesw-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.resize-started("ne");
+            }
+        }
+    }
+
+    TouchArea {
+        x: 0px;
+        y: root.height - 7px;
+        width: 7px;
+        height: 7px;
+        enabled: !root.window-maximized;
+        mouse-cursor: MouseCursor.nesw-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.resize-started("sw");
+            }
+        }
+    }
+
+    TouchArea {
+        x: root.width - 7px;
+        y: root.height - 7px;
+        width: 7px;
+        height: 7px;
+        enabled: !root.window-maximized;
+        mouse-cursor: MouseCursor.nwse-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.resize-started("se");
+            }
+        }
+    }
+}

@@ -1,0 +1,54 @@
+// Replaces WPF MessageBox.Show(.., YesNo): wrapped body text, Yes / No, dark palette.
+// The window title is the built-in `title` property.
+import { Sf, SfButton } from "widgets.slint";
+
+export component ConfirmDialog inherits Window {
+    width: 460px;
+    height: 190px;
+    background: Sf.panel;
+    default-font-size: 13px;
+
+    in property <string> body-text;
+    in property <string> yes-text: "Yes";
+    in property <string> no-text: "No";
+    callback answered(bool);
+    // Rust cannot set the built-in `title`; this property carries the MessageBox caption.
+    in property <string> window-title;
+    title: root.window-title;
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 16px;
+
+        Text {
+            text: root.body-text;
+            font-family: Sf.mono;
+            color: Sf.text;
+            wrap: word-wrap;
+            vertical-alignment: top;
+            vertical-stretch: 1;
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            SfButton {
+                text: root.yes-text;
+                pad-x: 20px;
+                pad-y: 8px;
+                clicked => {
+                    root.answered(true);
+                }
+            }
+
+            SfButton {
+                text: root.no-text;
+                pad-x: 20px;
+                pad-y: 8px;
+                clicked => {
+                    root.answered(false);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,773 @@
+//! Translation of `RadialWindow.xaml(.cs)`: the radial menu overlay.
+//!
+//! The WPF topmost / no-activate window becomes a Wayland layer-shell surface
+//! (`Layer::Overlay`, no keyboard interactivity) drawn with `wl_shm` software
+//! buffers; the pre-rendered tiles are composited with `tiny-skia`. The window
+//! owns the whole Wayland client state of the host thread (registry, outputs,
+//! seat, shm), because every protocol handler needs `&mut` access to it; it is
+//! touched on the host thread only, so it needs no locking.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sky_feather_base::{log, Config, Point};
+use sky_feather_input::action_executor;
+use sky_feather_input::pen_screen_mapper;
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData},
+    delegate_registry,
+    output::{OutputHandler, OutputInfo, OutputState},
+    reexports::client::{
+        globals::registry_queue_init,
+        protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+        Connection, EventQueue, QueueHandle,
+    },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        Capability, SeatHandler, SeatState,
+    },
+    shell::{
+        wlr_layer::{
+            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
+        WaylandSurface,
+    },
+    shm::{slot::SlotPool, Shm, ShmHandler},
+};
+use tiny_skia::{BlendMode, FilterQuality, Pixmap, PixmapPaint, Transform};
+
+use crate::radial_menu_host::unpack;
+use crate::radial_renderer::{
+    build_bitmap_cache, region_at, RadialBitmapCache, RadialBitmapTile, CENTER_REGION, CX, CY,
+    HOVER_DURATION_MS, HOVER_SCALE, OUTER, SECTOR_HOVER_SCALE, SIZE,
+};
+
+/// Linux pointer button codes (`linux/input-event-codes.h`).
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+
+/// `LogarithmicMatrixAnimation.Strength`.
+const STRENGTH: f64 = 5.0;
+
+/// `LogarithmicMatrixAnimation`, reduced to the scalar scale it animates (every
+/// matrix in the window is a uniform scale about the ring centre): the value at
+/// time `t` (0..1 over the hover duration) is
+/// `from + (to - from) * ln(1 + (e^5 - 1) * t) / 5`.
+#[derive(Clone, Copy)]
+struct Animation {
+    from: f64,
+    to: f64,
+    start: Instant,
+}
+
+impl Animation {
+    fn finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start) >= Duration::from_millis(HOVER_DURATION_MS)
+    }
+
+    fn value(&self, now: Instant) -> f64 {
+        let elapsed = now.saturating_duration_since(self.start).as_secs_f64();
+        let time = (elapsed / (HOVER_DURATION_MS as f64 / 1000.0)).clamp(0.0, 1.0);
+        let progress = (1.0 + (STRENGTH.exp() - 1.0) * time).ln() / STRENGTH;
+        self.from + (self.to - self.from) * progress
+    }
+}
+
+/// The scale of one layer: the explicitly set value plus the running animation, if
+/// any (the `MatrixTransform` with its `BeginAnimation`).
+#[derive(Clone, Copy)]
+struct LayerScale {
+    value: f64,
+    animation: Option<Animation>,
+}
+
+impl LayerScale {
+    fn identity() -> Self {
+        Self::fixed(1.0)
+    }
+
+    /// `BeginAnimation(.., null)` followed by an explicit `Matrix = ..`.
+    fn fixed(value: f64) -> Self {
+        Self { value, animation: None }
+    }
+
+    /// The animated value when an animation runs, else the explicit one.
+    fn current(&self, now: Instant) -> f64 {
+        self.animation.map_or(self.value, |a| a.value(now))
+    }
+
+    /// `AnimateMatrix` with `HandoffBehavior.SnapshotAndReplace`: starts from the
+    /// current animated value.
+    fn animate_to(&mut self, target: f64, now: Instant) {
+        let from = self.current(now);
+        self.animation = Some(Animation { from, to: target, start: now });
+    }
+
+    /// An animation that has run to its end holds its final value.
+    fn settle(&mut self, now: Instant) {
+        if let Some(animation) = self.animation {
+            if animation.finished(now) {
+                self.value = animation.to;
+                self.animation = None;
+            }
+        }
+    }
+}
+
+/// One of the nine normal tile layers (`_normalLayers` + `_normalTransforms`).
+struct NormalLayer {
+    opacity: f64,
+    scale: LayerScale,
+}
+
+/// The active overlay (`_activeOverlay` + `_activeTransform`): the highlight tile
+/// with this index, or none.
+struct ActiveOverlay {
+    tile: Option<usize>,
+    opacity: f64,
+    scale: LayerScale,
+}
+
+fn fresh_layers() -> Vec<NormalLayer> {
+    (0..9).map(|_| NormalLayer { opacity: 1.0, scale: LayerScale::identity() }).collect()
+}
+
+fn fresh_overlay() -> ActiveOverlay {
+    ActiveOverlay { tile: None, opacity: 0.0, scale: LayerScale::identity() }
+}
+
+/// The output's rectangle in global logical coordinates.
+/// `(left, top, width, height)`.
+type OutputRect = (i32, i32, i32, i32);
+
+fn output_rect(info: &OutputInfo) -> Option<OutputRect> {
+    if let (Some((x, y)), Some((w, h))) = (info.logical_position, info.logical_size) {
+        return Some((x, y, w, h));
+    }
+    let (x, y) = info.location;
+    let mode = info.modes.iter().find(|m| m.current)?;
+    let scale = info.scale_factor.max(1);
+    Some((x, y, mode.dimensions.0 / scale, mode.dimensions.1 / scale))
+}
+
+pub struct RadialWindow {
+    config: Config,
+    qh: QueueHandle<RadialWindow>,
+    registry_state: RegistryState,
+    output_state: OutputState,
+    seat_state: SeatState,
+    shm: Shm,
+    compositor: CompositorState,
+    layer_shell: LayerShell,
+    pool: SlotPool,
+    pointer: Option<wl_pointer::WlPointer>,
+
+    /// The mapped layer surface; `None` while the menu is hidden.
+    layer: Option<LayerSurface>,
+    /// Whether the first `configure` of the current surface has arrived.
+    configured: bool,
+    /// The window's top-left corner in global logical coordinates.
+    origin: (i32, i32),
+    /// Integer buffer scale of the current surface.
+    scale: i32,
+    /// Something changed since the last frame that was drawn.
+    dirty: bool,
+
+    bitmap_cache: RadialBitmapCache,
+    normal_layers: Vec<NormalLayer>,
+    active: ActiveOverlay,
+    selected: i32,
+    armed: bool,
+    closing: bool,
+
+    /// The host's `_latestHover`, shared with the host's `hover`.
+    latest_hover: Arc<AtomicU64>,
+    rendered_hover: u64,
+    hover_rendering: bool,
+}
+
+impl RadialWindow {
+    /// Connects to the compositor and builds the window with its bitmap cache.
+    /// The `WPF` warm-up (`Prepare`, off-screen show, `_warmupLayers`) only
+    /// pre-heats WPF's GPU caches and has no counterpart here.
+    pub fn connect(
+        config: Config, latest_hover: Arc<AtomicU64>,
+    ) -> Result<(Self, Connection, EventQueue<Self>), String> {
+        let conn = Connection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
+        let (globals, mut event_queue) =
+            registry_queue_init::<Self>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
+        let qh = event_queue.handle();
+        let compositor = CompositorState::bind(&globals, &qh)
+            .map_err(|e| format!("wl_compositor unavailable: {e}"))?;
+        let layer_shell =
+            LayerShell::bind(&globals, &qh).map_err(|e| format!("layer-shell unavailable: {e}"))?;
+        let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm unavailable: {e}"))?;
+        let pool = SlotPool::new((SIZE * SIZE) as usize * 4, &shm)
+            .map_err(|e| format!("shm pool: {e}"))?;
+        let (bitmap_cache, normal_layers) = draw_cache(&config);
+        let hover_now = latest_hover.load(Ordering::SeqCst);
+        let mut window = Self {
+            config,
+            qh: qh.clone(),
+            registry_state: RegistryState::new(&globals),
+            output_state: OutputState::new(&globals, &qh),
+            seat_state: SeatState::new(&globals, &qh),
+            shm,
+            compositor,
+            layer_shell,
+            pool,
+            pointer: None,
+            layer: None,
+            configured: false,
+            origin: (0, 0),
+            scale: 1,
+            dirty: false,
+            bitmap_cache,
+            normal_layers,
+            active: fresh_overlay(),
+            selected: -1,
+            armed: false,
+            closing: false,
+            latest_hover,
+            rendered_hover: hover_now,
+            hover_rendering: false,
+        };
+        // Outputs and seats announce themselves in two rounds (wl_output, then xdg_output).
+        for _ in 0..2 {
+            event_queue.roundtrip(&mut window).map_err(|e| format!("wayland roundtrip: {e}"))?;
+        }
+        Ok((window, conn, event_queue))
+    }
+
+    /// Replaces the window's contents with ones built from `config`: the host's
+    /// `Refresh` (destroy the old window, build a new one).
+    pub fn rebuild(&mut self, config: Config) {
+        self.destroy();
+        self.config = config;
+        self.closing = false;
+        self.draw();
+    }
+
+    fn draw(&mut self) {
+        let (cache, layers) = draw_cache(&self.config);
+        self.bitmap_cache = cache;
+        self.normal_layers = layers;
+        self.active = fresh_overlay();
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------ show / hide
+
+    pub fn show_at_cursor(&mut self, at: Option<Point>) {
+        // Fall back to the centre of the pen's output when no point is given.
+        let p = at.unwrap_or_else(|| {
+            let m = pen_screen_mapper::current();
+            Point::new(m.left + m.width / 2, m.top + m.height / 2)
+        });
+
+        let mut outputs: Vec<(wl_output::WlOutput, OutputRect, i32)> = Vec::new();
+        for output in self.output_state.outputs() {
+            if let Some(info) = self.output_state.info(&output) {
+                if let Some(rect) = output_rect(&info) {
+                    outputs.push((output, rect, info.scale_factor.max(1)));
+                }
+            }
+        }
+        let contains = |r: &OutputRect| {
+            p.x >= r.0 && p.x < r.0 + r.2 && p.y >= r.1 && p.y < r.1 + r.3
+        };
+        let chosen = outputs.iter().find(|o| contains(&o.1)).or_else(|| outputs.first());
+        let Some((output, working, output_scale)) = chosen else {
+            log::write("RADIAL", "no output available, menu not shown");
+            return;
+        };
+
+        // Clamp only by the selectable ring radius, not by half of the larger
+        // transparent window. This is the minimum inward shift that keeps every
+        // radial sector reachable at a screen edge.
+        let radius = OUTER.ceil() as i32;
+        let (left, top, width, height) = *working;
+        let center_x = p.x.max(left + radius).min(left + width - radius);
+        let center_y = p.y.max(top + radius).min(top + height - radius);
+        let half = (SIZE / 2.0) as i32;
+        let x = center_x - half;
+        let y = center_y - half;
+
+        self.origin = (x, y);
+        self.scale = *output_scale;
+        self.configured = false;
+
+        let surface = self.compositor.create_surface(&self.qh);
+        let layer = self.layer_shell.create_layer_surface(
+            &self.qh,
+            surface,
+            Layer::Overlay,
+            Some("sky-feather-radial"),
+            Some(output),
+        );
+        layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+        layer.set_size(SIZE as u32, SIZE as u32);
+        layer.set_margin(y - top, 0, 0, x - left);
+        // The overlay must never take focus: it sits on top of the app the user
+        // is working in, and the action it fires (Ctrl+Z, Backspace, ...) has to
+        // reach THAT app, not this window.
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_exclusive_zone(-1);
+        if layer.set_buffer_scale(self.scale as u32).is_err() {
+            log::write("RADIAL", "wl_surface buffer scale unsupported");
+        }
+        layer.commit();
+        self.layer = Some(layer);
+        self.armed = true;
+        self.dirty = true;
+        // NOT translated: `InstallDismissHooks` / `RemoveDismissHooks`. The original
+        // installs low-level mouse and keyboard hooks that dismiss the menu on any
+        // outside click or key press while the input still passes on. A Wayland
+        // client has no global input hooks, so there is no counterpart in this wave.
+    }
+
+    pub fn hide_menu(&mut self) {
+        if self.closing {
+            return;
+        }
+        self.armed = false;
+        self.reset_visual_state();
+        // Dropping the layer surface unmaps it; a new one is created on the next show.
+        self.layer = None;
+        self.configured = false;
+        // The frame callbacks stop with the surface: the hover rendering ends with it.
+        self.hover_rendering = false;
+    }
+
+    pub fn destroy(&mut self) {
+        if self.closing {
+            return;
+        }
+        self.hide_menu();
+        self.closing = true;
+        self.armed = false;
+        self.hover_rendering = false;
+        self.normal_layers = fresh_layers();
+        self.active = fresh_overlay();
+    }
+
+    // ------------------------------------------------------- hover rendering
+
+    /// The host's `StartHoverRendering`: from here on every frame callback reads
+    /// the latest hover point.
+    pub fn start_hover_rendering(&mut self) {
+        self.rendered_hover = self.latest_hover.load(Ordering::SeqCst);
+        self.hover_rendering = true;
+    }
+
+    /// The host's `StopHoverRendering`.
+    pub fn stop_hover_rendering(&mut self) {
+        self.hover_rendering = false;
+    }
+
+    /// The host's `RenderLatestHover`, run on every frame callback.
+    fn render_latest_hover(&mut self) {
+        if !self.hover_rendering {
+            return;
+        }
+        let packed = self.latest_hover.load(Ordering::SeqCst);
+        if packed == self.rendered_hover {
+            return;
+        }
+        self.rendered_hover = packed;
+        self.update_hover(unpack(packed));
+    }
+
+    // ------------------------------------------------------------ geometry
+
+    /// Converts a global logical screen point into surface coordinates, returning
+    /// `None` when the point is outside this window.
+    fn to_surface(&self, screen: Point) -> Option<(f64, f64)> {
+        self.layer.as_ref()?;
+        let local_x = screen.x - self.origin.0;
+        let local_y = screen.y - self.origin.1;
+        let size = SIZE as i32;
+        if local_x < 0 || local_x >= size || local_y < 0 || local_y >= size {
+            return None;
+        }
+        Some((local_x as f64, local_y as f64))
+    }
+
+    /// Highlights the region the hovering pen is over, from the HID point.
+    pub fn update_hover(&mut self, screen: Point) {
+        if self.closing || !self.armed {
+            return;
+        }
+        let next = self.to_surface(screen).map_or(-1, |(x, y)| region_at(x, y));
+        if next == self.selected {
+            return;
+        }
+        self.select_region(next);
+    }
+
+    fn select_region(&mut self, next: i32) {
+        let now = Instant::now();
+        self.dirty = true;
+        if self.selected >= 0 && self.active.tile.is_some() {
+            let outgoing_scale = self.active.scale.current(now);
+            if let Some(old) = self.normal_layers.get_mut(self.selected as usize) {
+                old.scale = LayerScale::fixed(outgoing_scale);
+                old.opacity = 1.0;
+                old.scale.animate_to(1.0, now);
+            }
+        }
+
+        self.active.opacity = 0.0;
+        self.active.tile = None;
+        self.selected = next;
+        self.active.scale = LayerScale::identity();
+        if next < 0 {
+            return;
+        }
+
+        let Some(normal) = self.normal_layers.get_mut(next as usize) else { return };
+        let start_scale = normal.scale.current(now);
+        normal.scale = LayerScale::identity();
+        normal.opacity = 0.0;
+        self.active.tile = Some(next as usize);
+        self.active.opacity = 1.0;
+        self.active.scale = LayerScale::fixed(start_scale);
+        let hover_scale = if next == CENTER_REGION { HOVER_SCALE } else { SECTOR_HOVER_SCALE };
+        self.active.scale.animate_to(hover_scale, now);
+    }
+
+    fn reset_visual_state(&mut self) {
+        self.selected = -1;
+        self.active.scale = LayerScale::identity();
+        self.active.opacity = 0.0;
+        self.active.tile = None;
+        for layer in &mut self.normal_layers {
+            layer.scale = LayerScale::identity();
+            layer.opacity = 1.0;
+        }
+        self.dirty = true;
+    }
+
+    // --------------------------------------------------------------- actions
+
+    /// Fires the action bound to a region (centre or sector), if any.
+    fn execute_region(&self, region: i32) {
+        if region == CENTER_REGION {
+            action_executor::execute(self.config.radial_center.kind, &self.config.radial_center.value);
+        } else if region >= 0 && (region as usize) < self.config.radial.len() {
+            let selected = &self.config.radial[region as usize];
+            action_executor::execute(selected.kind, &selected.value);
+        }
+    }
+
+    /// Commits a pen tap using the HID pen coordinate in global logical pixels.
+    /// This is the single authoritative path: selection is driven by the HID
+    /// stream, not by pointer events, so it does not depend on the window being
+    /// active or foreground.
+    pub fn handle_pen_tap(&mut self, screen: Point) {
+        if self.closing || !self.armed {
+            return;
+        }
+
+        // Tap outside the window: dismiss.
+        let Some((x, y)) = self.to_surface(screen) else {
+            self.hide_menu();
+            return;
+        };
+
+        let region = region_at(x, y);
+        self.hide_menu();
+        self.execute_region(region);
+    }
+
+    /// Mouse path (`Surface_OnMouseLeftButtonDown`), for opening the menu from the
+    /// app UI with a mouse. Pen input never relies on it: it goes through
+    /// `update_hover` / `handle_pen_tap`.
+    fn surface_on_mouse_left_button_down(&mut self, position: (f64, f64)) {
+        if self.closing {
+            return;
+        }
+        let region = region_at(position.0, position.1);
+        self.hide_menu();
+        self.execute_region(region);
+    }
+
+    /// `Surface_OnMouseRightButtonDown`.
+    fn surface_on_mouse_right_button_down(&mut self) {
+        self.hide_menu();
+    }
+
+    // ------------------------------------------------------------- drawing
+
+    /// Composes one frame: transparent clear, background at opacity 1, the nine
+    /// normal tiles (opacity, scale), then the active overlay.
+    fn compose(&self, now: Instant) -> Option<Pixmap> {
+        let s = self.scale.max(1) as f64;
+        let side = (SIZE * s) as u32;
+        let mut target = Pixmap::new(side, side)?;
+        let cache = &self.bitmap_cache;
+
+        let background_fit = SIZE / cache.background.width() as f64 * s;
+        target.draw_pixmap(
+            0,
+            0,
+            cache.background.as_ref(),
+            &tile_paint(1.0),
+            Transform::from_scale(background_fit as f32, background_fit as f32),
+            None,
+        );
+        for (layer, tile) in self.normal_layers.iter().zip(&cache.normal_regions) {
+            if layer.opacity > 0.0 {
+                draw_tile(&mut target, tile, layer.opacity, layer.scale.current(now), s, cache.render_scale);
+            }
+        }
+        if let Some(index) = self.active.tile {
+            if let Some(tile) = cache.highlights.get(index) {
+                draw_tile(&mut target, tile, self.active.opacity, self.active.scale.current(now), s, cache.render_scale);
+            }
+        }
+        Some(target)
+    }
+
+    /// Draws (when `redraw`) and commits; with `request_frame` also asks for the
+    /// next frame callback.
+    fn present(&mut self, redraw: bool, request_frame: bool) {
+        let Some(layer) = self.layer.clone() else { return };
+        if redraw {
+            let now = Instant::now();
+            if let Some(pixmap) = self.compose(now) {
+                let side = pixmap.width() as i32;
+                match self.pool.create_buffer(side, side, side * 4, wl_shm::Format::Argb8888) {
+                    Ok((buffer, canvas)) => {
+                        // tiny-skia is premultiplied RGBA, ARGB8888 is BGRA in memory.
+                        let (dst_pixels, _) = canvas.as_chunks_mut::<4>();
+                        let (src_pixels, _) = pixmap.data().as_chunks::<4>();
+                        for (dst, src) in dst_pixels.iter_mut().zip(src_pixels) {
+                            dst[0] = src[2];
+                            dst[1] = src[1];
+                            dst[2] = src[0];
+                            dst[3] = src[3];
+                        }
+                        layer.wl_surface().damage_buffer(0, 0, side, side);
+                        if buffer.attach_to(layer.wl_surface()).is_err() {
+                            log::write("RADIAL", "buffer attach failed");
+                        }
+                    }
+                    Err(e) => log::write_err("RADIAL", "shm buffer", &e),
+                }
+            }
+            for normal in &mut self.normal_layers {
+                normal.scale.settle(now);
+            }
+            self.active.scale.settle(now);
+        }
+        if request_frame {
+            let surface = layer.wl_surface();
+            surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+        }
+        layer.commit();
+    }
+
+    /// One frame callback: read the latest hover point, advance the animations,
+    /// redraw only when something changed.
+    fn on_frame(&mut self) {
+        self.render_latest_hover();
+        let animating =
+            self.active.scale.animation.is_some() || self.normal_layers.iter().any(|l| l.scale.animation.is_some());
+        let redraw = std::mem::take(&mut self.dirty) || animating;
+        self.present(redraw, true);
+    }
+
+    fn owns_surface(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.layer.as_ref().is_some_and(|l| l.wl_surface() == surface)
+    }
+}
+
+/// `Draw`: renders the bitmap cache and the nine normal layers. The nine
+/// highlight tiles are only used through the active overlay.
+fn draw_cache(config: &Config) -> (RadialBitmapCache, Vec<NormalLayer>) {
+    (build_bitmap_cache(&config.radial, "×", 25.0), fresh_layers())
+}
+
+fn tile_paint(opacity: f64) -> PixmapPaint {
+    PixmapPaint {
+        opacity: opacity as f32,
+        blend_mode: BlendMode::SourceOver,
+        quality: FilterQuality::Bilinear,
+    }
+}
+
+/// Draws a tile with
+/// `scale(s) · scale_about((CX, CY), layer_scale) · translate(bounds.x, bounds.y) · scale(1 / render_scale)`.
+fn draw_tile(
+    target: &mut Pixmap, tile: &RadialBitmapTile, opacity: f64, layer_scale: f64, s: f64, render_scale: f64,
+) {
+    let ls = layer_scale as f32;
+    let about = Transform::from_row(ls, 0.0, 0.0, ls, (CX as f32) * (1.0 - ls), (CY as f32) * (1.0 - ls));
+    let transform = Transform::from_scale(s as f32, s as f32)
+        .pre_concat(about)
+        .pre_concat(Transform::from_translate(tile.bounds.x as f32, tile.bounds.y as f32))
+        .pre_concat(Transform::from_scale((1.0 / render_scale) as f32, (1.0 / render_scale) as f32));
+    target.draw_pixmap(0, 0, tile.source.as_ref(), &tile_paint(opacity), transform, None);
+}
+
+impl CompositorHandler for RadialWindow {
+    fn scale_factor_changed(
+        &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
+        if !self.owns_surface(surface) {
+            return;
+        }
+        self.scale = new_factor.max(1);
+        if let Some(layer) = &self.layer {
+            if layer.set_buffer_scale(self.scale as u32).is_err() {
+                log::write("RADIAL", "wl_surface buffer scale unsupported");
+            }
+        }
+        self.dirty = true;
+        if self.configured {
+            self.present(true, false);
+            self.dirty = false;
+        }
+    }
+
+    fn transform_changed(
+        &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _surface: &wl_surface::WlSurface,
+        _new_transform: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(
+        &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface,
+        _time: u32,
+    ) {
+        if self.owns_surface(surface) && self.configured {
+            self.on_frame();
+        }
+    }
+
+    fn surface_enter(
+        &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for RadialWindow {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
+
+    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
+
+    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
+}
+
+impl LayerShellHandler for RadialWindow {
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        // The compositor took the surface away: same as hiding the menu.
+        if self.layer.as_ref() == Some(layer) {
+            self.hide_menu();
+        }
+    }
+
+    fn configure(
+        &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface,
+        _configure: LayerSurfaceConfigure, _serial: u32,
+    ) {
+        if self.layer.as_ref() != Some(layer) {
+            return;
+        }
+        // First `configure` -> first frame, which starts the frame-callback chain.
+        if !self.configured {
+            self.configured = true;
+            self.dirty = false;
+            self.present(true, true);
+        } else {
+            self.present(true, false);
+        }
+    }
+}
+
+impl SeatHandler for RadialWindow {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        // Pointer only: the overlay never binds a keyboard, so it can never take focus.
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            match self.seat_state.get_pointer(qh, &seat) {
+                Ok(pointer) => self.pointer = Some(pointer),
+                Err(e) => log::write_err("RADIAL", "wl_pointer", &e),
+            }
+        }
+    }
+
+    fn remove_capability(
+        &mut self, _conn: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability,
+    ) {
+        if capability == Capability::Pointer {
+            if let Some(pointer) = self.pointer.take() {
+                pointer.release();
+            }
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl PointerHandler for RadialWindow {
+    fn pointer_frame(
+        &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            if !self.owns_surface(&event.surface) {
+                continue;
+            }
+            if let PointerEventKind::Press { button, .. } = event.kind {
+                match button {
+                    BTN_LEFT => self.surface_on_mouse_left_button_down(event.position),
+                    BTN_RIGHT => self.surface_on_mouse_right_button_down(),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+impl ShmHandler for RadialWindow {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+delegate_registry!(RadialWindow);
+
+impl ProvidesRegistryState for RadialWindow {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+smithay_client_toolkit::delegate_dispatch2!(RadialWindow);

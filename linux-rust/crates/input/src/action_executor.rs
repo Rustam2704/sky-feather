@@ -1,0 +1,218 @@
+//! Translation of `ActionExecutor.cs`.
+//!
+//! Windows `SendInput` becomes one uinput virtual device, created once (in
+//! [`init`], also lazily on first use) and kept for the life of the process.
+
+use crate::screenshot_service;
+use evdev::uinput::VirtualDevice;
+use evdev::{AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode};
+use sky_feather_base::{log, ActionKind};
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+
+static DEVICE: Mutex<Option<VirtualDevice>> = Mutex::new(None);
+
+const LETTERS: [KeyCode; 26] = [
+    KeyCode::KEY_A, KeyCode::KEY_B, KeyCode::KEY_C, KeyCode::KEY_D, KeyCode::KEY_E, KeyCode::KEY_F,
+    KeyCode::KEY_G, KeyCode::KEY_H, KeyCode::KEY_I, KeyCode::KEY_J, KeyCode::KEY_K, KeyCode::KEY_L,
+    KeyCode::KEY_M, KeyCode::KEY_N, KeyCode::KEY_O, KeyCode::KEY_P, KeyCode::KEY_Q, KeyCode::KEY_R,
+    KeyCode::KEY_S, KeyCode::KEY_T, KeyCode::KEY_U, KeyCode::KEY_V, KeyCode::KEY_W, KeyCode::KEY_X,
+    KeyCode::KEY_Y, KeyCode::KEY_Z,
+];
+
+/// Indexed by the digit value (0..=9).
+const DIGITS: [KeyCode; 10] = [
+    KeyCode::KEY_0, KeyCode::KEY_1, KeyCode::KEY_2, KeyCode::KEY_3, KeyCode::KEY_4,
+    KeyCode::KEY_5, KeyCode::KEY_6, KeyCode::KEY_7, KeyCode::KEY_8, KeyCode::KEY_9,
+];
+
+/// F1..=F24 (index 0..=23); the kernel numbers F11/F12 and F13..F24 apart from F1..F10.
+const FUNCTION_KEYS: [KeyCode; 24] = [
+    KeyCode::KEY_F1, KeyCode::KEY_F2, KeyCode::KEY_F3, KeyCode::KEY_F4, KeyCode::KEY_F5,
+    KeyCode::KEY_F6, KeyCode::KEY_F7, KeyCode::KEY_F8, KeyCode::KEY_F9, KeyCode::KEY_F10,
+    KeyCode::KEY_F11, KeyCode::KEY_F12, KeyCode::KEY_F13, KeyCode::KEY_F14, KeyCode::KEY_F15,
+    KeyCode::KEY_F16, KeyCode::KEY_F17, KeyCode::KEY_F18, KeyCode::KEY_F19, KeyCode::KEY_F20,
+    KeyCode::KEY_F21, KeyCode::KEY_F22, KeyCode::KEY_F23, KeyCode::KEY_F24,
+];
+
+/// NUM0..NUM9, indexed by the digit value.
+const KEYPAD_DIGITS: [KeyCode; 10] = [
+    KeyCode::KEY_KP0, KeyCode::KEY_KP1, KeyCode::KEY_KP2, KeyCode::KEY_KP3, KeyCode::KEY_KP4,
+    KeyCode::KEY_KP5, KeyCode::KEY_KP6, KeyCode::KEY_KP7, KeyCode::KEY_KP8, KeyCode::KEY_KP9,
+];
+
+/// The named tokens of the chord table (upper case).
+const NAMED_KEYS: &[(&str, KeyCode)] = &[
+    ("CTRL", KeyCode::KEY_LEFTCTRL),
+    ("SHIFT", KeyCode::KEY_LEFTSHIFT),
+    ("ALT", KeyCode::KEY_LEFTALT),
+    ("WIN", KeyCode::KEY_LEFTMETA),
+    ("WINDOWS", KeyCode::KEY_LEFTMETA),
+    ("ESC", KeyCode::KEY_ESC),
+    ("TAB", KeyCode::KEY_TAB),
+    ("ENTER", KeyCode::KEY_ENTER),
+    ("RETURN", KeyCode::KEY_ENTER),
+    ("SPACE", KeyCode::KEY_SPACE),
+    ("DELETE", KeyCode::KEY_DELETE),
+    ("BACKSPACE", KeyCode::KEY_BACKSPACE),
+    ("INSERT", KeyCode::KEY_INSERT),
+    ("HOME", KeyCode::KEY_HOME),
+    ("END", KeyCode::KEY_END),
+    ("PAGEUP", KeyCode::KEY_PAGEUP),
+    ("PAGEDOWN", KeyCode::KEY_PAGEDOWN),
+    ("LEFT", KeyCode::KEY_LEFT),
+    ("UP", KeyCode::KEY_UP),
+    ("RIGHT", KeyCode::KEY_RIGHT),
+    ("DOWN", KeyCode::KEY_DOWN),
+    ("OEM_PLUS", KeyCode::KEY_EQUAL),
+    ("OEM_MINUS", KeyCode::KEY_MINUS),
+    ("OEM_COMMA", KeyCode::KEY_COMMA),
+    ("OEM_PERIOD", KeyCode::KEY_DOT),
+    ("NUM_ADD", KeyCode::KEY_KPPLUS),
+    ("NUM_SUBTRACT", KeyCode::KEY_KPMINUS),
+    ("NUM_MULTIPLY", KeyCode::KEY_KPASTERISK),
+    ("NUM_DIVIDE", KeyCode::KEY_KPSLASH),
+    ("PRINT", KeyCode::KEY_SYSRQ),
+];
+
+fn device() -> MutexGuard<'static, Option<VirtualDevice>> {
+    DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Creates the virtual input device. Called once at start-up; also done lazily
+/// by [`execute`] if it did not succeed the first time.
+pub fn init() {
+    ensure_device(&mut device());
+}
+
+fn ensure_device(slot: &mut Option<VirtualDevice>) -> bool {
+    if slot.is_some() {
+        return true;
+    }
+    match create_device() {
+        Ok(created) => {
+            *slot = Some(created);
+            true
+        }
+        Err(err) => {
+            log::write_err("ACTION", "Could not create the uinput virtual device", &err);
+            false
+        }
+    }
+}
+
+fn create_device() -> std::io::Result<VirtualDevice> {
+    let mut keys = AttributeSet::<KeyCode>::new();
+    for key in LETTERS
+        .iter()
+        .chain(&DIGITS)
+        .chain(&FUNCTION_KEYS)
+        .chain(&KEYPAD_DIGITS)
+        .chain(NAMED_KEYS.iter().map(|(_, key)| key))
+    {
+        keys.insert(*key);
+    }
+    keys.insert(KeyCode::BTN_LEFT);
+    keys.insert(KeyCode::BTN_RIGHT);
+    let mut axes = AttributeSet::<RelativeAxisCode>::new();
+    axes.insert(RelativeAxisCode::REL_X);
+    axes.insert(RelativeAxisCode::REL_Y);
+    VirtualDevice::builder()?
+        .name("Sky Feather virtual input")
+        .with_keys(&keys)?
+        .with_relative_axes(&axes)?
+        .build()
+}
+
+pub fn execute(kind: ActionKind, value: &str) {
+    match kind {
+        ActionKind::Keys => send_chord(value),
+        ActionKind::ScreenClip => {
+            // A user may point this at a specific screenshot app; otherwise
+            // fall back to the built-in region capture.
+            if !value.trim().is_empty() && Path::new(value).is_file() {
+                if let Err(err) = spawn_detached(Command::new(value)) {
+                    log::write_err("ACTION", &format!("Could not start {value}"), &err);
+                }
+            } else {
+                screenshot_service::capture();
+            }
+        }
+        ActionKind::RightClick => mouse_right_click(),
+        _ => {}
+    }
+}
+
+/// Starts a program without waiting for it. The child is owned by a thread
+/// that reaps it when it exits, so no zombie is left behind.
+pub(crate) fn spawn_detached(mut command: Command) -> std::io::Result<()> {
+    let mut child = command.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn key_event(key: KeyCode, down: bool) -> InputEvent {
+    InputEvent::new(EventType::KEY.0, key.code(), i32::from(down))
+}
+
+/// Emits `events` followed by a SYN_REPORT (the device appends it).
+fn emit(events: &[InputEvent]) {
+    let mut slot = device();
+    if !ensure_device(&mut slot) {
+        return;
+    }
+    if let Some(device) = slot.as_mut() {
+        if let Err(err) = device.emit(events) {
+            log::write_err("ACTION", "uinput write failed", &err);
+        }
+    }
+}
+
+fn send_chord(chord: &str) {
+    let keys: Vec<KeyCode> = chord
+        .split('+')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .filter_map(to_key_code)
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    let presses: Vec<InputEvent> = keys.iter().map(|key| key_event(*key, true)).collect();
+    let releases: Vec<InputEvent> = keys.iter().rev().map(|key| key_event(*key, false)).collect();
+    emit(&presses);
+    emit(&releases);
+}
+
+fn to_key_code(value: &str) -> Option<KeyCode> {
+    let value = value.to_uppercase();
+    let bytes = value.as_bytes();
+    if bytes.len() == 1 {
+        match bytes[0] {
+            letter @ b'A'..=b'Z' => return Some(LETTERS[usize::from(letter - b'A')]),
+            digit @ b'0'..=b'9' => return Some(DIGITS[usize::from(digit - b'0')]),
+            _ => {}
+        }
+    }
+    if let Some(rest) = value.strip_prefix('F') {
+        if let Ok(function) = rest.parse::<i32>() {
+            if (1..=24).contains(&function) {
+                return Some(FUNCTION_KEYS[(function - 1) as usize]);
+            }
+        }
+    }
+    if let Some(rest) = value.strip_prefix("NUM") {
+        if let [digit @ b'0'..=b'9'] = rest.as_bytes() {
+            return Some(KEYPAD_DIGITS[usize::from(digit - b'0')]);
+        }
+    }
+    NAMED_KEYS.iter().find(|(name, _)| *name == value).map(|(_, key)| *key)
+}
+
+fn mouse_right_click() {
+    emit(&[key_event(KeyCode::BTN_RIGHT, true)]);
+    emit(&[key_event(KeyCode::BTN_RIGHT, false)]);
+}

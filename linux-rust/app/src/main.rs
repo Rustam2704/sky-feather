@@ -1,0 +1,114 @@
+// Program.cs + App.xaml.cs
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use sky_feather_base::log;
+use sky_feather_input::{action_executor, auto_start_manager, output_listener};
+
+slint::include_modules!();
+
+mod binding_editor_window;
+mod main_window;
+mod tray;
+mod update_service;
+
+use main_window::MainWindowLogic;
+
+/// The outcome of the single-instance check.
+enum Instance {
+    /// This process owns the lock (or none could be created); the file is held for the
+    /// life of the process, which releases it on exit.
+    Owned(#[allow(dead_code)] Option<File>),
+    /// Another instance already runs.
+    Other,
+}
+
+fn main() -> ExitCode {
+    // Velopack's startup hooks (Program.cs): nothing on Linux, there is no installer
+    // that runs the application with install / update / uninstall events.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // App.OnStartup
+    let lock = match acquire_single_instance(&args) {
+        Instance::Owned(file) => file,
+        Instance::Other => return ExitCode::SUCCESS,
+    };
+    // The three unhandled-exception hooks of the original become one.
+    std::panic::set_hook(Box::new(|info| {
+        log::write("PROCESS", &format!("Unhandled process exception: {info}"));
+    }));
+    log::write("APP", "Started");
+
+    run(&args);
+
+    // App.OnExit
+    log::write("APP", "Stopped");
+    drop(lock);
+    ExitCode::SUCCESS
+}
+
+fn has_argument(args: &[String], name: &str) -> bool {
+    args.iter().any(|argument| argument.eq_ignore_ascii_case(name))
+}
+
+/// The named mutex `Local\SkyFeather.SingleInstance` becomes an exclusive advisory lock
+/// on a file in the user's runtime directory.
+fn acquire_single_instance(args: &[String]) -> Instance {
+    let directory = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = directory.join("sky-feather.lock");
+    let file = match OpenOptions::new().create(true).truncate(false).write(true).open(&path) {
+        Ok(file) => file,
+        Err(err) => {
+            log::write_err("APP", "Single-instance lock file could not be opened", &err);
+            return Instance::Owned(None);
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Instance::Owned(Some(file)),
+        Err(TryLockError::WouldBlock) => {
+            if !has_argument(args, update_service::POST_UPDATE_ARGUMENT) {
+                return Instance::Other;
+            }
+            // The updater starts the new build while the previous one is still
+            // shutting down. Give it a moment to release the lock instead of
+            // exiting at once, which would leave the user with nothing running.
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                let locked = file.lock().map(|()| file);
+                let _ = sender.send(locked);
+            });
+            match receiver.recv_timeout(Duration::from_secs(15)) {
+                Ok(Ok(file)) => Instance::Owned(Some(file)),
+                _ => Instance::Other,
+            }
+        }
+        Err(TryLockError::Error(err)) => {
+            log::write_err("APP", "Single-instance lock failed", &err);
+            Instance::Owned(None)
+        }
+    }
+}
+
+fn run(args: &[String]) {
+    action_executor::init();
+    // Keeps the pen->screen mapping current (replaces PenScreenMapper.Invalidate on
+    // WM_DISPLAYCHANGE).
+    if let Err(err) = output_listener::start() {
+        log::write_err("PEN-MAP", "Output listener failed to start", &err);
+    }
+
+    let Some(window) = MainWindowLogic::new() else { return };
+    if !has_argument(args, auto_start_manager::AUTO_START_ARGUMENT) {
+        window.show();
+    }
+    // Closing the window only hides it; the application ends with CloseApplication.
+    if let Err(err) = slint::run_event_loop_until_quit() {
+        log::write_err("UI", "Event loop failed", &err);
+    }
+    window.release_resources();
+}

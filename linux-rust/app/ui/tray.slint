@@ -1,0 +1,31 @@
+// NotifyIcon of MainWindow.xaml.cs as a StatusNotifierItem: the icon, the "Settings" / "Exit" menu
+// and the double-click that opens the settings window.
+export component AppTray inherits SystemTrayIcon {
+    icon: @image-url("../assets/sky-feather-64.png");
+    tooltip: "Sky Feather";
+    title: "Sky Feather";
+
+    callback settings-clicked();
+    callback exit-clicked();
+
+    // The tray reports a single activation; it plays the role of NotifyIcon.DoubleClick.
+    clicked => {
+        root.settings-clicked();
+    }
+
+    Menu {
+        MenuItem {
+            title: "Settings";
+            activated => {
+                root.settings-clicked();
+            }
+        }
+
+        MenuItem {
+            title: "Exit";
+            activated => {
+                root.exit-clicked();
+            }
+        }
+    }
+}
