@@ -322,7 +322,6 @@ impl RadialWindow {
         }
         layer.commit();
         self.layer = Some(layer);
-        self.armed = true;
         self.dirty = true;
         // NOT translated: `InstallDismissHooks` / `RemoveDismissHooks`. The original
         // installs low-level mouse and keyboard hooks that dismiss the menu on any
@@ -694,6 +693,10 @@ impl LayerShellHandler for RadialWindow {
         // First `configure` -> first frame, which starts the frame-callback chain.
         if !self.configured {
             self.configured = true;
+            // Hover and taps count only from here on: until the first configure the
+            // menu is not on screen (WPF's `Show()` is synchronous, so the original
+            // has no such gap).
+            self.armed = true;
             self.dirty = false;
             self.present(true, true);
         } else {

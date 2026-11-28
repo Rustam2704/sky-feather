@@ -136,25 +136,22 @@ impl State {
 
     /// Decodes one report (the loop body of the original's WndProc).
     fn process_report(&mut self, report: &[u8], events: &mut Vec<Event>) {
-        let Some(layout) = self.layout.clone() else { return };
-        let report_size = report.len();
-        if report_size <= layout.status_byte_offset {
+        let Some(layout) = self.layout else { return };
+        // Layout offsets count from the report id byte (Raw Input's framing). hidraw
+        // delivers that byte only for devices that number their reports; a layout with
+        // report id 0 describes an unnumbered device, whose data starts at byte 0.
+        let id_bytes = usize::from(layout.report_id != 0);
+        if id_bytes == 1 && report.first() != Some(&layout.report_id) {
             return;
         }
-        if report[0] != layout.report_id {
-            return;
-        }
-        let bits = report[layout.status_byte_offset];
-        let word = |offset: usize| -> i32 {
-            let low = report.get(offset).copied().unwrap_or(0) as i32;
-            let high = report.get(offset + 1).copied().unwrap_or(0) as i32;
-            low | high << 8
-        };
-        if report_size > layout.y_offset + 1 {
+        let byte = |offset: usize| (offset + id_bytes).checked_sub(1).and_then(|index| report.get(index)).copied();
+        let Some(bits) = byte(layout.status_byte_offset) else { return };
+        let word = |offset: usize| i32::from(byte(offset).unwrap_or(0)) | i32::from(byte(offset + 1).unwrap_or(0)) << 8;
+        if byte(layout.y_offset + 1).is_some() {
             let x = word(layout.x_offset);
             let y = word(layout.y_offset);
             let pressure = match layout.pressure_offset {
-                Some(offset) if report_size > offset + 1 => word(offset),
+                Some(offset) if byte(offset + 1).is_some() => word(offset),
                 _ => 0,
             };
             self.update_pen_point(x, y, events);
@@ -194,9 +191,9 @@ impl Shared {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn dispatch(&self, events: Vec<Event>) {
+    fn dispatch(&self, events: &mut Vec<Event>) {
         let handlers = &self.handlers;
-        for event in events {
+        for event in events.drain(..) {
             match event {
                 Event::PenMoved(point) => (handlers.pen_moved)(point),
                 Event::PenData(data) => (handlers.pen_data_changed)(data),
@@ -211,6 +208,8 @@ impl Shared {
 /// The running reader threads of one `configure` call. Dropping the write end
 /// of the stop pipe wakes every thread's `poll`; the threads are then joined.
 struct Running {
+    nodes: Vec<PathBuf>,
+    layout: PenReportLayout,
     stop: Option<PipeWriter>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -252,6 +251,15 @@ impl RawButtonReader {
     /// any time (e.g. on hotplug).
     pub fn configure(&self, nodes: Vec<PathBuf>, layout: PenReportLayout) {
         let mut running = self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Nothing to do when the same nodes are already being read by the same layout:
+        // a hot-plug of some other HID device must not restart the pen's readers (and
+        // lose the state of a pen that is touching the screen).
+        let unchanged = running.as_ref().is_some_and(|current| {
+            current.nodes == nodes && current.layout == layout && current.threads.iter().all(|thread| !thread.is_finished())
+        });
+        if unchanged {
+            return;
+        }
         if let Some(previous) = running.take() {
             previous.stop();
         }
@@ -269,7 +277,8 @@ impl RawButtonReader {
             }
         };
         let mut threads = Vec::new();
-        for node in nodes {
+        for node in &nodes {
+            let node = node.clone();
             let stop = match stop_reader.try_clone() {
                 Ok(stop) => stop,
                 Err(err) => {
@@ -280,7 +289,7 @@ impl RawButtonReader {
             let shared = Arc::clone(&self.shared);
             threads.push(std::thread::spawn(move || read_node(&shared, &node, stop)));
         }
-        *running = Some(Running { stop: Some(stop_writer), threads });
+        *running = Some(Running { nodes, layout, stop: Some(stop_writer), threads });
     }
 
     /// The pen's latest position on the desktop.
@@ -341,6 +350,7 @@ fn read_node(shared: &Shared, node: &PathBuf, stop: PipeReader) {
     (shared.handlers.status_changed)(t("ButtonsRawInput"));
 
     let mut buffer = [0u8; 4096];
+    let mut events = Vec::new();
     loop {
         let polled = match poll_with_stop(file.as_raw_fd(), stop.as_raw_fd()) {
             Ok(polled) => polled,
@@ -364,9 +374,8 @@ fn read_node(shared: &Shared, node: &PathBuf, stop: PipeReader) {
             }
             Ok(length) => {
                 // One read() returns exactly one report.
-                let mut events = Vec::new();
                 shared.state().process_report(&buffer[..length], &mut events);
-                shared.dispatch(events);
+                shared.dispatch(&mut events);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => {

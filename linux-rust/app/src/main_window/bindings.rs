@@ -33,19 +33,21 @@ impl MainWindowLogic {
 
     pub(super) fn save_on_click(&self) {
         let enabled = self.window.get_auto_start_toggle_checked();
+        // The lock is held for the change only: the pen threads read the same
+        // configuration on every side-button press and must not wait for the disk.
         let snapshot = {
             let mut config = self.config();
             config.pressure_preset = self.window.get_pressure_preset_value();
             config.auto_start_enabled = enabled;
-            if let Err(err) = auto_start_manager::set_enabled(enabled) {
-                log::write_err("AUTOSTART", "Failed to apply autostart on save", &err);
-            }
-            if let Err(err) = config.save() {
-                log::write_err("CONFIG", "Settings save failed", &err);
-                return;
-            }
             config.clone()
         };
+        if let Err(err) = auto_start_manager::set_enabled(enabled) {
+            log::write_err("AUTOSTART", "Failed to apply autostart on save", &err);
+        }
+        if let Err(err) = snapshot.save() {
+            log::write_err("CONFIG", "Settings save failed", &err);
+            return;
+        }
         if let Some(radial_menu) = self.radial_menu() {
             radial_menu.refresh(snapshot);
         }
@@ -55,14 +57,11 @@ impl MainWindowLogic {
     }
 
     fn persist_bindings(&self) {
-        let snapshot = {
-            let config = self.config();
-            if let Err(err) = config.save() {
-                log::write_err("CONFIG", "Settings save failed", &err);
-                return;
-            }
-            config.clone()
-        };
+        let snapshot = self.config().clone();
+        if let Err(err) = snapshot.save() {
+            log::write_err("CONFIG", "Settings save failed", &err);
+            return;
+        }
         self.refresh_binding_ui();
         if let Some(radial_menu) = self.radial_menu() {
             radial_menu.refresh(snapshot);
@@ -83,10 +82,8 @@ impl MainWindowLogic {
     // the pen shows. On top of that shared visual the editor adds click-to-edit and a
     // hover that brightens the sector label (per-sector tooltips are not in the markup).
     fn draw_radial_editor(&self) {
-        let pixmap = {
-            let config = self.config();
-            render_editor(&config.radial, "×", 25.0, self.radial_hovered.get(), 2.0)
-        };
+        let radial = self.config().radial.clone();
+        let pixmap = render_editor(&radial, "×", 25.0, self.radial_hovered.get(), 2.0);
         let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(pixmap.width(), pixmap.height());
         for (target, source) in buffer.make_mut_slice().iter_mut().zip(pixmap.pixels()) {
             let color = source.demultiply();

@@ -133,9 +133,11 @@ impl State {
             let (width, height) = info.logical_size?;
             let orientation = match info.transform {
                 Transform::Normal | Transform::Flipped => 1,
-                Transform::_90 | Transform::Flipped90 => 2,
+                // wl_output counts its rotations counter-clockwise, the mapper's
+                // orientation (DISPLAYCONFIG_ROTATION) clockwise: 90 and 270 swap.
+                Transform::_270 | Transform::Flipped270 => 2,
                 Transform::_180 | Transform::Flipped180 => 3,
-                Transform::_270 | Transform::Flipped270 => 4,
+                Transform::_90 | Transform::Flipped90 => 4,
                 _ => 1,
             };
             Some(PenMapping { left, top, width, height, orientation })

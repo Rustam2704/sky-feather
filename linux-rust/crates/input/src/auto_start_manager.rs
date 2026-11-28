@@ -59,10 +59,13 @@ pub fn set_enabled(enabled: bool) -> io::Result<()> {
         }
     }
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Sky Feather\nExec=\"{quoted}\" {AUTO_START_ARGUMENT}\nX-KDE-autostart-phase=2\n"
+        "[Desktop Entry]\nType=Application\nName=Sky Feather\nIcon=sky-feather\nExec=\"{quoted}\" {AUTO_START_ARGUMENT}\nX-KDE-autostart-phase=2\n"
     );
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&path, entry)
+    // Written whole or not at all: a half-written entry would read as "disabled".
+    let temporary = path.with_extension("desktop.tmp");
+    fs::write(&temporary, entry)?;
+    fs::rename(&temporary, &path)
 }

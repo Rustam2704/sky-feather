@@ -131,8 +131,11 @@ pub fn execute(kind: ActionKind, value: &str) {
         ActionKind::ScreenClip => {
             // A user may point this at a specific screenshot app; otherwise
             // fall back to the built-in region capture.
-            if !value.trim().is_empty() && Path::new(value).is_file() {
-                if let Err(err) = spawn_detached(Command::new(value)) {
+            // The checked file is the one started: the resolved path, never a PATH lookup
+            // of a bare name.
+            let program = Some(value).filter(|v| !v.trim().is_empty()).and_then(|v| Path::new(v).canonicalize().ok());
+            if let Some(program) = program.filter(|path| path.is_file()) {
+                if let Err(err) = spawn_detached(Command::new(program)) {
                     log::write_err("ACTION", &format!("Could not start {value}"), &err);
                 }
             } else {
@@ -158,15 +161,20 @@ fn key_event(key: KeyCode, down: bool) -> InputEvent {
     InputEvent::new(EventType::KEY.0, key.code(), i32::from(down))
 }
 
-/// Emits `events` followed by a SYN_REPORT (the device appends it).
-fn emit(events: &[InputEvent]) {
+/// Emits the press batch and then the release batch, each followed by a SYN_REPORT
+/// (the device appends it). The device stays locked across both, so no other action's
+/// events can land between them (one `SendInput` call in the original), and the
+/// release is written even when the press write failed.
+fn emit_press_release(presses: &[InputEvent], releases: &[InputEvent]) {
     let mut slot = device();
     if !ensure_device(&mut slot) {
         return;
     }
     if let Some(device) = slot.as_mut() {
-        if let Err(err) = device.emit(events) {
-            log::write_err("ACTION", "uinput write failed", &err);
+        for batch in [presses, releases] {
+            if let Err(err) = device.emit(batch) {
+                log::write_err("ACTION", "uinput write failed", &err);
+            }
         }
     }
 }
@@ -183,8 +191,7 @@ fn send_chord(chord: &str) {
     }
     let presses: Vec<InputEvent> = keys.iter().map(|key| key_event(*key, true)).collect();
     let releases: Vec<InputEvent> = keys.iter().rev().map(|key| key_event(*key, false)).collect();
-    emit(&presses);
-    emit(&releases);
+    emit_press_release(&presses, &releases);
 }
 
 fn to_key_code(value: &str) -> Option<KeyCode> {
@@ -213,6 +220,5 @@ fn to_key_code(value: &str) -> Option<KeyCode> {
 }
 
 fn mouse_right_click() {
-    emit(&[key_event(KeyCode::BTN_RIGHT, true)]);
-    emit(&[key_event(KeyCode::BTN_RIGHT, false)]);
+    emit_press_release(&[key_event(KeyCode::BTN_RIGHT, true)], &[key_event(KeyCode::BTN_RIGHT, false)]);
 }

@@ -1,7 +1,7 @@
 //! Translation of `Pens/OtdSyncService.cs`.
 
 use std::collections::HashSet;
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
@@ -23,6 +23,9 @@ pub struct OtdSyncService;
 // codeload serves the branch as a .tar.gz; the archive root is
 // "OpenTabletDriver-master/…".
 const TARBALL_URL: &str = "https://codeload.github.com/OpenTabletDriver/OpenTabletDriver/tar.gz/refs/heads/master";
+/// The repository archive is a few megabytes; one tablet configuration a few kilobytes.
+const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const CONFIG_MARKER: &str = "/opentabletdriver.configurations/configurations/";
 
 impl OtdSyncService {
@@ -35,17 +38,16 @@ impl OtdSyncService {
             .build()
             .into();
 
-        // Decompress the whole archive into memory first, so the tar reader works
-        // over a seekable in-memory buffer rather than the network stream.
+        // The archive is read as a stream: gunzip and tar straight off the network, one
+        // entry at a time, so nothing but the entry in hand is held in memory. (The
+        // original buffered the whole archive because its tar reader wanted a seekable
+        // stream.) Both the download and each entry are capped, so a wrong or hostile
+        // response cannot grow the process without bound.
         let response = agent.get(TARBALL_URL).call().map_err(|e| e.to_string())?;
-        let network = response.into_body().into_with_config().limit(u64::MAX).reader();
-        let mut archive_bytes = Vec::new();
-        GzDecoder::new(network)
-            .read_to_end(&mut archive_bytes)
-            .map_err(|e| e.to_string())?;
+        let network = response.into_body().into_with_config().limit(MAX_DOWNLOAD_BYTES).reader();
 
         progress(t("SyncParsing"));
-        let mut archive = tar::Archive::new(Cursor::new(archive_bytes));
+        let mut archive = tar::Archive::new(GzDecoder::new(network));
 
         let mut index = OtdProfileIndex::default();
         index.updated = Some(chrono::Local::now().fixed_offset());
@@ -68,8 +70,11 @@ impl OtdSyncService {
                 continue;
             }
 
+            if entry.size() > MAX_CONFIG_BYTES {
+                continue;
+            }
             let mut data = Vec::new();
-            entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
+            (&mut entry).take(MAX_CONFIG_BYTES).read_to_end(&mut data).map_err(|e| e.to_string())?;
             let json = String::from_utf8_lossy(&data);
             let json = json.strip_prefix('\u{feff}').unwrap_or(&json);
             for profile in parse_config(json) {
@@ -83,6 +88,12 @@ impl OtdSyncService {
             }
         }
 
+        // An archive without a single tablet configuration is not an update (the
+        // repository layout changed, or the response was not the repository): the index
+        // on disk stays as it is.
+        if index.profiles.is_empty() {
+            return Err("no tablet configurations found in the downloaded archive".to_string());
+        }
         index.profiles.sort_by(|a, b| a.name.cmp(&b.name));
         index.save().map_err(|e| e.to_string())?;
         progress(t("SyncComplete").replace("{0}", &index.profiles.len().to_string()));

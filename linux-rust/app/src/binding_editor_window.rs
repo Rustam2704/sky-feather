@@ -1,8 +1,10 @@
 // BindingEditorWindow.xaml.cs
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use slint::platform::Key;
+use i_slint_backend_winit::winit::event::{ElementState, WindowEvent};
+use i_slint_backend_winit::winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use i_slint_backend_winit::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use sky_feather_base::localization::t;
 use sky_feather_base::{ActionKind, log};
@@ -11,7 +13,8 @@ use crate::BindingEditorWindow;
 
 thread_local! {
     // WPF's ShowDialog() kept the window alive while it was open; a Slint window must be
-    // owned by someone. The handle lives here until the next editor replaces it.
+    // owned by someone. The handle lives here until the next editor replaces it; a hidden
+    // one is a closed one.
     static OPEN: RefCell<Option<BindingEditorWindow>> = const { RefCell::new(None) };
 }
 
@@ -30,6 +33,19 @@ pub fn show(
     value: &str,
     on_saved: impl FnOnce(String, ActionKind, String) + 'static,
 ) {
+    // `ShowDialog()` is modal: one editor at a time. While one is open a second request
+    // brings it forward and leaves its unsaved edits alone.
+    let already_open = OPEN.with(|slot| {
+        let slot = slot.borrow();
+        let open = slot.as_ref().filter(|open| open.window().is_visible());
+        if let Some(open) = open {
+            open.window().with_winit_window(|window| window.focus_window());
+        }
+        open.is_some()
+    });
+    if already_open {
+        return;
+    }
     let window = match BindingEditorWindow::new() {
         Ok(window) => window,
         Err(err) => {
@@ -89,21 +105,10 @@ pub fn show(
     }
     {
         let weak = weak.clone();
-        window.on_key_captured(move |event| {
-            let Some(window) = weak.upgrade() else { return false };
-            // The markup only calls this while capturing; reject (not handled) otherwise.
-            if !window.get_capturing() {
-                return false;
-            }
-            let text = event.text.as_str();
-            binding_value_on_key_down(
-                &window,
-                text,
-                event.modifiers.control,
-                event.modifiers.shift,
-                event.modifiers.alt,
-                event.modifiers.meta,
-            )
+        let modifiers = Cell::new(ModifiersState::empty());
+        window.window().on_winit_window_event(move |_, event| match weak.upgrade() {
+            Some(window) => on_window_event(&window, &modifiers, event),
+            None => EventResult::Propagate,
         });
     }
     {
@@ -149,10 +154,19 @@ fn action_type_on_selection_changed(window: &BindingEditorWindow, choice: &Choic
     window.set_capturing(false);
 }
 
+/// The file dialog is the desktop portal's own window and `pick_file` blocks until it is
+/// closed, so it waits on a thread of its own and the answer comes back to the UI loop.
+/// No filter: a program on Linux has no extension to filter by.
 fn browse_on_click(window: &BindingEditorWindow) {
-    let picked = rfd::FileDialog::new().add_filter("All files", &["*"]).pick_file();
-    if let Some(path) = picked {
-        window.set_binding_value_text(path.to_string_lossy().as_ref().into());
+    let weak = window.as_weak();
+    let spawned = std::thread::Builder::new().name("SkyFeather.Browse".to_string()).spawn(move || {
+        if let Some(path) = rfd::FileDialog::new().pick_file() {
+            let text: SharedString = path.to_string_lossy().as_ref().into();
+            let _ = weak.upgrade_in_event_loop(move |window| window.set_binding_value_text(text));
+        }
+    });
+    if let Err(err) = spawned {
+        log::write_err("UI", "File dialog could not be opened", &err);
     }
 }
 
@@ -162,93 +176,121 @@ fn capture_on_click(window: &BindingEditorWindow) {
     window.invoke_focus_value();
 }
 
-/// The `PreviewKeyDown` of the value field while capturing. Returns true when the key
-/// was handled (swallowed).
-fn binding_value_on_key_down(
-    window: &BindingEditorWindow,
-    text: &str,
-    control: bool,
-    shift: bool,
-    alt: bool,
-    windows: bool,
-) -> bool {
-    // A pure modifier press waits for the key that follows.
-    if is_modifier_key(text) {
-        return true;
-    }
-    let Some(token) = key_token(text) else {
-        return true;
+/// The `PreviewKeyDown` of the window, taken from winit's raw key events so that the
+/// key is identified by its position on the keyboard — as the original's `Key` enum does —
+/// and not by the character the current layout produces: the same physical Z gives
+/// `CTRL+Z` on a Latin and on a Cyrillic layout, and the numpad keys stay distinct.
+fn on_window_event(window: &BindingEditorWindow, modifiers: &Cell<ModifiersState>, event: &WindowEvent) -> EventResult {
+    let key = match event {
+        WindowEvent::ModifiersChanged(changed) => {
+            modifiers.set(changed.state());
+            return EventResult::Propagate;
+        }
+        WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => event.physical_key,
+        _ => return EventResult::Propagate,
     };
-    let mut parts: Vec<String> = Vec::new();
-    if control {
-        parts.push("CTRL".to_string());
+    let PhysicalKey::Code(code) = key else { return EventResult::Propagate };
+    if !window.get_capturing() {
+        // `IsCancel` / `IsDefault` of the original's buttons.
+        return match code {
+            KeyCode::Escape => {
+                window.invoke_cancel_clicked();
+                EventResult::PreventDefault
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                window.invoke_save_clicked();
+                EventResult::PreventDefault
+            }
+            _ => EventResult::Propagate,
+        };
     }
-    if shift {
-        parts.push("SHIFT".to_string());
+    // A pure modifier press waits for the key that follows; so does a key that has no
+    // name in the chord table (the action could not send it).
+    if let Some(token) = key_token(code) {
+        let held = modifiers.get();
+        let mut parts: Vec<&str> = Vec::new();
+        if held.control_key() {
+            parts.push("CTRL");
+        }
+        if held.shift_key() {
+            parts.push("SHIFT");
+        }
+        if held.alt_key() {
+            parts.push("ALT");
+        }
+        if held.super_key() {
+            parts.push("WIN");
+        }
+        parts.push(&token);
+        window.set_binding_value_text(parts.join("+").into());
+        window.set_capturing(false);
     }
-    if alt {
-        parts.push("ALT".to_string());
-    }
-    if windows {
-        parts.push("WIN".to_string());
-    }
-    parts.push(token);
-    window.set_binding_value_text(parts.join("+").into());
-    window.set_capturing(false);
-    true
+    EventResult::PreventDefault
 }
 
-fn is_modifier_key(text: &str) -> bool {
-    let mut chars = text.chars();
-    let (Some(c), None) = (chars.next(), chars.next()) else {
-        return false;
-    };
-    [Key::Shift, Key::ShiftR, Key::Control, Key::ControlR, Key::Alt, Key::AltGr, Key::Meta, Key::MetaR]
-        .into_iter()
-        .any(|key| c == char::from(key))
-}
-
-fn key_token(text: &str) -> Option<String> {
-    let mut chars = text.chars();
-    let c = chars.next()?;
-    if chars.next().is_some() {
-        return Some(text.to_uppercase());
-    }
-    const NAMED: [(Key, &str); 15] = [
-        (Key::Escape, "ESC"),
-        (Key::Backspace, "BACKSPACE"),
-        (Key::Return, "ENTER"),
-        (Key::Space, "SPACE"),
-        (Key::PageUp, "PAGEUP"),
-        (Key::PageDown, "PAGEDOWN"),
-        (Key::Delete, "DELETE"),
-        (Key::Insert, "INSERT"),
-        (Key::Home, "HOME"),
-        (Key::End, "END"),
-        (Key::LeftArrow, "LEFT"),
-        (Key::UpArrow, "UP"),
-        (Key::RightArrow, "RIGHT"),
-        (Key::DownArrow, "DOWN"),
-        (Key::Tab, "TAB"),
+/// The chord-table name of a key (`KeyToken`); `None` for modifiers and for keys the
+/// table of `action_executor` has no name for.
+fn key_token(code: KeyCode) -> Option<String> {
+    const LETTERS: [KeyCode; 26] = [
+        KeyCode::KeyA, KeyCode::KeyB, KeyCode::KeyC, KeyCode::KeyD, KeyCode::KeyE, KeyCode::KeyF, KeyCode::KeyG,
+        KeyCode::KeyH, KeyCode::KeyI, KeyCode::KeyJ, KeyCode::KeyK, KeyCode::KeyL, KeyCode::KeyM, KeyCode::KeyN,
+        KeyCode::KeyO, KeyCode::KeyP, KeyCode::KeyQ, KeyCode::KeyR, KeyCode::KeyS, KeyCode::KeyT, KeyCode::KeyU,
+        KeyCode::KeyV, KeyCode::KeyW, KeyCode::KeyX, KeyCode::KeyY, KeyCode::KeyZ,
     ];
-    if let Some((_, token)) = NAMED.iter().find(|(key, _)| c == char::from(*key)) {
-        return Some((*token).to_string());
+    const DIGITS: [KeyCode; 10] = [
+        KeyCode::Digit0, KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4,
+        KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9,
+    ];
+    const NUMPAD: [KeyCode; 10] = [
+        KeyCode::Numpad0, KeyCode::Numpad1, KeyCode::Numpad2, KeyCode::Numpad3, KeyCode::Numpad4,
+        KeyCode::Numpad5, KeyCode::Numpad6, KeyCode::Numpad7, KeyCode::Numpad8, KeyCode::Numpad9,
+    ];
+    const FUNCTION: [KeyCode; 24] = [
+        KeyCode::F1, KeyCode::F2, KeyCode::F3, KeyCode::F4, KeyCode::F5, KeyCode::F6, KeyCode::F7, KeyCode::F8,
+        KeyCode::F9, KeyCode::F10, KeyCode::F11, KeyCode::F12, KeyCode::F13, KeyCode::F14, KeyCode::F15, KeyCode::F16,
+        KeyCode::F17, KeyCode::F18, KeyCode::F19, KeyCode::F20, KeyCode::F21, KeyCode::F22, KeyCode::F23, KeyCode::F24,
+    ];
+    const NAMED: [(KeyCode, &str); 25] = [
+        (KeyCode::Escape, "ESC"),
+        (KeyCode::Backspace, "BACKSPACE"),
+        (KeyCode::Enter, "ENTER"),
+        (KeyCode::NumpadEnter, "ENTER"),
+        (KeyCode::Space, "SPACE"),
+        (KeyCode::Tab, "TAB"),
+        (KeyCode::PageUp, "PAGEUP"),
+        (KeyCode::PageDown, "PAGEDOWN"),
+        (KeyCode::Delete, "DELETE"),
+        (KeyCode::Insert, "INSERT"),
+        (KeyCode::Home, "HOME"),
+        (KeyCode::End, "END"),
+        (KeyCode::ArrowLeft, "LEFT"),
+        (KeyCode::ArrowUp, "UP"),
+        (KeyCode::ArrowRight, "RIGHT"),
+        (KeyCode::ArrowDown, "DOWN"),
+        (KeyCode::Equal, "OEM_PLUS"),
+        (KeyCode::Minus, "OEM_MINUS"),
+        (KeyCode::Comma, "OEM_COMMA"),
+        (KeyCode::Period, "OEM_PERIOD"),
+        (KeyCode::NumpadAdd, "NUM_ADD"),
+        (KeyCode::NumpadSubtract, "NUM_SUBTRACT"),
+        (KeyCode::NumpadMultiply, "NUM_MULTIPLY"),
+        (KeyCode::NumpadDivide, "NUM_DIVIDE"),
+        (KeyCode::PrintScreen, "PRINT"),
+    ];
+    let position = |keys: &[KeyCode]| keys.iter().position(|key| *key == code);
+    if let Some(index) = position(&LETTERS) {
+        return Some(char::from(b'A' + index as u8).to_string());
     }
-    let (first, last) = (u32::from(char::from(Key::F1)), u32::from(char::from(Key::F24)));
-    if (first..=last).contains(&u32::from(c)) {
-        return Some(format!("F{}", u32::from(c) - first + 1));
+    if let Some(index) = position(&DIGITS) {
+        return Some(index.to_string());
     }
-    match c {
-        '\r' | '\n' => Some("ENTER".to_string()),
-        '=' => Some("OEM_PLUS".to_string()),
-        '-' => Some("OEM_MINUS".to_string()),
-        ',' => Some("OEM_COMMA".to_string()),
-        '.' => Some("OEM_PERIOD".to_string()),
-        // Some platforms report Ctrl+letter as the ASCII control code of that letter.
-        other if ('\u{1}'..='\u{1a}').contains(&other) => char::from_u32(u32::from(other) + 0x40).map(|letter| letter.to_string()),
-        other if other.is_control() => None,
-        other => Some(other.to_uppercase().to_string()),
+    if let Some(index) = position(&NUMPAD) {
+        return Some(format!("NUM{index}"));
     }
+    if let Some(index) = position(&FUNCTION) {
+        return Some(format!("F{}", index + 1));
+    }
+    NAMED.iter().find(|(key, _)| *key == code).map(|(_, token)| (*token).to_string())
 }
 
 /// The Save handler: `(ResultName, ResultKind, ResultValue)`, or `None` when nothing is selected.

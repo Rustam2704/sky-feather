@@ -22,11 +22,16 @@ reading, OTD sync), `crates/input` (pen reader, actions, autostart, hot-plug, sc
 ## Build and run
 
 ```sh
-sudo cp udev/70-sky-feather.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
 cargo build --release
-cp -r Profiles target/release/        # profiles are read from the folder next to the binary
-target/release/sky-feather
+target/release/sky-feather-setup      # per-user install, no root; `--remove` uninstalls
+sudo install -m644 udev/70-sky-feather.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
 ```
+
+`sky-feather-setup` copies the program, the tools and `Profiles/` to `~/.local/lib/sky-feather/`,
+links `~/.local/bin/sky-feather`, and installs the launcher entry and the icons
+(`packaging/`) under `~/.local/share`. The launcher entry is also what gives the windows their
+icon on Wayland. To run from the build folder instead: `cp -r Profiles target/release/ &&
+target/release/sky-feather`.
 
 ## Not translated yet
 
@@ -36,4 +41,17 @@ target/release/sky-feather
   right click on the menu still dismiss it.
 - `Profiles/elan2513.json` is derived from the device's HID descriptor; which bit is the lower and
   which the upper side button has not been measured with `button_probe` yet.
-- Numpad keys cannot be told apart when capturing a shortcut; per-sector tooltips in the editor.
+- Per-sector tooltips in the radial editor.
+
+## Known gaps (from the code review, not fixed yet)
+
+- The pen is mapped to the built-in panel (`eDP`/`LVDS`/`DSI`), else to the first output; the
+  compositor's own pen-to-output binding is not read. Rotated screens: the 90°/270° mapping follows
+  the protocol text and has not been checked on a rotated screen.
+- Without `xdg_output` the mapping falls back to a fixed 1920×1080 rectangle.
+- A user profile's JSON keys are case-sensitive (the original accepts any case).
+- The OTD sync cannot be cancelled; it ends on its own (180 s limit).
+- A panic on a worker thread is logged but leaves its "busy" state set until restart.
+- The settings window's maximize glyph does not follow a maximize done by the compositor.
+- Radial overlay: the hover animation is not capped at 40 FPS as in the original; every frame
+  allocates its pixmap and buffer; tiles are downscaled with a bilinear filter.

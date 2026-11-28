@@ -9,6 +9,7 @@ export struct PenLine {
 }
 
 export component MainWindow inherits Window {
+    icon: @image-url("../assets/sky-feather-256.png");
     title: "Sky Feather";
     preferred-width: 900px;
     preferred-height: 660px;
@@ -556,8 +557,12 @@ export component MainWindow inherits Window {
 
                                     radial-touch := TouchArea {
                                         mouse-cursor: root.radial-editor-hand ? MouseCursor.pointer : MouseCursor.default;
-                                        moved => {
-                                            root.radial-editor-moved(self.mouse-x, self.mouse-y);
+                                        // MouseEnter of the sectors: `moved` fires only while a
+                                        // button is held, a plain hover arrives here.
+                                        pointer-event(event) => {
+                                            if (event.kind == PointerEventKind.move) {
+                                                root.radial-editor-moved(self.mouse-x, self.mouse-y);
+                                            }
                                         }
                                         clicked => {
                                             root.radial-editor-clicked(self.mouse-x, self.mouse-y);

@@ -39,8 +39,8 @@ use crate::{AppTray, ConfirmDialog, MainWindow, tray, update_service};
 thread_local! {
     // The one logic object of the UI thread, reached by `post`.
     static LOGIC: RefCell<Weak<MainWindowLogic>> = const { RefCell::new(Weak::new()) };
-    // The open yes/no dialog (see `confirm`).
-    static CONFIRM: RefCell<Option<ConfirmDialog>> = const { RefCell::new(None) };
+    // The open yes/no dialog with its pending answer (see `confirm`).
+    static CONFIRM: RefCell<Option<(ConfirmDialog, Answer)>> = const { RefCell::new(None) };
 }
 
 /// Dispatcher.BeginInvoke: runs `action` on the UI thread with the logic object. Safe to
@@ -57,21 +57,32 @@ pub fn post(action: impl FnOnce(&Rc<MainWindowLogic>) + Send + 'static) {
 /// The callback of a confirm dialog, taken out once it fires.
 type Answer = Rc<RefCell<Option<Box<dyn FnOnce(bool)>>>>;
 
+/// Gives the answer once; later calls find it taken.
+fn give_answer(answer: &Answer, yes: bool) {
+    let callback = answer.borrow_mut().take();
+    if let Some(callback) = callback {
+        callback(yes);
+    }
+}
+
 /// `MessageBox.Show(.., YesNo)`: shows the question and calls `on_answer(true)` for Yes,
-/// `on_answer(false)` for No or when the dialog is closed.
+/// `on_answer(false)` for No, when the dialog is closed, when it could not be shown and
+/// when another question takes its place — every question gets exactly one answer, so a
+/// caller's "busy" state always ends.
 fn confirm(title: &str, body: &str, on_answer: impl FnOnce(bool) + 'static) {
+    let answer: Answer = Rc::new(RefCell::new(Some(Box::new(on_answer))));
     let dialog = match ConfirmDialog::new() {
         Ok(dialog) => dialog,
         Err(err) => {
             log::write_err("UI", "Confirm dialog creation failed", &err);
+            give_answer(&answer, false);
             return;
         }
     };
     dialog.set_window_title(title.into());
     dialog.set_body_text(body.into());
-    dialog.set_yes_text("Yes".into());
-    dialog.set_no_text("No".into());
-    let answer: Answer = Rc::new(RefCell::new(Some(Box::new(on_answer))));
+    dialog.set_yes_text(t("Yes").into());
+    dialog.set_no_text(t("No").into());
     let weak = dialog.as_weak();
     {
         let answer = Rc::clone(&answer);
@@ -79,24 +90,26 @@ fn confirm(title: &str, body: &str, on_answer: impl FnOnce(bool) + 'static) {
             if let Some(dialog) = weak.upgrade() {
                 let _ = dialog.hide();
             }
-            let callback = answer.borrow_mut().take();
-            if let Some(callback) = callback {
-                callback(yes);
-            }
+            give_answer(&answer, yes);
         });
     }
-    dialog.window().on_close_requested(move || {
-        let callback = answer.borrow_mut().take();
-        if let Some(callback) = callback {
-            callback(false);
-        }
-        CloseRequestResponse::HideWindow
-    });
+    {
+        let answer = Rc::clone(&answer);
+        dialog.window().on_close_requested(move || {
+            give_answer(&answer, false);
+            CloseRequestResponse::HideWindow
+        });
+    }
     if let Err(err) = dialog.show() {
         log::write_err("UI", "Confirm dialog could not be shown", &err);
+        give_answer(&answer, false);
         return;
     }
-    CONFIRM.with(|slot| *slot.borrow_mut() = Some(dialog));
+    let previous = CONFIRM.with(|slot| slot.borrow_mut().replace((dialog, answer)));
+    if let Some((previous, unanswered)) = previous {
+        let _ = previous.hide();
+        give_answer(&unanswered, false);
+    }
 }
 
 pub struct MainWindowLogic {
@@ -142,6 +155,13 @@ impl MainWindowLogic {
             config.auto_start_enabled = true;
         } else {
             config.auto_start_enabled = auto_start_manager::is_enabled();
+            // The entry names the program by its path; rewriting it keeps it pointing at
+            // this copy after the program was installed to, or moved to, another folder.
+            if config.auto_start_enabled {
+                if let Err(err) = auto_start_manager::set_enabled(true) {
+                    log::write_err("AUTOSTART", "Failed to refresh the autostart entry", &err);
+                }
+            }
         }
         if let Err(err) = config.save() {
             log::write_err("CONFIG", "Initial settings save failed", &err);
@@ -343,6 +363,10 @@ impl MainWindowLogic {
     }
 
     /// `window.Show()`; the `Loaded` event (the first-run offer) follows the first show.
+    pub fn has_tray(&self) -> bool {
+        self.tray.borrow().is_some()
+    }
+
     pub fn show(self: &Rc<Self>) {
         if let Err(err) = self.window.show() {
             log::write_err("UI", "Main window could not be shown", &err);

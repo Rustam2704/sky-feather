@@ -19,6 +19,9 @@ pub fn t(key: &str) -> String {
 }
 
 static TEXT: &[(&str, [&str; 3])] = &[
+    // The Yes / No of the original's MessageBox, which Windows words itself.
+    ("Yes", ["Yes", "Так", "Да"]),
+    ("No", ["No", "Ні", "Нет"]),
     ("PenDatabase", ["Feathers database", "База пер", "База перьев"]),
     ("Sync", ["Sync with OTD…", "Синхронізувати з OTD…", "Синхронизировать с OTD…"]),
     ("NotSynced", ["Not synchronized", "Не синхронізовано", "Не синхронизировано"]),

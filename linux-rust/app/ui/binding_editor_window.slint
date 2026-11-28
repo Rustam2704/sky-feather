@@ -2,6 +2,7 @@
 import { Button, ComboBox, LineEdit, Palette } from "std-widgets.slint";
 
 export component BindingEditorWindow inherits Window {
+    icon: @image-url("../assets/sky-feather-256.png");
     in property <string> window-title: "Binding";
     title: root.window-title;
     width: 470px;
@@ -23,7 +24,7 @@ export component BindingEditorWindow inherits Window {
     in property <bool> capture-button-visible: false;
     in property <[string]> action-type-items;
     in-out property <int> action-type-index: -1;
-    /// While true the value field's FocusScope forwards every key press to `key-captured`.
+    /// While true the next key press becomes the shortcut (captured in Rust).
     in property <bool> capturing: false;
 
     callback action-type-changed(int);
@@ -31,8 +32,6 @@ export component BindingEditorWindow inherits Window {
     callback capture-clicked();
     callback cancel-clicked();
     callback save-clicked();
-    /// Return true to accept (handle) the key, false to reject.
-    callback key-captured(KeyEvent) -> bool;
 
     public function focus-value() {
         value-scope.focus();
@@ -102,20 +101,9 @@ export component BindingEditorWindow inherits Window {
 
             VerticalLayout {
                 alignment: start;
+                // Keys are captured in Rust from the window's raw key events (see
+                // binding_editor_window.rs); the scope only takes the focus, as the original does.
                 value-scope := FocusScope {
-                    // PreviewKeyDown: intercept before the text field sees the key.
-                    capture-key-pressed(event) => {
-                        if (root.capturing && root.key-captured(event)) {
-                            return EventResult.accept;
-                        }
-                        return EventResult.reject;
-                    }
-                    key-pressed(event) => {
-                        if (root.capturing && root.key-captured(event)) {
-                            return EventResult.accept;
-                        }
-                        return EventResult.reject;
-                    }
                     LineEdit {
                         text <=> root.binding-value-text;
                         enabled: root.binding-value-enabled;

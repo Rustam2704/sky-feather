@@ -90,7 +90,7 @@ impl KnownPenProfiles {
             );
         }
 
-        let default_layout = layouts.first().map(|(_, layout)| layout.clone()).unwrap_or(PenReportLayout {
+        let default_layout = layouts.first().map(|(_, layout)| *layout).unwrap_or(PenReportLayout {
             report_id: 0,
             status_byte_offset: 1,
             button0_mask: 0,
@@ -154,10 +154,39 @@ fn load_profiles_from(directory: &Path, shipped: bool) -> Vec<DeviceProfileDto> 
         let loaded = std::fs::read_to_string(&file)
             .map_err(|e| e.to_string())
             .and_then(|text| serde_json::from_str::<DeviceProfileDto>(&text).map_err(|e| e.to_string()));
-        match loaded {
+        match loaded.and_then(|dto| validate(&dto).map(|()| dto)) {
             Ok(dto) => result.push(dto),
             Err(err) => log::write_err("PROFILE", &format!("Failed to load profile {}", file.display()), &err),
         }
     }
     result
+}
+
+/// A profile's numbers become report indexes, bit masks and divisors, and its keyword
+/// selects which devices are opened — so a profile that cannot be right is refused
+/// here, with the reason in the log, and never reaches the reader.
+fn validate(profile: &DeviceProfileDto) -> Result<(), String> {
+    /// No HID report is longer than this many bytes on hidraw.
+    const MAX_OFFSET: i32 = 4096;
+    if profile.path_keyword.trim().len() < 3 {
+        return Err("pathKeyword must be at least 3 characters (an empty one would match every device)".into());
+    }
+    if profile.max_x <= 0 || profile.max_y <= 0 || profile.max_pressure < 0 {
+        return Err("maxX and maxY must be positive, maxPressure not negative".into());
+    }
+    let report = &profile.report;
+    for (name, offset) in [
+        ("statusByteOffset", report.status_byte_offset),
+        ("xOffset", report.x_offset),
+        ("yOffset", report.y_offset),
+    ] {
+        // Byte 0 is the report id, so data starts at 1.
+        if !(1..MAX_OFFSET).contains(&offset) {
+            return Err(format!("{name} {offset} is outside 1..{MAX_OFFSET}"));
+        }
+    }
+    if !(-1..MAX_OFFSET).contains(&report.pressure_offset) || report.pressure_offset == 0 {
+        return Err(format!("pressureOffset {} is neither -1 nor inside 1..{MAX_OFFSET}", report.pressure_offset));
+    }
+    Ok(())
 }

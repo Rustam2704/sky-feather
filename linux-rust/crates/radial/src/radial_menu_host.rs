@@ -13,7 +13,7 @@
 //! instance is only ever touched on that loop, so its state needs no locking.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use sky_feather_base::{log, Config, Point};
@@ -34,33 +34,24 @@ enum Command {
     Shutdown,
 }
 
-pub struct RadialMenuHost {
+/// The host thread and the channel into its event loop.
+struct Worker {
     sender: Sender<Command>,
-    latest_hover: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
+}
+
+pub struct RadialMenuHost {
+    latest_hover: Arc<AtomicU64>,
+    /// The configuration the current (or the next) host thread draws from.
+    config: Mutex<Config>,
+    worker: Mutex<Worker>,
 }
 
 impl RadialMenuHost {
     pub fn new(config: Config) -> Self {
-        let (sender, commands) = channel::channel::<Command>();
         let latest_hover = Arc::new(AtomicU64::new(0));
-        let (ready_tx, ready_rx) = mpsc::channel::<()>();
-        let hover = Arc::clone(&latest_hover);
-        let spawned = std::thread::Builder::new()
-            .name("SkyFeather.RadialMenu".to_string())
-            .spawn(move || thread_main(config, hover, commands, ready_tx));
-        let thread = match spawned {
-            Ok(handle) => {
-                // Blocks until the thread is ready (or has ended without being so).
-                let _ = ready_rx.recv();
-                Some(handle)
-            }
-            Err(e) => {
-                log::write_err("RADIAL", "cannot start the radial menu thread", &e);
-                None
-            }
-        };
-        Self { sender, latest_hover, thread }
+        let worker = start_worker(config.clone(), &latest_hover);
+        Self { latest_hover, config: Mutex::new(config), worker: Mutex::new(worker) }
     }
 
     /// Shows the already-rendered menu at a point (global logical coordinates).
@@ -85,19 +76,59 @@ impl RadialMenuHost {
     /// Rebuilds the window from the new configuration. (The original re-reads its
     /// shared `Config` object; here the caller passes the new copy.)
     pub fn refresh(&self, config: Config) {
+        *lock(&self.config) = config.clone();
         self.post(Command::Refresh(Box::new(config)));
     }
 
+    /// Hands a command to the host thread. The host owns that thread: when the thread
+    /// has ended (its Wayland connection broke, or it panicked) the failed send is where
+    /// that shows, and the host starts a new thread from the current configuration.
     fn post(&self, command: Command) {
-        // A failed send means the host thread has ended: nothing left to serve.
-        let _ = self.sender.send(command);
+        let mut worker = lock(&self.worker);
+        let Err(mpsc::SendError(command)) = worker.sender.send(command) else { return };
+        log::write("RADIAL", "radial menu thread has ended; starting it again");
+        if let Some(thread) = worker.thread.take() {
+            let _ = thread.join();
+        }
+        *worker = start_worker(lock(&self.config).clone(), &self.latest_hover);
+        // A new thread already draws from the current configuration.
+        if !matches!(command, Command::Refresh(_)) && worker.sender.send(command).is_err() {
+            log::write("RADIAL", "radial menu thread could not be started; command dropped");
+        }
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn start_worker(config: Config, latest_hover: &Arc<AtomicU64>) -> Worker {
+    let (sender, commands) = channel::channel::<Command>();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let hover = Arc::clone(latest_hover);
+    let spawned = std::thread::Builder::new()
+        .name("SkyFeather.RadialMenu".to_string())
+        .spawn(move || thread_main(config, hover, commands, ready_tx));
+    let thread = match spawned {
+        Ok(handle) => {
+            // Blocks until the thread is ready (or has ended without being so).
+            let _ = ready_rx.recv();
+            Some(handle)
+        }
+        Err(e) => {
+            log::write_err("RADIAL", "cannot start the radial menu thread", &e);
+            None
+        }
+    };
+    Worker { sender, thread }
 }
 
 impl Drop for RadialMenuHost {
     fn drop(&mut self) {
-        self.post(Command::Shutdown);
-        if let Some(thread) = self.thread.take() {
+        let worker = self.worker.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A failed send means the thread has already ended.
+        let _ = worker.sender.send(Command::Shutdown);
+        if let Some(thread) = worker.thread.take() {
             let _ = thread.join();
         }
     }

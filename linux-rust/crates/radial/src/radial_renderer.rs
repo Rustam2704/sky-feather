@@ -349,7 +349,8 @@ fn draw_text(
 ) {
     let line_height = font_px * LINE_HEIGHT_FACTOR;
     let mut buffer = Buffer::new(fs, Metrics::new(font_px, line_height));
-    buffer.set_wrap(if wrap_width.is_some() { Wrap::Word } else { Wrap::None });
+    // WPF's `TextWrapping.Wrap`: by word, and a word wider than the box breaks inside.
+    buffer.set_wrap(if wrap_width.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
     buffer.set_size(wrap_width, None);
     let attrs = Attrs::new().family(Family::SansSerif).weight(Weight(weight));
     buffer.set_text(text, &attrs, Shaping::Advanced, Some(Align::Center));
@@ -610,9 +611,9 @@ fn crop(bitmap: &Pixmap) -> RadialBitmapTile {
 pub fn build_bitmap_cache(
     labels: &[RadialBinding], center_glyph: &str, center_glyph_size: f64,
 ) -> RadialBitmapCache {
-    let mut fs = new_font_system();
-    let mut swash = SwashCache::new();
-    let mut text = Text { fs: &mut fs, swash: &mut swash };
+    let mut fonts = fonts();
+    let (fs, swash) = &mut *fonts;
+    let mut text = Text { fs, swash };
     let background = render_state(labels, center_glyph, center_glyph_size, &mut text, -1, -1, true);
     let mut normals = Vec::with_capacity(9);
     let mut highlights = Vec::with_capacity(9);
@@ -657,9 +658,9 @@ pub fn region_at(x: f64, y: f64) -> i32 {
 pub fn render_editor(
     labels: &[RadialBinding], center_glyph: &str, center_glyph_size: f64, hovered: i32, scale: f64,
 ) -> Pixmap {
-    let mut fs = new_font_system();
-    let mut swash = SwashCache::new();
-    let mut text = Text { fs: &mut fs, swash: &mut swash };
+    let mut fonts = fonts();
+    let (fs, swash) = &mut *fonts;
+    let mut text = Text { fs, swash };
     let mut state = State::normal();
     if (0..8).contains(&hovered) {
         let sector = &mut state.sectors[hovered as usize];
@@ -681,6 +682,17 @@ pub fn render_editor(
 /// font; here the desktop's UI font takes that role). fontdb loads the font
 /// files fontconfig lists but does not read its generic-family aliases, so the
 /// alias is asked from fontconfig itself.
+/// The process-wide font database and glyph cache. Loading the database scans every
+/// installed font, so it is done once and shared by the menu thread and the settings
+/// preview (WPF caches its fonts the same way).
+fn fonts() -> std::sync::MutexGuard<'static, (FontSystem, SwashCache)> {
+    static FONTS: std::sync::OnceLock<std::sync::Mutex<(FontSystem, SwashCache)>> = std::sync::OnceLock::new();
+    FONTS
+        .get_or_init(|| std::sync::Mutex::new((new_font_system(), SwashCache::new())))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn new_font_system() -> FontSystem {
     let mut fs = FontSystem::new();
     let family = std::process::Command::new("fc-match")

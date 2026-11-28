@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Sky Feather
+GenericName=Pen Buttons
+GenericName[ru]=Кнопки пера
+Comment=Remap the pen side buttons and open a radial menu under the pen
+Comment[ru]=Назначение боковых кнопок пера и круговое меню под пером
+Exec=sky-feather
+Icon=sky-feather
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=pen;stylus;tablet;radial;wacom;
+StartupNotify=false

@@ -92,6 +92,10 @@ pub struct ReportDescriptor {
 /// One Input main item with the usages that were declared for it.
 #[derive(Debug, Clone)]
 pub struct DataItem {
+    /// Usage of the top-level collection the item belongs to (0 outside any). One
+    /// hidraw node carries every top-level collection of the interface — a touch
+    /// screen and its pen, for instance — where Windows shows one device per collection.
+    pub application_usage: u32,
     pub report_id: u8,
     pub usages: Vec<u32>,
     pub logical_maximum: i32,
@@ -111,7 +115,7 @@ impl Global {
         let raw = self.logical_maximum_raw;
         if self.logical_minimum >= 0 {
             // A non-negative range: the maximum is unsigned (e.g. 0xFFFF in two bytes).
-            raw as i32
+            i32::try_from(raw).unwrap_or(i32::MAX)
         } else {
             sign_extend(raw, self.logical_maximum_size)
         }
@@ -139,6 +143,7 @@ pub fn parse_report_descriptor(bytes: &[u8]) -> ReportDescriptor {
     let mut usage_min: Option<u32> = None;
     let mut usage_max: Option<u32> = None;
     let mut depth = 0u32;
+    let mut application_usage = 0u32;
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -195,6 +200,7 @@ pub fn parse_report_descriptor(bytes: &[u8]) -> ReportDescriptor {
                     item_usages.extend(min..=last);
                 }
                 result.input_items.push(DataItem {
+                    application_usage,
                     report_id: global.report_id,
                     usages: item_usages,
                     logical_maximum: global.logical_maximum(),
@@ -204,8 +210,9 @@ pub fn parse_report_descriptor(bytes: &[u8]) -> ReportDescriptor {
             (0, 0xA) => {
                 main_item = true;
                 if depth == 0 {
-                    if let Some(usage) = usages.first() {
-                        result.application_usages.push(*usage);
+                    application_usage = usages.first().copied().unwrap_or(0);
+                    if application_usage != 0 {
+                        result.application_usages.push(application_usage);
                     }
                 }
                 depth += 1;
@@ -213,6 +220,9 @@ pub fn parse_report_descriptor(bytes: &[u8]) -> ReportDescriptor {
             (0, 0xC) => {
                 main_item = true;
                 depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    application_usage = 0;
+                }
             }
             _ => {}
         }

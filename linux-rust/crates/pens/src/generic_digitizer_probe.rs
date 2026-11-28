@@ -40,7 +40,9 @@ pub fn probe(device: &HidDevice) -> Option<PenCapabilities> {
     let mut buttons: HashSet<u32> = HashSet::new();
     let (mut max_x, mut max_y, mut max_pressure) = (0i32, 0i32, 0i32);
 
-    for item in &descriptor.input_items {
+    // Only the Pen collection's own items: the node may also carry a touch screen's
+    // collection, whose ranges and contact usages say nothing about the pen.
+    for item in descriptor.input_items.iter().filter(|item| item.application_usage == USAGE_PEN_COLLECTION) {
         for &usage in &item.usages {
             match usage {
                 USAGE_BARREL | USAGE_SECONDARY_BARREL => {
@@ -49,7 +51,7 @@ pub fn probe(device: &HidDevice) -> Option<PenCapabilities> {
                 USAGE_X => max_x = max_x.max(item.logical_maximum),
                 USAGE_Y => max_y = max_y.max(item.logical_maximum),
                 USAGE_TIP_PRESSURE => max_pressure = max_pressure.max(item.logical_maximum),
-                // A touch screen / touchpad, not a pen — reject the whole device.
+                // A touch screen / touchpad posing as a pen — reject the device.
                 USAGE_CONTACT_IDENTIFIER | USAGE_CONTACT_COUNT | USAGE_CONTACT_COUNT_MAXIMUM => return None,
                 _ => {}
             }

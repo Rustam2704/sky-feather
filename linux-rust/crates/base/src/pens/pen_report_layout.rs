@@ -4,8 +4,10 @@
 /// state, where the status/button byte and X/Y live, which bits are the two
 /// side buttons and the tip, and the logical X/Y range for screen mapping.
 /// Offsets count from the start of the report, where byte 0 is the report id
-/// (the same framing Linux hidraw delivers for numbered reports).
-#[derive(Debug, Clone, PartialEq)]
+/// (the same framing Linux hidraw delivers for numbered reports). Report id 0
+/// means the device does not number its reports: hidraw then delivers no id
+/// byte, and the reader shifts the offsets by one.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PenReportLayout {
     pub report_id: u8,
     pub status_byte_offset: usize,

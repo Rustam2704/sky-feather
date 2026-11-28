@@ -67,6 +67,7 @@ impl Config {
     }
 
     pub fn transform_pressure(&self, raw: i32, maximum: i32) -> f64 {
+        if maximum <= 0 { return 0.0; } // a pen that reports no pressure range
         let x = (raw as f64 / maximum as f64).clamp(0.0, 1.0);
         x.powf(Self::pressure_gamma(self.pressure_preset))
     }

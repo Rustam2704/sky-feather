@@ -57,9 +57,15 @@ fn has_argument(args: &[String], name: &str) -> bool {
 /// The named mutex `Local\SkyFeather.SingleInstance` becomes an exclusive advisory lock
 /// on a file in the user's runtime directory.
 fn acquire_single_instance(args: &[String]) -> Instance {
+    // Per user in both cases: the runtime directory, else the app's own data folder
+    // (never the shared temporary directory, where another user's file would be found).
     let directory = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(sky_feather_base::app_paths::root);
+    if let Err(err) = std::fs::create_dir_all(&directory) {
+        log::write_err("APP", "Single-instance lock folder could not be created", &err);
+    }
     let path = directory.join("sky-feather.lock");
     let file = match OpenOptions::new().create(true).truncate(false).write(true).open(&path) {
         Ok(file) => file,
@@ -95,6 +101,13 @@ fn acquire_single_instance(args: &[String]) -> Instance {
 }
 
 fn run(args: &[String]) {
+    // The Wayland application id: the compositor finds `sky-feather.desktop` by it and takes
+    // the window icon from there (the `Icon=` attribute of the original windows).
+    // The id belongs to the platform, so the platform is chosen first.
+    let named = slint::BackendSelector::new().select().and_then(|()| slint::set_xdg_app_id("sky-feather"));
+    if let Err(err) = named {
+        log::write_err("UI", "Application id could not be set", &err);
+    }
     action_executor::init();
     // Keeps the pen->screen mapping current (replaces PenScreenMapper.Invalidate on
     // WM_DISPLAYCHANGE).
@@ -103,7 +116,9 @@ fn run(args: &[String]) {
     }
 
     let Some(window) = MainWindowLogic::new() else { return };
-    if !has_argument(args, auto_start_manager::AUTO_START_ARGUMENT) {
+    // A hidden start is reachable only through the tray icon; without one the window is
+    // the only way to the settings and to Exit, so it is shown.
+    if !has_argument(args, auto_start_manager::AUTO_START_ARGUMENT) || !window.has_tray() {
         window.show();
     }
     // Closing the window only hides it; the application ends with CloseApplication.
