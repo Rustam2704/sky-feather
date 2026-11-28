@@ -1,0 +1,148 @@
+//! Translation of `SkyFeather.ButtonProbe/Program.cs`.
+//!
+//! Diagnostic only: shows what the WACF2200 side buttons actually emit. Opens every
+//! hidraw node of the device (one per top level collection) and prints each input
+//! report as hex, marking which bytes changed against the previous report of the
+//! same node. The Windows Raw Input registration, the low level mouse/keyboard
+//! hooks and the probe window have no Linux counterpart and are dropped; the
+//! output goes to the console and to `buttonprobe.log` in the log directory.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use sky_feather_base::app_paths;
+use sky_feather_pens::hid::{get_hid_devices, HidDevice};
+
+/// Console plus log file behind one lock, so lines of different threads never mix.
+struct Sink {
+    stdout: io::Stdout,
+    file: Option<File>,
+}
+
+type SharedSink = Arc<Mutex<Sink>>;
+
+fn log(sink: &SharedSink, line: &str) {
+    let stamped = if line.is_empty() {
+        String::new()
+    } else {
+        format!("{}  {line}", chrono::Local::now().format("%H:%M:%S%.3f"))
+    };
+    let Ok(mut guard) = sink.lock() else { return };
+    let _ = writeln!(guard.stdout, "{stamped}");
+    if let Some(file) = guard.file.as_mut() {
+        let _ = writeln!(file, "{stamped}");
+    }
+}
+
+fn main() {
+    let log_path: PathBuf = app_paths::log_directory().join("buttonprobe.log");
+    let file = log_path
+        .parent()
+        .and_then(|dir| std::fs::create_dir_all(dir).ok())
+        .and_then(|()| OpenOptions::new().create(true).write(true).truncate(true).open(&log_path).ok());
+    let sink: SharedSink = Arc::new(Mutex::new(Sink { stdout: io::stdout(), file }));
+
+    // Which device to watch: a keyword of its path/name, as in a profile's
+    // `pathKeyword`. The original is fixed to the WACF2200; that stays the default.
+    let keyword = std::env::args().nth(1).unwrap_or_else(|| "wacf2200".to_string()).to_lowercase();
+
+    log(&sink, "=== HID device inventory ===");
+    let mut targets: Vec<HidDevice> = Vec::new();
+    for device in get_hid_devices() {
+        if !device.device_path.to_lowercase().contains(&keyword) {
+            continue;
+        }
+        let usages = match device.get_report_descriptor() {
+            Ok(descriptor) => descriptor
+                .application_usages
+                .iter()
+                .map(|u| format!("page=0x{:04X} usage=0x{:04X}", u >> 16, u & 0xFFFF))
+                .collect::<Vec<_>>()
+                .join("; "),
+            Err(err) => format!("descriptor unreadable: {err}"),
+        };
+        log(
+            &sink,
+            &format!(
+                "  vid={:04X} pid={:04X} {}  {}  [{usages}]",
+                device.vendor_id,
+                device.product_id,
+                device.hidraw_path.display(),
+                device.device_path
+            ),
+        );
+        targets.push(device);
+    }
+
+    log(&sink, &format!("=== Reading {} collections ===", targets.len()));
+    let mut workers = Vec::new();
+    for device in targets {
+        let tag = device
+            .hidraw_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "?".to_string());
+        match File::open(&device.hidraw_path) {
+            Ok(file) => {
+                let sink = Arc::clone(&sink);
+                workers.push(thread::spawn(move || read_reports(file, &tag, &sink)));
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => log(
+                &sink,
+                &format!("{}: {err} (install udev/70-sky-feather.rules)", device.hidraw_path.display()),
+            ),
+            Err(err) => log(&sink, &format!("{}: open failed: {err}", device.hidraw_path.display())),
+        }
+    }
+
+    if workers.is_empty() {
+        log(&sink, "No readable WACF2200 device found.");
+        return;
+    }
+    log(&sink, "");
+    log(&sink, ">>> PRESS THE PEN SIDE BUTTONS NOW <<<");
+    // Ctrl+C simply ends the process.
+    for worker in workers {
+        let _ = worker.join();
+    }
+}
+
+/// One `read()` is one report, byte 0 is the report id.
+fn read_reports(mut file: File, tag: &str, sink: &SharedSink) {
+    let mut buffer = [0u8; 4096];
+    let mut previous: Vec<u8> = Vec::new();
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(count) => {
+                let report = &buffer[..count];
+                let hex: String = report.iter().map(|b| format!("{b:02X}")).collect();
+                log(sink, &format!("HID  {tag}  {hex}{}", changes(&previous, report)));
+                previous = report.to_vec();
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => {
+                log(sink, &format!("{tag}: read failed: {err}"));
+                return;
+            }
+        }
+    }
+}
+
+/// Lists the bytes (and bits) that differ from the previous report of the same node.
+fn changes(previous: &[u8], current: &[u8]) -> String {
+    if previous.len() != current.len() || previous.first() != current.first() {
+        return String::new();
+    }
+    let parts: Vec<String> = current
+        .iter()
+        .zip(previous)
+        .enumerate()
+        .filter(|(_, (now, before))| now != before)
+        .map(|(index, (now, before))| format!("[{index}] {before:02X}->{now:02X} bits=0x{:02X}", now ^ before))
+        .collect();
+    if parts.is_empty() { String::new() } else { format!("   changed: {}", parts.join(", ")) }
+}

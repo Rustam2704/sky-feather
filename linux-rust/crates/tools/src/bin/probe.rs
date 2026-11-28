@@ -1,0 +1,168 @@
+//! Translation of `SkyFeather.Probe/Program.cs`: dumps the HID description of the
+//! WACF2200 pen (identifiers, open check, raw report descriptor, decoded items,
+//! top-level collections and input data items) into a text file.
+//! Usage: `probe [output-file]` (default: `wacf2200-hid.txt` next to the executable).
+
+use std::fs;
+use std::fs::File;
+use std::path::PathBuf;
+
+use sky_feather_pens::hid::{get_hid_devices, HidDevice};
+
+const WACOM_VENDOR_ID: i32 = 0x056A;
+
+fn main() {
+    let output: PathBuf = match std::env::args().nth(1) {
+        Some(path) => PathBuf::from(path),
+        None => std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("wacf2200-hid.txt")))
+            .unwrap_or_else(|| PathBuf::from("wacf2200-hid.txt")),
+    };
+    let mut lines: Vec<String> = Vec::new();
+
+    for device in get_hid_devices() {
+        if device.vendor_id != WACOM_VENDOR_ID {
+            continue;
+        }
+        let path = &device.device_path;
+        if !path.to_lowercase().contains("wacf2200") {
+            continue;
+        }
+        describe(&device, &mut lines);
+        lines.push(String::new());
+    }
+
+    let full = std::path::absolute(&output).unwrap_or_else(|_| output.clone());
+    if let Some(parent) = full.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            eprintln!("Cannot create {}: {err}", parent.display());
+            std::process::exit(1);
+        }
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    if let Err(err) = fs::write(&full, text) {
+        eprintln!("Cannot write {}: {err}", full.display());
+        std::process::exit(1);
+    }
+    println!("Saved {} lines to {}", lines.len(), full.display());
+}
+
+fn describe(device: &HidDevice, lines: &mut Vec<String>) {
+    lines.push(format!("DEVICE {}", device.device_path));
+    lines.push(format!(
+        "VID={:04X} PID={:04X} HIDRAW={} NAME={}",
+        device.vendor_id,
+        device.product_id,
+        device.hidraw_path.display(),
+        device.name
+    ));
+    // Opening the node read-only is the Linux counterpart of `TryOpen`.
+    match File::open(&device.hidraw_path) {
+        Ok(_) => lines.push("OPEN=YES".to_string()),
+        Err(err) => {
+            lines.push("OPEN=NO".to_string());
+            lines.push(format!("  {}: {err} (install udev/70-sky-feather.rules)", device.hidraw_path.display()));
+        }
+    }
+
+    match fs::read(device.sysfs_path.join("report_descriptor")) {
+        Ok(raw) => {
+            lines.push(format!("RAW {}", hex(&raw)));
+            decode_items(&raw, lines);
+        }
+        Err(err) => lines.push(format!("ERROR {}: {err}", io_kind(&err))),
+    }
+
+    match device.get_report_descriptor() {
+        Ok(descriptor) => {
+            lines.push(format!("TOP {}", usages_text(&descriptor.application_usages)));
+            for item in &descriptor.input_items {
+                lines.push(format!(
+                    "  DATA report_id={} logical_max={} usages={}",
+                    item.report_id,
+                    item.logical_maximum,
+                    usages_text(&item.usages)
+                ));
+            }
+        }
+        Err(err) => lines.push(format!("ERROR {}: {err}", io_kind(&err))),
+    }
+}
+
+fn io_kind(err: &std::io::Error) -> String {
+    format!("{:?}", err.kind())
+}
+
+fn usages_text(usages: &[u32]) -> String {
+    usages.iter().map(|u| format!("0x{u:08X}")).collect::<Vec<_>>().join(",")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+/// Walks the descriptor as HID short items and prints one line per item.
+fn decode_items(bytes: &[u8], lines: &mut Vec<String>) {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prefix = bytes[i];
+        if prefix == 0xFE {
+            let length = bytes.get(i + 1).copied().unwrap_or(0) as usize;
+            lines.push(format!("LONG tag=0x{:02X} length={length}", bytes.get(i + 2).copied().unwrap_or(0)));
+            i += 3 + length;
+            continue;
+        }
+        let size = match prefix & 3 {
+            3 => 4,
+            n => n as usize,
+        };
+        let end = i + 1 + size;
+        if end > bytes.len() {
+            lines.push(format!("TRUNCATED at {i}"));
+            break;
+        }
+        let value = bytes[i + 1..end]
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (n, b)| acc | (u32::from(*b) << (8 * n)));
+        lines.push(format!("{} 0x{value:0width$X}", item_name(prefix), width = size * 2));
+        i = end;
+    }
+}
+
+fn item_name(prefix: u8) -> &'static str {
+    let tag = prefix >> 4;
+    match (((prefix >> 2) & 3), tag) {
+        (0, 0x8) => "Input",
+        (0, 0x9) => "Output",
+        (0, 0xA) => "Collection",
+        (0, 0xB) => "Feature",
+        (0, 0xC) => "EndCollection",
+        (1, 0x0) => "UsagePage",
+        (1, 0x1) => "LogicalMinimum",
+        (1, 0x2) => "LogicalMaximum",
+        (1, 0x3) => "PhysicalMinimum",
+        (1, 0x4) => "PhysicalMaximum",
+        (1, 0x5) => "UnitExponent",
+        (1, 0x6) => "Unit",
+        (1, 0x7) => "ReportSize",
+        (1, 0x8) => "ReportID",
+        (1, 0x9) => "ReportCount",
+        (1, 0xA) => "Push",
+        (1, 0xB) => "Pop",
+        (2, 0x0) => "Usage",
+        (2, 0x1) => "UsageMinimum",
+        (2, 0x2) => "UsageMaximum",
+        (2, 0x3) => "DesignatorIndex",
+        (2, 0x4) => "DesignatorMinimum",
+        (2, 0x5) => "DesignatorMaximum",
+        (2, 0x7) => "StringIndex",
+        (2, 0x8) => "StringMinimum",
+        (2, 0x9) => "StringMaximum",
+        (2, 0xA) => "Delimiter",
+        _ => "Item",
+    }
+}
+

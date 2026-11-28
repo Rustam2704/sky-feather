@@ -1,2 +1,4 @@
 target/
 target-*/
+# the root .gitignore ignores every bin/ (the .NET build output); this one is source
+!crates/tools/src/bin/
