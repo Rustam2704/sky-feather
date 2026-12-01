@@ -176,6 +176,8 @@ pub struct RadialWindow {
     scale: i32,
     /// Something changed since the last frame that was drawn.
     dirty: bool,
+    /// The frame being composed, kept between frames (re-made only when the scale changes).
+    frame: Option<Pixmap>,
 
     bitmap_cache: RadialBitmapCache,
     normal_layers: Vec<NormalLayer>,
@@ -226,6 +228,7 @@ impl RadialWindow {
             origin: (0, 0),
             scale: 1,
             dirty: false,
+            frame: None,
             bitmap_cache,
             normal_layers,
             active: fresh_overlay(),
@@ -504,10 +507,14 @@ impl RadialWindow {
 
     /// Composes one frame: transparent clear, background at opacity 1, the nine
     /// normal tiles (opacity, scale), then the active overlay.
-    fn compose(&self, now: Instant) -> Option<Pixmap> {
+    fn compose(&mut self, now: Instant) -> Option<()> {
         let s = self.scale.max(1) as f64;
         let side = (SIZE * s) as u32;
-        let mut target = Pixmap::new(side, side)?;
+        if self.frame.as_ref().is_none_or(|frame| frame.width() != side) {
+            self.frame = Some(Pixmap::new(side, side)?);
+        }
+        let target = self.frame.as_mut()?;
+        target.fill(tiny_skia::Color::TRANSPARENT);
         let cache = &self.bitmap_cache;
 
         let background_fit = SIZE / cache.background.width() as f64 * s;
@@ -521,15 +528,15 @@ impl RadialWindow {
         );
         for (layer, tile) in self.normal_layers.iter().zip(&cache.normal_regions) {
             if layer.opacity > 0.0 {
-                draw_tile(&mut target, tile, layer.opacity, layer.scale.current(now), s, cache.render_scale);
+                draw_tile(target, tile, layer.opacity, layer.scale.current(now), s, cache.render_scale);
             }
         }
         if let Some(index) = self.active.tile {
             if let Some(tile) = cache.highlights.get(index) {
-                draw_tile(&mut target, tile, self.active.opacity, self.active.scale.current(now), s, cache.render_scale);
+                draw_tile(target, tile, self.active.opacity, self.active.scale.current(now), s, cache.render_scale);
             }
         }
-        Some(target)
+        Some(())
     }
 
     /// Draws (when `redraw`) and commits; with `request_frame` also asks for the
@@ -538,7 +545,7 @@ impl RadialWindow {
         let Some(layer) = self.layer.clone() else { return };
         if redraw {
             let now = Instant::now();
-            if let Some(pixmap) = self.compose(now) {
+            if let Some(pixmap) = self.compose(now).and(self.frame.as_ref()) {
                 let side = pixmap.width() as i32;
                 match self.pool.create_buffer(side, side, side * 4, wl_shm::Format::Argb8888) {
                     Ok((buffer, canvas)) => {

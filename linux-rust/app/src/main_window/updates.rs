@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use sky_feather_base::localization::t;
 
-use super::{MainWindowLogic, confirm, post};
+use super::{MainWindowLogic, confirm, post, run_worker};
 use crate::update_service::{self, UpdateCheck, UpdateInfo, UpdateState};
 
 impl MainWindowLogic {
@@ -16,10 +16,7 @@ impl MainWindowLogic {
         self.updating.set(true);
         self.window.set_updates_button_enabled(false);
         self.set_device_status(t("UpdateChecking"));
-        std::thread::spawn(|| {
-            let check = update_service::check();
-            post(move |logic| logic.update_check_finished(check));
-        });
+        run_worker(update_service::check, UpdateCheck::failed, |logic, check| logic.update_check_finished(check));
     }
 
     fn update_check_finished(self: &Rc<Self>, check: UpdateCheck) {
@@ -60,19 +57,22 @@ impl MainWindowLogic {
         // release_resources runs after the download succeeded and immediately before the
         // process is replaced, so the tray icon and the input hooks are given up cleanly
         // rather than left behind.
-        std::thread::spawn(move || {
-            let error = update_service::download_and_restart(
-                &info,
-                &|percent| post(move |logic| logic.set_device_status(format!("{} {percent}%", t("UpdateDownloading")))),
-                Box::new(|| post(|logic| logic.release_resources())),
-            );
-            post(move |logic| {
+        run_worker(
+            move || {
+                update_service::download_and_restart(
+                    &info,
+                    &|percent| post(move |logic| logic.set_device_status(format!("{} {percent}%", t("UpdateDownloading")))),
+                    Box::new(|| post(|logic| logic.release_resources())),
+                )
+            },
+            Some,
+            |logic, error| {
                 if let Some(error) = error {
                     logic.set_device_status(format!("{}{}", t("UpdateFailed"), error));
                 }
                 logic.updates_done();
-            });
-        });
+            },
+        );
     }
 
     // The `finally` of the original handler.

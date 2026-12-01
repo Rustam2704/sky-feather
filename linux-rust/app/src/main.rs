@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use sky_feather_base::log;
-use sky_feather_input::{action_executor, auto_start_manager, output_listener};
+use sky_feather_input::{action_executor, auto_start_manager, kwin_tablet_binding, output_listener};
 
 slint::include_modules!();
 
@@ -113,6 +113,10 @@ fn run(args: &[String]) {
     // WM_DISPLAYCHANGE).
     if let Err(err) = output_listener::start() {
         log::write_err("PEN-MAP", "Output listener failed to start", &err);
+    }
+    // The output the compositor binds the pen to (KDE's tablet settings).
+    if let Err(err) = kwin_tablet_binding::start() {
+        log::write("PEN-MAP", &format!("Compositor tablet settings not available ({err}); the built-in panel is used"));
     }
 
     let Some(window) = MainWindowLogic::new() else { return };

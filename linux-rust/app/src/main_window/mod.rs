@@ -22,7 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use i_slint_backend_winit::WinitWindowAccessor;
+use i_slint_backend_winit::winit::event::WindowEvent;
+use i_slint_backend_winit::{EventResult, WinitWindowAccessor};
 use i_slint_backend_winit::winit::window::ResizeDirection;
 use slint::{CloseRequestResponse, Color, ComponentHandle, SharedString, TimerMode};
 use sky_feather_base::localization::{self, t};
@@ -51,6 +52,28 @@ pub fn post(action: impl FnOnce(&Rc<MainWindowLogic>) + Send + 'static) {
         if let Some(logic) = logic {
             action(&logic);
         }
+    });
+}
+
+/// Runs `job` on a worker thread and posts its result to `finish` on the UI thread.
+/// A panic inside `job` becomes `on_panic`'s result, so the caller's "busy" state is
+/// ended by `finish` whatever happens on the worker.
+pub fn run_worker<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    on_panic: impl FnOnce(String) -> T + Send + 'static,
+    finish: impl FnOnce(&Rc<MainWindowLogic>, T) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|payload| {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "worker panicked".to_string());
+            log::write("APP", &format!("Worker thread panicked: {message}"));
+            on_panic(message)
+        });
+        post(move |logic| finish(logic, result));
     });
 }
 
@@ -132,6 +155,8 @@ pub struct MainWindowLogic {
     loaded: Cell<bool>,
     /// The hovered region of the radial editor (-1 none).
     radial_hovered: Cell<i32>,
+    /// The last capabilities line written to the log.
+    logged_capabilities: RefCell<String>,
 }
 
 impl MainWindowLogic {
@@ -186,6 +211,7 @@ impl MainWindowLogic {
             settings_ready: Cell::new(false),
             loaded: Cell::new(false),
             radial_hovered: Cell::new(-1),
+            logged_capabilities: RefCell::new(String::new()),
         });
         LOGIC.with(|cell| *cell.borrow_mut() = Rc::downgrade(&logic));
         logic.wire();
@@ -290,6 +316,18 @@ impl MainWindowLogic {
         bind!(on_hide_clicked, hide_on_click);
         // OnClosing: cancel and hide; the application keeps running in the tray.
         self.window.window().on_close_requested(|| CloseRequestResponse::HideWindow);
+        // The compositor owns the maximized state (a double click on the title, a
+        // keyboard shortcut, a drag to the screen edge): the glyph follows every resize
+        // it reports, not only the window's own button.
+        let this = Rc::downgrade(self);
+        self.window.window().on_winit_window_event(move |_, event| {
+            if matches!(event, WindowEvent::Resized(_)) {
+                if let Some(logic) = this.upgrade() {
+                    logic.window_on_state_changed();
+                }
+            }
+            EventResult::Propagate
+        });
     }
 
     // Full pen state from the universal reader: dismisses the menu when the pen leaves
@@ -430,7 +468,6 @@ impl MainWindowLogic {
     fn maximize_window_on_click(&self) {
         let window = self.window.window();
         window.set_maximized(!window.is_maximized());
-        self.window_on_state_changed();
     }
 
     fn close_window_on_click(&self) {

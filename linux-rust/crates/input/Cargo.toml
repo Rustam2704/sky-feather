@@ -10,3 +10,4 @@ sky-feather-base = { version = "1.0.2", path = "../base" }
 udev = "0.9.3"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
+zbus = "5.19.0"

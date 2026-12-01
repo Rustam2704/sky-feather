@@ -153,7 +153,7 @@ fn load_profiles_from(directory: &Path, shipped: bool) -> Vec<DeviceProfileDto> 
     for file in files {
         let loaded = std::fs::read_to_string(&file)
             .map_err(|e| e.to_string())
-            .and_then(|text| serde_json::from_str::<DeviceProfileDto>(&text).map_err(|e| e.to_string()));
+            .and_then(|text| DeviceProfileDto::from_json(&text));
         match loaded.and_then(|dto| validate(&dto).map(|()| dto)) {
             Ok(dto) => result.push(dto),
             Err(err) => log::write_err("PROFILE", &format!("Failed to load profile {}", file.display()), &err),

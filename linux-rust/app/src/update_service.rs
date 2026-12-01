@@ -33,6 +33,11 @@ impl UpdateCheck {
     fn of(state: UpdateState) -> Self {
         Self { state, version: None, info: None, error: None }
     }
+
+    /// The check could not complete (e.g. its worker panicked).
+    pub fn failed(error: String) -> Self {
+        Self { error: Some(error), ..Self::of(UpdateState::Failed) }
+    }
 }
 
 /// Passed to the newly installed build when the updater restarts us,

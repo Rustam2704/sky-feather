@@ -6,7 +6,7 @@
 //! [`pen_screen_mapper`] after every `wl_output.done` and every output removal.
 //! Event-driven: the thread blocks in `blocking_dispatch`, nothing is polled.
 
-use crate::pen_screen_mapper::{self, PenMapping};
+use crate::pen_screen_mapper::{self, Output, PenMapping};
 use std::io;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::wl_output::{self, Transform, WlOutput};
@@ -27,6 +27,34 @@ struct OutputInfo {
     transform: Transform,
     logical_position: Option<(i32, i32)>,
     logical_size: Option<(i32, i32)>,
+    /// `wl_output` alone, for a compositor without `xdg_output`: the position, the
+    /// current mode in pixels and the integer scale.
+    position: Option<(i32, i32)>,
+    mode: Option<(i32, i32)>,
+    scale: i32,
+}
+
+impl OutputInfo {
+    /// The output's rectangle in global logical coordinates: `xdg_output`'s, else the
+    /// one `wl_output` implies (mode / scale, turned by the transform).
+    fn rectangle(&self) -> Option<(i32, i32, i32, i32)> {
+        if let (Some((x, y)), Some((w, h))) = (self.logical_position, self.logical_size) {
+            return Some((x, y, w, h));
+        }
+        // With `xdg_output` bound its answer is the only right one: wait for it.
+        if self.xdg_output.is_some() {
+            return None;
+        }
+        let (x, y) = self.position?;
+        let (w, h) = self.mode?;
+        let scale = self.scale.max(1);
+        let (w, h) = (w / scale, h / scale);
+        let turned = matches!(
+            self.transform,
+            Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+        );
+        Some(if turned { (x, y, h, w) } else { (x, y, w, h) })
+    }
 }
 
 struct State {
@@ -88,6 +116,9 @@ impl State {
                 transform: Transform::Normal,
                 logical_position: None,
                 logical_size: None,
+                position: None,
+                mode: None,
+                scale: 1,
             });
         } else if interface == ZxdgOutputManagerV1::interface().name && self.xdg_manager.is_none() {
             let manager =
@@ -113,39 +144,26 @@ impl State {
         }
     }
 
-    /// Recomputes the pen's mapping from the current outputs and hands it to the mapper.
+    /// Hands every output with a known rectangle to the mapper, which picks the pen's.
     fn publish(&self) {
-        let known = |info: &&OutputInfo| info.logical_position.is_some() && info.logical_size.is_some();
-        let is_panel = |info: &&OutputInfo| {
-            info.name
-                .as_deref()
-                .is_some_and(|n| n.starts_with("eDP") || n.starts_with("LVDS") || n.starts_with("DSI"))
-        };
-        let chosen = self
+        let outputs = self
             .outputs
             .iter()
-            .filter(known)
-            .find(is_panel)
-            .or_else(|| self.outputs.iter().find(known));
-
-        let mapping = chosen.and_then(|info| {
-            let (left, top) = info.logical_position?;
-            let (width, height) = info.logical_size?;
-            let orientation = match info.transform {
-                Transform::Normal | Transform::Flipped => 1,
-                // wl_output counts its rotations counter-clockwise, the mapper's
-                // orientation (DISPLAYCONFIG_ROTATION) clockwise: 90 and 270 swap.
-                Transform::_270 | Transform::Flipped270 => 2,
-                Transform::_180 | Transform::Flipped180 => 3,
-                Transform::_90 | Transform::Flipped90 => 4,
-                _ => 1,
-            };
-            Some(PenMapping { left, top, width, height, orientation })
-        });
-        if let Some(m) = mapping {
-            pen_screen_mapper::set_fallback_screen(m.left, m.top, m.width, m.height);
-        }
-        pen_screen_mapper::set_mapping(mapping);
+            .filter_map(|info| {
+                let (left, top, width, height) = info.rectangle()?;
+                let orientation = match info.transform {
+                    Transform::Normal | Transform::Flipped => 1,
+                    // wl_output counts its rotations counter-clockwise, the mapper's
+                    // orientation (DISPLAYCONFIG_ROTATION) clockwise: 90 and 270 swap.
+                    Transform::_270 | Transform::Flipped270 => 2,
+                    Transform::_180 | Transform::Flipped180 => 3,
+                    Transform::_90 | Transform::Flipped90 => 4,
+                    _ => 1,
+                };
+                Some(Output { name: info.name.clone(), mapping: PenMapping { left, top, width, height, orientation } })
+            })
+            .collect();
+        pen_screen_mapper::set_outputs(outputs);
     }
 }
 
@@ -181,9 +199,18 @@ impl Dispatch<WlOutput, u32> for State {
             return;
         };
         match event {
-            wl_output::Event::Geometry { transform: WEnum::Value(transform), .. } => {
-                info.transform = transform;
+            wl_output::Event::Geometry { x, y, transform, .. } => {
+                info.position = Some((x, y));
+                if let WEnum::Value(transform) = transform {
+                    info.transform = transform;
+                }
             }
+            wl_output::Event::Mode { flags: WEnum::Value(flags), width, height, .. }
+                if flags.contains(wl_output::Mode::Current) =>
+            {
+                info.mode = Some((width, height));
+            }
+            wl_output::Event::Scale { factor } => info.scale = factor,
             wl_output::Event::Name { name } => info.name = Some(name),
             wl_output::Event::Done => state.publish(),
             _ => {}

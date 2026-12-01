@@ -17,6 +17,34 @@ pub struct DeviceProfileDto {
     pub report: DeviceReportDto,
 }
 
+/// Every JSON key of a profile, in the spelling the structs below expect.
+const KEYS: [&str; 16] = [
+    "name", "pathKeyword", "buttonCount", "maxX", "maxY", "maxPressure", "report",
+    "reportId", "statusByteOffset", "button0Mask", "button1Mask", "tipMask",
+    "xOffset", "yOffset", "pressureOffset", "inRangeMask",
+];
+
+impl DeviceProfileDto {
+    /// Parses a profile file. Keys match in any letter case, as with the original's
+    /// `PropertyNameCaseInsensitive = true`.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        canonical_keys(&mut value);
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+}
+
+fn canonical_keys(value: &mut serde_json::Value) {
+    if let serde_json::Value::Object(map) = value {
+        let entries = std::mem::take(map);
+        for (key, mut item) in entries {
+            canonical_keys(&mut item);
+            let key = KEYS.iter().find(|known| known.eq_ignore_ascii_case(&key)).map_or(key, |known| (*known).to_string());
+            map.insert(key, item);
+        }
+    }
+}
+
 /// Byte layout of the device's input report (see `PenReportLayout`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,4 +60,16 @@ pub struct DeviceReportDto {
     pub pressure_offset: i32,
     #[serde(default)]
     pub in_range_mask: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn keys_match_in_any_case() {
+        let text = r#"{"NAME":"P","PathKeyword":"abcd","buttoncount":2,"MaxX":10,"maxy":10,"MaxPressure":0,
+            "Report":{"ReportID":2,"StatusByteOffset":1,"Button0Mask":1,"BUTTON1MASK":2,"tipmask":4,
+            "XOffset":2,"YOffset":4,"PressureOffset":-1}}"#;
+        let dto = super::DeviceProfileDto::from_json(text).unwrap();
+        assert_eq!((dto.path_keyword.as_str(), dto.button_count, dto.report.report_id, dto.report.button1_mask), ("abcd", 2, 2, 2));
+    }
 }

@@ -144,7 +144,12 @@ impl PenProfileResolver {
         for device in self.devices() {
             for (keyword, layout) in KnownPenProfiles::layout_by_path_keyword() {
                 if path_contains(device, keyword) {
-                    return Some(PenInputBinding { device_keyword: keyword.clone(), layout: *layout });
+                    return Some(PenInputBinding {
+                        device_keyword: keyword.clone(),
+                        layout: *layout,
+                        vendor_id: device.vendor_id,
+                        product_id: device.product_id,
+                    });
                 }
             }
         }

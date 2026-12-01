@@ -4254,6 +4254,7 @@ dependencies = [
  "udev",
  "wayland-client",
  "wayland-protocols",
+ "zbus",
 ]
 
 [[package]]

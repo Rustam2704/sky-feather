@@ -5,13 +5,14 @@ use std::sync::Arc;
 use slint::{Color, ModelRc, VecModel};
 use sky_feather_base::localization::t;
 use sky_feather_base::log;
+use sky_feather_input::pen_screen_mapper;
 use sky_feather_pens::PenProfileSource;
 use sky_feather_pens::otd_profile_index::OtdProfileIndex;
 use sky_feather_pens::otd_sync_service::OtdSyncService;
 use sky_feather_pens::pen_database::PenDatabase;
 use sky_feather_pens::pen_profile_resolver::PenProfileResolver;
 
-use super::{MainWindowLogic, confirm, post};
+use super::{MainWindowLogic, confirm, post, run_worker};
 use crate::PenLine;
 
 impl MainWindowLogic {
@@ -37,6 +38,7 @@ impl MainWindowLogic {
     fn configure_active_pen(&self, resolver: &PenProfileResolver) {
         if let Some(binding) = resolver.resolve_active_input() {
             let nodes = resolver.active_input_nodes(&binding.device_keyword);
+            pen_screen_mapper::set_active_pen(binding.vendor_id, binding.product_id);
             if let Some(reader) = self.reader.borrow().as_ref() {
                 reader.configure(nodes, binding.layout);
             }
@@ -75,7 +77,12 @@ impl MainWindowLogic {
         let caps = resolver.resolve_connected();
         self.window.set_lower_binding_button_enabled(caps.button_count >= 1);
         self.window.set_upper_binding_button_enabled(caps.button_count >= 2);
-        log::write("PEN", &format!("Capabilities: {} buttons={} src={:?}", caps.name, caps.button_count, caps.source));
+        // Every hot-plug rescans; the line is written only when the result differs.
+        let line = format!("Capabilities: {} buttons={} src={:?}", caps.name, caps.button_count, caps.source);
+        if *self.logged_capabilities.borrow() != line {
+            log::write("PEN", &line);
+            *self.logged_capabilities.borrow_mut() = line;
+        }
     }
 
     // Loaded: offer the pen database only on the genuine first launch after install.
@@ -106,10 +113,11 @@ impl MainWindowLogic {
         }
         self.syncing.set(true);
         self.window.set_sync_menu_item_enabled(false);
-        std::thread::spawn(|| {
-            let result = OtdSyncService.sync(&|text| post(move |logic| logic.set_device_status(text)));
-            post(move |logic| logic.sync_finished(result));
-        });
+        run_worker(
+            || OtdSyncService.sync(&|text| post(move |logic| logic.set_device_status(text))),
+            Err,
+            |logic, result| logic.sync_finished(result),
+        );
     }
 
     fn sync_finished(&self, result: Result<OtdProfileIndex, String>) {

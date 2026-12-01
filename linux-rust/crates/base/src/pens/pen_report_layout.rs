@@ -30,4 +30,8 @@ pub struct PenReportLayout {
 pub struct PenInputBinding {
     pub device_keyword: String,
     pub layout: PenReportLayout,
+    /// HID ids of the matched device; the compositor's per-device settings (the
+    /// output the pen is bound to) are keyed by them.
+    pub vendor_id: i32,
+    pub product_id: i32,
 }
