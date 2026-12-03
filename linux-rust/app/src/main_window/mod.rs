@@ -155,6 +155,9 @@ pub struct MainWindowLogic {
     loaded: Cell<bool>,
     /// The hovered region of the radial editor (-1 none).
     radial_hovered: Cell<i32>,
+    /// The radial editor drawn in each hover state for the current bindings, by
+    /// `hovered + 1`; emptied when the bindings change.
+    radial_editor_images: RefCell<Vec<Option<slint::Image>>>,
     /// The last capabilities line written to the log.
     logged_capabilities: RefCell<String>,
 }
@@ -211,6 +214,7 @@ impl MainWindowLogic {
             settings_ready: Cell::new(false),
             loaded: Cell::new(false),
             radial_hovered: Cell::new(-1),
+            radial_editor_images: RefCell::new(Vec::new()),
             logged_capabilities: RefCell::new(String::new()),
         });
         LOGIC.with(|cell| *cell.borrow_mut() = Rc::downgrade(&logic));

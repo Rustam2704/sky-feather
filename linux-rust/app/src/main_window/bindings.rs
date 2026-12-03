@@ -75,13 +75,33 @@ impl MainWindowLogic {
             self.window.set_lower_binding_button_text(format!("{}: {}", t("Lower"), config.lower_button.name).into());
             self.window.set_upper_binding_button_text(format!("{}: {}", t("Upper"), config.upper_button.name).into());
         }
+        // The bindings may have changed: every drawn state of the editor is stale.
+        self.radial_editor_images.borrow_mut().clear();
         self.draw_radial_editor();
+    }
+
+    // Each hover state (none, eight sectors, centre) is drawn once per set of bindings and
+    // kept, so a hover only switches images, as WPF only changes the opacity of elements
+    // it keeps. Drawing one state takes ~20 ms, too long to repeat on every sector change.
+    fn draw_radial_editor(&self) {
+        let slot = (self.radial_hovered.get() + 1) as usize;
+        let kept = self.radial_editor_images.borrow().get(slot).cloned().flatten();
+        let image = kept.unwrap_or_else(|| {
+            let image = self.render_radial_editor();
+            let mut images = self.radial_editor_images.borrow_mut();
+            if images.len() <= slot {
+                images.resize(CENTER_REGION as usize + 2, None);
+            }
+            images[slot] = Some(image.clone());
+            image
+        });
+        self.window.set_radial_editor_image(image);
     }
 
     // Rendered by the same routine as the live menu, so the preview is identical to what
     // the pen shows. On top of that shared visual the editor adds click-to-edit and a
     // hover that brightens the sector label (per-sector tooltips are not in the markup).
-    fn draw_radial_editor(&self) {
+    fn render_radial_editor(&self) -> Image {
         let radial = self.config().radial.clone();
         let pixmap = render_editor(&radial, "×", 25.0, self.radial_hovered.get(), 2.0);
         let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(pixmap.width(), pixmap.height());
@@ -89,7 +109,7 @@ impl MainWindowLogic {
             let color = source.demultiply();
             *target = Rgba8Pixel { r: color.red(), g: color.green(), b: color.blue(), a: color.alpha() };
         }
-        self.window.set_radial_editor_image(Image::from_rgba8(buffer));
+        Image::from_rgba8(buffer)
     }
 
     // MouseEnter / MouseLeave of the sectors: the hovered region changes the rendering

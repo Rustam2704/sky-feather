@@ -279,8 +279,10 @@ impl Painter {
     }
 
     /// Draws with GROUP opacity: the element at full strength into scratch, then
-    /// composited onto the target with `opacity`.
-    fn layer<F: FnOnce(&mut Pixmap, Transform)>(&mut self, opacity: f32, draw: F) {
+    /// composited onto the target with `opacity`. `draw` returns the pixel area it
+    /// touched; only that area is composited and then cleared, so the scratch is fully
+    /// transparent between layers and a small element does not cost a whole-canvas pass.
+    fn layer<F: FnOnce(&mut Pixmap, Transform) -> Option<tiny_skia::Rect>>(&mut self, opacity: f32, draw: F) {
         if opacity <= 0.0 {
             return;
         }
@@ -289,27 +291,66 @@ impl Painter {
             draw(&mut self.target, ts);
             return;
         }
-        self.scratch.fill(Color::TRANSPARENT);
-        draw(&mut self.scratch, ts);
+        let Some(area) = draw(&mut self.scratch, ts).and_then(|touched| pixel_area(touched, &self.scratch))
+        else {
+            return;
+        };
         let paint = PixmapPaint {
             opacity,
             blend_mode: BlendMode::SourceOver,
             ..PixmapPaint::default()
         };
-        self.target
-            .draw_pixmap(0, 0, self.scratch.as_ref(), &paint, Transform::identity(), None);
+        if let Some(part) = self.scratch.clone_rect(area) {
+            self.target.draw_pixmap(area.x(), area.y(), part.as_ref(), &paint, Transform::identity(), None);
+        }
+        clear_area(&mut self.scratch, area);
     }
 }
 
+/// `touched` rounded out to whole pixels, with one pixel of anti-aliasing margin,
+/// clipped to the pixmap.
+fn pixel_area(touched: tiny_skia::Rect, pix: &Pixmap) -> Option<IntRect> {
+    let left = (touched.left().floor() as i32 - 1).max(0);
+    let top = (touched.top().floor() as i32 - 1).max(0);
+    let right = (touched.right().ceil() as i32 + 1).min(pix.width() as i32);
+    let bottom = (touched.bottom().ceil() as i32 + 1).min(pix.height() as i32);
+    IntRect::from_ltrb(left, top, right, bottom)
+}
+
+fn clear_area(pix: &mut Pixmap, area: IntRect) {
+    let width = pix.width() as usize;
+    let (left, right) = (area.left() as usize, area.right() as usize);
+    let pixels = pix.pixels_mut();
+    for y in area.top() as usize..area.bottom() as usize {
+        pixels[y * width + left..y * width + right].fill(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+    }
+}
+
+fn union(a: Option<tiny_skia::Rect>, b: Option<tiny_skia::Rect>) -> Option<tiny_skia::Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => tiny_skia::Rect::from_ltrb(
+            a.left().min(b.left()), a.top().min(b.top()), a.right().max(b.right()), a.bottom().max(b.bottom()),
+        ),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Paints the path and returns the pixel area the paint can reach (the stroke outline
+/// included, with its joins).
 fn fill_and_stroke(
     pix: &mut Pixmap, ts: Transform, path: &Path, fill: Option<&Paint>, stroke: Option<(&Paint, &Stroke)>,
-) {
+) -> Option<tiny_skia::Rect> {
+    let mut touched = None;
     if let Some(paint) = fill {
         pix.fill_path(path, paint, FillRule::Winding, ts, None);
+        touched = union(touched, path.clone().transform(ts).map(|p| p.bounds()));
     }
     if let Some((paint, s)) = stroke {
         pix.stroke_path(path, paint, s, ts, None);
+        let outline = path.stroke(s, ts.get_scale().0.max(ts.get_scale().1));
+        touched = union(touched, outline.and_then(|p| p.transform(ts)).map(|p| p.bounds()));
     }
+    touched
 }
 
 fn stroke_of(width: f32, join: LineJoin) -> Stroke {
@@ -346,7 +387,7 @@ fn normal_fill_shader(bounds: (f64, f64, f64, f64)) -> Option<Shader<'static>> {
 fn draw_text(
     pix: &mut Pixmap, fs: &mut FontSystem, swash: &mut SwashCache, text: &str, weight: u16,
     font_px: f32, origin: (f32, f32), box_w: f32, box_h: f32, wrap_width: Option<f32>,
-) {
+) -> Option<tiny_skia::Rect> {
     let line_height = font_px * LINE_HEIGHT_FACTOR;
     let mut buffer = Buffer::new(fs, Metrics::new(font_px, line_height));
     // WPF's `TextWrapping.Wrap`: by word, and a word wider than the box breaks inside.
@@ -362,12 +403,13 @@ fn draw_text(
         max_w = max_w.max(run.line_w);
     }
     if lines == 0 {
-        return;
+        return None;
     }
     let x_off = if wrap_width.is_some() { 0.0 } else { (box_w - max_w) / 2.0 };
     let y_off = (box_h - lines as f32 * line_height) / 2.0;
     let ox = (origin.0 + x_off).round() as i32;
     let oy = (origin.1 + y_off).round() as i32;
+    let mut touched = None;
     buffer.draw(fs, swash, TextColor::rgba(255, 255, 255, 255), |x, y, w, h, c| {
         if c.a() == 0 {
             return;
@@ -381,7 +423,9 @@ fn draw_text(
         paint.set_color_rgba8(c.r(), c.g(), c.b(), c.a());
         paint.anti_alias = false;
         pix.fill_rect(rect, &paint, Transform::identity(), None);
+        touched = union(touched, Some(rect));
     });
+    touched
 }
 
 // ---------------------------------------------------------------- drawing
@@ -430,19 +474,19 @@ fn paint_state(
             let stroke = stroke_of(0.7, LineJoin::Miter);
             if look.segment_highlight_fill {
                 painter.layer(look.segment * look.group, |pix, ts| {
-                    fill_and_stroke(pix, ts, path, Some(&highlight_fill), Some((&normal_stroke, &stroke)));
+                    fill_and_stroke(pix, ts, path, Some(&highlight_fill), Some((&normal_stroke, &stroke)))
                 });
             } else if let Some(shader) = normal_fill_shader(bounds) {
                 let fill = Paint { shader, anti_alias: true, ..Paint::default() };
                 painter.layer(look.segment * look.group, |pix, ts| {
-                    fill_and_stroke(pix, ts, path, Some(&fill), Some((&normal_stroke, &stroke)));
+                    fill_and_stroke(pix, ts, path, Some(&fill), Some((&normal_stroke, &stroke)))
                 });
             }
         }
         if let Some(path) = &highlight_geometry {
             let stroke = stroke_of(2.0, LineJoin::Round);
             painter.layer(look.highlight_segment * look.group, |pix, ts| {
-                fill_and_stroke(pix, ts, path, Some(&highlight_fill), Some((&neon_stroke, &stroke)));
+                fill_and_stroke(pix, ts, path, Some(&highlight_fill), Some((&neon_stroke, &stroke)))
             });
         }
         for opacity in [look.label, look.highlight_label] {
@@ -450,7 +494,7 @@ fn paint_state(
                 draw_text(
                     pix, text.fs, text.swash, caption, 600, LABEL_FONT_SIZE as f32 * rs,
                     label_args.0, label_args.1, label_args.2, Some(label_args.1),
-                );
+                )
             });
         }
     }
@@ -466,7 +510,7 @@ fn paint_state(
             let paint = solid(DIVIDER_STROKE);
             let stroke = stroke_of(0.75, LineJoin::Miter);
             painter.layer(state.dividers, |pix, ts| {
-                fill_and_stroke(pix, ts, &path, None, Some((&paint, &stroke)));
+                fill_and_stroke(pix, ts, &path, None, Some((&paint, &stroke)))
             });
         }
     }
@@ -476,7 +520,7 @@ fn paint_state(
         let paint = solid(RIM_STROKE);
         let stroke = stroke_of(1.2, LineJoin::Miter);
         painter.layer(state.rim, |pix, ts| {
-            fill_and_stroke(pix, ts, &path, None, Some((&paint, &stroke)));
+            fill_and_stroke(pix, ts, &path, None, Some((&paint, &stroke)))
         });
     }
 
@@ -495,7 +539,7 @@ fn paint_state(
             let stroke_paint = solid(stroke_color);
             let stroke = stroke_of(thickness, LineJoin::Miter);
             painter.layer(center.ellipse * center.group, |pix, ts| {
-                fill_and_stroke(pix, ts, &path, Some(&fill), Some((&stroke_paint, &stroke)));
+                fill_and_stroke(pix, ts, &path, Some(&fill), Some((&stroke_paint, &stroke)))
             });
         }
         let glyph_opacity = center.glyph * center.group;
@@ -510,7 +554,7 @@ fn paint_state(
             if let Some(path) = pb.finish() {
                 let stroke = stroke_of(1.5, LineJoin::Miter);
                 painter.layer(glyph_opacity, |pix, ts| {
-                    fill_and_stroke(pix, ts, &path, None, Some((&white, &stroke)));
+                    fill_and_stroke(pix, ts, &path, None, Some((&white, &stroke)))
                 });
             }
         } else {
@@ -520,7 +564,7 @@ fn paint_state(
                 draw_text(
                     pix, text.fs, text.swash, center_glyph, 300,
                     (center_glyph_size * SCALE) as f32 * rs, origin, box_px, box_px, None,
-                );
+                )
             });
         }
     }
