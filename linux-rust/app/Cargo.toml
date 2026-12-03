@@ -15,6 +15,7 @@ sky-feather-pens = { version = "1.0.2", path = "../crates/pens" }
 sky-feather-radial = { version = "1.0.2", path = "../crates/radial" }
 slint = "1.19.1"
 tiny-skia = "0.12"
+zbus = "5.19.0"
 
 [build-dependencies]
 slint-build = "1.19.1"

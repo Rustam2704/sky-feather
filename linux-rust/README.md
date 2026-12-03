@@ -10,6 +10,7 @@ A one-to-one Rust translation of the Windows app in `source/SkyFeather` for Linu
 | WPF topmost no-activate overlay | Wayland layer-shell surface (tiny-skia + cosmic-text) |
 | WPF settings window, tray icon | Slint |
 | registry Run key | `~/.config/autostart/sky-feather.desktop` |
+| named mutex `Local\SkyFeather.SingleInstance` | lock file in `$XDG_RUNTIME_DIR`; the running copy also serves `org.freedesktop.Application` as `org.skyfeather.SkyFeather`, so a second launch shows its settings window (the original exits silently) |
 | `%LOCALAPPDATA%\SkyFeather` | `~/.local/share/SkyFeather` |
 | pointer-device monitor/rotation | `wl_output` + `xdg_output` events |
 | `ms-screenclip:` | `spectacle --region` |

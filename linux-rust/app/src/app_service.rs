@@ -1,0 +1,93 @@
+// Linux addition, not in the original (which exits silently on a second launch): the
+// running copy serves the standard `org.freedesktop.Application` interface on the session
+// bus, and a second launch asks it to show its settings window instead of doing nothing.
+use std::collections::HashMap;
+
+use sky_feather_base::log;
+use zbus::blocking::Connection;
+use zbus::zvariant::{OwnedValue, Value};
+
+use crate::main_window;
+
+const BUS_NAME: &str = "org.skyfeather.SkyFeather";
+const OBJECT_PATH: &str = "/org/skyfeather/SkyFeather";
+const INTERFACE: &str = "org.freedesktop.Application";
+/// The `platform_data` key that carries the launcher's Wayland activation token.
+const ACTIVATION_TOKEN_KEY: &str = "activation-token";
+/// The variable a launcher hands its activation token to the started program in.
+const ACTIVATION_TOKEN_VAR: &str = "XDG_ACTIVATION_TOKEN";
+
+struct Application;
+
+#[zbus::interface(name = "org.freedesktop.Application")]
+impl Application {
+    fn activate(&self, platform_data: HashMap<String, OwnedValue>) {
+        let token = activation_token(&platform_data);
+        main_window::post(move |logic| logic.activate(token));
+    }
+}
+
+fn activation_token(platform_data: &HashMap<String, OwnedValue>) -> Option<String> {
+    platform_data
+        .get(ACTIVATION_TOKEN_KEY)
+        .and_then(|value| <&str>::try_from(&**value).ok())
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+}
+
+/// Owns the bus name and serves `Activate` for as long as the returned connection lives.
+pub fn serve() -> Option<Connection> {
+    let built = zbus::blocking::connection::Builder::session()
+        .and_then(|builder| builder.name(BUS_NAME))
+        .and_then(|builder| builder.serve_at(OBJECT_PATH, Application))
+        .and_then(|builder| builder.build());
+    match built {
+        Ok(connection) => Some(connection),
+        Err(err) => {
+            log::write_err("APP", "Activation service could not start", &err);
+            None
+        }
+    }
+}
+
+/// Asks the running copy to show its settings window, handing over the launcher's
+/// activation token so the compositor lets that window come to the front.
+pub fn activate_running() {
+    let mut platform_data: HashMap<&str, Value> = HashMap::new();
+    if let Some(token) = std::env::var(ACTIVATION_TOKEN_VAR).ok().filter(|token| !token.is_empty()) {
+        platform_data.insert(ACTIVATION_TOKEN_KEY, Value::from(token));
+    }
+    let called = Connection::session().and_then(|connection| {
+        connection
+            .call_method(Some(BUS_NAME), OBJECT_PATH, Some(INTERFACE), "Activate", &(platform_data,))
+            .map(drop)
+    });
+    if let Err(err) = called {
+        log::write_err("APP", "The running instance could not be asked to show its window", &err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(pairs: &[(&str, Value<'static>)]) -> HashMap<String, OwnedValue> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), OwnedValue::try_from(value.clone()).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn token_is_taken_from_platform_data() {
+        let platform_data = data(&[(ACTIVATION_TOKEN_KEY, Value::from("kwin-1-2"))]);
+        assert_eq!(activation_token(&platform_data).as_deref(), Some("kwin-1-2"));
+    }
+
+    #[test]
+    fn missing_empty_or_foreign_token_is_none() {
+        assert_eq!(activation_token(&data(&[])), None);
+        assert_eq!(activation_token(&data(&[(ACTIVATION_TOKEN_KEY, Value::from(""))])), None);
+        assert_eq!(activation_token(&data(&[(ACTIVATION_TOKEN_KEY, Value::from(7u32))])), None);
+    }
+}

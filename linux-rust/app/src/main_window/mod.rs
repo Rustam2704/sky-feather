@@ -425,6 +425,16 @@ impl MainWindowLogic {
         });
     }
 
+    /// A second launch of the program. Wayland raises a window only with the launcher's
+    /// activation token; the windowing backend reads it from the environment (and clears
+    /// it) when it creates the window, which happens on every show of a hidden window.
+    pub fn activate(self: &Rc<Self>, token: Option<String>) {
+        if let Some(token) = token.filter(|_| !self.window.window().is_visible()) {
+            std::env::set_var("XDG_ACTIVATION_TOKEN", token);
+        }
+        self.show_settings();
+    }
+
     pub fn show_settings(self: &Rc<Self>) {
         self.show();
         self.window.window().set_minimized(false);

@@ -10,6 +10,7 @@ use sky_feather_input::{action_executor, auto_start_manager, kwin_tablet_binding
 
 slint::include_modules!();
 
+mod app_service;
 mod binding_editor_window;
 mod main_window;
 mod tray;
@@ -34,7 +35,10 @@ fn main() -> ExitCode {
     // App.OnStartup
     let lock = match acquire_single_instance(&args) {
         Instance::Owned(file) => file,
-        Instance::Other => return ExitCode::SUCCESS,
+        Instance::Other => {
+            app_service::activate_running();
+            return ExitCode::SUCCESS;
+        }
     };
     // The three unhandled-exception hooks of the original become one.
     std::panic::set_hook(Box::new(|info| {
@@ -120,6 +124,8 @@ fn run(args: &[String]) {
     }
 
     let Some(window) = MainWindowLogic::new() else { return };
+    // Served once the window logic exists, so a second launch always has a window to show.
+    let _service = app_service::serve();
     // A hidden start is reachable only through the tray icon; without one the window is
     // the only way to the settings and to Exit, so it is shown.
     if !has_argument(args, auto_start_manager::AUTO_START_ARGUMENT) || !window.has_tray() {
