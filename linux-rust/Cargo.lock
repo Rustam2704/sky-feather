@@ -4492,7 +4492,7 @@ dependencies = [
 
 [[package]]
 name = "sky-feather"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "chrono",
  "i-slint-backend-winit",
@@ -4512,7 +4512,7 @@ dependencies = [
 
 [[package]]
 name = "sky-feather-base"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "chrono",
  "serde",
@@ -4521,7 +4521,7 @@ dependencies = [
 
 [[package]]
 name = "sky-feather-input"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "evdev",
  "libc",
@@ -4534,7 +4534,7 @@ dependencies = [
 
 [[package]]
 name = "sky-feather-pens"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "chrono",
  "flate2",
@@ -4547,7 +4547,7 @@ dependencies = [
 
 [[package]]
 name = "sky-feather-radial"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "cosmic-text",
  "sky-feather-base",
@@ -4559,7 +4559,7 @@ dependencies = [
 
 [[package]]
 name = "sky-feather-tools"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "chrono",
  "serde_json",

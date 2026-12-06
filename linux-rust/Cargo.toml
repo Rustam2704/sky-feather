@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/base", "crates/pens", "crates/input", "crates/radial", "crates/tools", "app", "xtask"]
 
 [workspace.package]
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 
 [profile.release]
