@@ -1,0 +1,167 @@
+# Builds both halves of a Sky Feather release and leaves them in the DRAFT release v<version> on GitHub. Nothing here
+# signs or publishes. One release holds every platform of a version (the ArtCraft model, owner 03.12.2026): the Linux
+# jobs (test, build, draft) make the draft with the .tar.gz archives; the `windows` job then packs the Windows half
+# with Velopack (RELEASES, releases.win.json, *.nupkg, SkyFeather-win-Setup.exe) and uploads it into the same draft.
+# The owner's machine then checks and signs the Linux archives and publishes the release
+# (`cd linux-rust && cargo run -p xtask -- publish --version <V> --key <file>`). The signing key is never on GitHub.
+# What the signature then says: these are the bytes GitHub's runners built from that commit and the owner's machine
+# tried before signing. It does not say more: whoever controls a runner, or a crate the build compiles, controls
+# those bytes — as they would in a build made anywhere else.
+#
+# Run it by hand (Actions → release-linux → Run workflow) on the commit whose linux-rust/Cargo.toml and
+# SkyFeather.App.csproj carry the version to release, or push a branch named release/<anything>.
+name: release-linux
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['release/**']
+
+# The actions are named by commit, not by a tag that can be moved.
+# No job may write to the repository except `draft` and `windows`, which make or fill the draft. The jobs that compile and
+# test run every dependency's build script: they get a read-only token, and the checkout does not leave it on disk.
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: 1.100.0
+  # What the build needs from the system: libudev (hot-plug), fontconfig and FreeType (text), Wayland, xkbcommon.
+  BUILD_PACKAGES: build-essential pkg-config curl ca-certificates git libudev-dev libfontconfig1-dev libfreetype-dev libwayland-dev libxkbcommon-dev
+
+defaults:
+  run:
+    working-directory: linux-rust
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: System packages
+        working-directory: /
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $BUILD_PACKAGES
+      - name: Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN" --component clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked --no-fail-fast
+
+  # The archives. Built in Debian 12, so they run on glibc 2.36 and newer; one job per platform. A platform that does
+  # not build is simply absent from the release: the updater there says "no build for this system".
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: x86_64-v3-linux-gnu
+          - runner: ubuntu-24.04-arm
+            platform: aarch64-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    container: debian:12
+    steps:
+      - name: System packages
+        working-directory: /
+        run: apt-get update && apt-get install -y --no-install-recommends $BUILD_PACKAGES
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The checkout is this job's own (git refuses a folder owned by another user)
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Release archive
+        run: cargo run --release --locked -p xtask -- dist --out dist-out
+      - name: The archive starts here
+        run: |
+          mkdir unpacked && tar -xzf dist-out/*.tar.gz -C unpacked
+          ./unpacked/sky-feather --version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.platform }}
+          path: linux-rust/dist-out/*
+          if-no-files-found: error
+
+  # The draft: made (or filled, when the Windows half came first) when the tests passed and at least the x86-64
+  # archive exists. An asset already in the draft is never replaced: upload refuses it and the job fails.
+  draft:
+    needs: [test, build]
+    if: ${{ !cancelled() && needs.test.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$version"
+          test -f "$GITHUB_WORKSPACE/out/sky-feather-$version-x86_64-v3-linux-gnu.tar.gz"
+          state=$(gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          case "$state" in
+            none)
+              gh release create "v$version" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+                --title "Sky Feather $version" \
+                --notes "Windows: SkyFeather-win-Setup.exe. Linux: a running Sky Feather updates itself from its settings window, or with \`sky-feather update\`." \
+                "$GITHUB_WORKSPACE"/out/*
+              ;;
+            true)
+              gh release upload "v$version" --repo "$GITHUB_REPOSITORY" "$GITHUB_WORKSPACE"/out/*
+              ;;
+            *)
+              echo "v$version is already published: a published release is never changed" >&2
+              exit 1
+              ;;
+          esac
+
+  # The Windows half, into the draft that `draft` made (sequenced after it so two jobs never create the release at
+  # once). No --publish: the draft stays a draft until the owner publishes it. The Velopack tool is pinned to the
+  # library version the app references (SkyFeather.App.csproj). If this job fails after a partial upload, delete the
+  # stray Windows assets from the draft before re-running: vpk refuses an existing asset name and a draft that already
+  # holds releases.win.json.
+  windows:
+    needs: draft
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: source/SkyFeather/SkyFeather.App
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Velopack tool
+        run: dotnet tool install -g vpk --version 1.2.0
+      - name: Windows and Linux versions must agree
+        run: |
+          win=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' SkyFeather.App.csproj)
+          lin=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$GITHUB_WORKSPACE/linux-rust/Cargo.toml")
+          test -n "$win"
+          test "$win" = "$lin"
+          echo "VERSION=$win" >> "$GITHUB_ENV"
+      - name: Publish the app (self-contained, win-x64)
+        run: dotnet publish SkyFeather.App.csproj -c Release -r win-x64 --self-contained -o publish
+      - name: Previous release (for the delta)
+        run: vpk download github --repoUrl "https://github.com/$GITHUB_REPOSITORY" -o Releases
+      - name: Pack
+        run: vpk pack -u SkyFeather -v "$VERSION" -p publish -e sky-feather.exe -o Releases --noPortable
+      - name: Upload into the draft, no publish
+        run: vpk upload github --repoUrl "https://github.com/$GITHUB_REPOSITORY" --token "${{ github.token }}" -o Releases --merge --tag "v$VERSION" --releaseName "Sky Feather $VERSION"
