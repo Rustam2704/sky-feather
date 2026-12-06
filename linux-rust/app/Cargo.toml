@@ -9,13 +9,17 @@ chrono = "0.4.45"
 i-slint-backend-winit = "=1.19.1"
 libc = "0.2.191"
 rfd = "0.18.0"
-sky-feather-base = { version = "1.0.2", path = "../crates/base" }
-sky-feather-input = { version = "1.0.2", path = "../crates/input" }
-sky-feather-pens = { version = "1.0.2", path = "../crates/pens" }
-sky-feather-radial = { version = "1.0.2", path = "../crates/radial" }
+sky-feather-base = { version = "1.0.3", path = "../crates/base" }
+sky-feather-input = { version = "1.0.3", path = "../crates/input" }
+sky-feather-pens = { version = "1.0.3", path = "../crates/pens" }
+sky-feather-radial = { version = "1.0.3", path = "../crates/radial" }
 slint = "1.19.1"
 tiny-skia = "0.12"
 zbus = "5.19.0"
+# The shared install-and-update engine of rustam (versions/current/previous, the signed update list, download and
+# check): the same code installs and updates rustam, sky-panel and light-year. Pinned by commit of the public repository.
+rustam-update = { git = "https://github.com/Rustam2704/rustam", rev = "7bd004357847598510765d30494493c9c7521314" }
+rustam-build = { git = "https://github.com/Rustam2704/rustam", rev = "7bd004357847598510765d30494493c9c7521314" }
 
 [build-dependencies]
 slint-build = "1.19.1"

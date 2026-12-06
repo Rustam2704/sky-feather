@@ -31,6 +31,8 @@ impl MainWindowLogic {
         self.refresh_pen_list(&resolver);
         self.apply_capabilities(&resolver);
         self.configure_active_pen(&resolver);
+        // KWin's pen may have appeared or vanished with the device list.
+        self.probe_pressure_curve();
     }
 
     // Binds the button reader to the active pen's device + report layout, so the

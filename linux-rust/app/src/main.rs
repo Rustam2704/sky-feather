@@ -6,6 +6,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use sky_feather_base::log;
+use sky_feather_base::localization::t;
 use sky_feather_input::{action_executor, auto_start_manager, kwin_tablet_binding, output_listener};
 
 slint::include_modules!();
@@ -15,6 +16,7 @@ mod binding_editor_window;
 mod main_window;
 mod tray;
 mod update_service;
+mod updater;
 
 use main_window::MainWindowLogic;
 
@@ -31,6 +33,9 @@ fn main() -> ExitCode {
     // Velopack's startup hooks (Program.cs): nothing on Linux, there is no installer
     // that runs the application with install / update / uninstall events.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = updater::main(&args) {
+        return ExitCode::from(code as u8);
+    }
 
     // App.OnStartup
     let lock = match acquire_single_instance(&args) {
@@ -56,6 +61,18 @@ fn main() -> ExitCode {
 
 fn has_argument(args: &[String], name: &str) -> bool {
     args.iter().any(|argument| argument.eq_ignore_ascii_case(name))
+}
+
+fn update_note_text(note: &str) -> String {
+    let Some((kind, version)) = note.split_once(' ') else { return note.to_string() };
+    let key = match kind {
+        "updated" => "UpdateDone",
+        "back" => "UpdateBackDone",
+        "came-back" => "UpdateCameBack",
+        _ => return note.to_string(),
+    };
+    if version.is_empty() { return note.to_string() }
+    t(key).replace("{0}", version)
 }
 
 /// The named mutex `Local\SkyFeather.SingleInstance` becomes an exclusive advisory lock
@@ -124,6 +141,11 @@ fn run(args: &[String]) {
     }
 
     let Some(window) = MainWindowLogic::new() else { return };
+    if let Some(note) = args.windows(2).find(|pair| pair[0] == "--update-note").map(|pair| &pair[1]) {
+        window.show_settings();
+        let note = update_note_text(note);
+        main_window::post(move |logic| logic.set_device_status(note));
+    }
     // Served once the window logic exists, so a second launch always has a window to show.
     let _service = app_service::serve();
     // A hidden start is reachable only through the tray icon; without one the window is
@@ -136,4 +158,17 @@ fn run(args: &[String]) {
         log::write_err("UI", "Event loop failed", &err);
     }
     window.release_resources();
+}
+
+#[cfg(test)]
+mod update_note_tests {
+    use super::*;
+
+    #[test]
+    fn maps_restart_notes_and_preserves_unknown_values() {
+        assert_eq!(update_note_text("updated 2.0"), t("UpdateDone").replace("{0}", "2.0"));
+        assert_eq!(update_note_text("back 1.0"), t("UpdateBackDone").replace("{0}", "1.0"));
+        assert_eq!(update_note_text("came-back 1.0"), t("UpdateCameBack").replace("{0}", "1.0"));
+        assert_eq!(update_note_text("from an older updater"), "from an older updater");
+    }
 }

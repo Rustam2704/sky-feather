@@ -9,9 +9,8 @@ use sky_feather_base::{app_paths, log};
 use crate::device_profile::DeviceProfileDto;
 use crate::{PenCapabilities, PenProfileSource, PenReportLayout};
 
-/// Our own hand-tuned pen profiles, taking priority over the OTD database. Each
-/// profile is a JSON file in the `Profiles/` folder next to the exe, loaded
-/// from disk at runtime, so adding or tuning a stylus is a file edit — no rebuild.
+/// Our own hand-tuned pen profiles, taking priority over the OTD database.
+/// Built-in JSON files are compiled into the program; user profiles load from disk.
 ///
 /// Integrated AES/I2C pens (like the WACF2200) are not enumerated with a normal
 /// VID/PID — their hardware id is a bare name — so profiles are matched by a
@@ -123,22 +122,33 @@ fn set_by_keyword<T>(list: &mut Vec<(String, T)>, keyword: &str, value: T) {
     }
 }
 
-// Shipped profiles first, then the user's. A user profile with the same
+// Built-in profiles first, then the user's. A user profile with the same
 // keyword overwrites the bundled one, and because it lives outside the
 // installation folder it also survives an update.
 fn load_profiles() -> Vec<DeviceProfileDto> {
-    let mut all = load_profiles_from(&app_paths::profiles_directory(), true);
-    all.extend(load_profiles_from(&app_paths::user_profiles_directory(), false));
+    // Keep the file-name order used by the former directory loader.
+    const BUILTIN: &[(&str, &str)] = &[
+        ("elan2513.json", include_str!("../../../Profiles/elan2513.json")),
+        ("wacf2200.json", include_str!("../../../Profiles/wacf2200.json")),
+    ];
+    let mut all = Vec::new();
+    for (name, text) in BUILTIN {
+        match parse_profile(text) {
+            Ok(dto) => all.push(dto),
+            Err(err) => log::write_err("PROFILE", &format!("Failed to load profile {name}"), &err),
+        }
+    }
+    all.extend(load_profiles_from(&app_paths::user_profiles_directory()));
     all
 }
 
-fn load_profiles_from(directory: &Path, shipped: bool) -> Vec<DeviceProfileDto> {
+fn parse_profile(text: &str) -> Result<DeviceProfileDto, String> {
+    DeviceProfileDto::from_json(text).and_then(|dto| validate(&dto).map(|()| dto))
+}
+
+fn load_profiles_from(directory: &Path) -> Vec<DeviceProfileDto> {
     let mut result = Vec::new();
     if !directory.is_dir() {
-        // The shipped folder must be there; the user one is optional.
-        if shipped {
-            log::write("PROFILE", &format!("Profiles folder not found: {}", directory.display()));
-        }
         return result;
     }
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -153,8 +163,8 @@ fn load_profiles_from(directory: &Path, shipped: bool) -> Vec<DeviceProfileDto> 
     for file in files {
         let loaded = std::fs::read_to_string(&file)
             .map_err(|e| e.to_string())
-            .and_then(|text| DeviceProfileDto::from_json(&text));
-        match loaded.and_then(|dto| validate(&dto).map(|()| dto)) {
+            .and_then(|text| parse_profile(&text));
+        match loaded {
             Ok(dto) => result.push(dto),
             Err(err) => log::write_err("PROFILE", &format!("Failed to load profile {}", file.display()), &err),
         }

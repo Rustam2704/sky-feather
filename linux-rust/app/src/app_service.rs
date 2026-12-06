@@ -9,8 +9,8 @@ use zbus::zvariant::{OwnedValue, Value};
 
 use crate::main_window;
 
-const BUS_NAME: &str = "org.skyfeather.SkyFeather";
-const OBJECT_PATH: &str = "/org/skyfeather/SkyFeather";
+pub(crate) const BUS_NAME: &str = "org.skyfeather.SkyFeather";
+pub(crate) const OBJECT_PATH: &str = "/org/skyfeather/SkyFeather";
 const INTERFACE: &str = "org.freedesktop.Application";
 /// The `platform_data` key that carries the launcher's Wayland activation token.
 const ACTIVATION_TOKEN_KEY: &str = "activation-token";
@@ -24,6 +24,14 @@ impl Application {
     fn activate(&self, platform_data: HashMap<String, OwnedValue>) {
         let token = activation_token(&platform_data);
         main_window::post(move |logic| logic.activate(token));
+    }
+
+    fn activate_action(&self, action_name: &str, _parameter: Vec<OwnedValue>, _platform_data: HashMap<String, OwnedValue>) {
+        if action_name == "quit" {
+            main_window::post(|logic| logic.close_application());
+        } else {
+            log::write("APP", &format!("Ignored application action: {action_name}"));
+        }
     }
 }
 

@@ -74,6 +74,9 @@ const NAMED_KEYS: &[(&str, KeyCode)] = &[
     ("NUM_MULTIPLY", KeyCode::KEY_KPASTERISK),
     ("NUM_DIVIDE", KeyCode::KEY_KPSLASH),
     ("PRINT", KeyCode::KEY_SYSRQ),
+    ("LMB", KeyCode::BTN_LEFT),
+    ("RMB", KeyCode::BTN_RIGHT),
+    ("MMB", KeyCode::BTN_MIDDLE),
 ];
 
 fn device() -> MutexGuard<'static, Option<VirtualDevice>> {
@@ -113,8 +116,6 @@ fn create_device() -> std::io::Result<VirtualDevice> {
     {
         keys.insert(*key);
     }
-    keys.insert(KeyCode::BTN_LEFT);
-    keys.insert(KeyCode::BTN_RIGHT);
     let mut axes = AttributeSet::<RelativeAxisCode>::new();
     axes.insert(RelativeAxisCode::REL_X);
     axes.insert(RelativeAxisCode::REL_Y);
@@ -180,18 +181,59 @@ fn emit_press_release(presses: &[InputEvent], releases: &[InputEvent]) {
 }
 
 fn send_chord(chord: &str) {
-    let keys: Vec<KeyCode> = chord
-        .split('+')
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .filter_map(to_key_code)
-        .collect();
+    let keys = parse_chord(chord);
     if keys.is_empty() {
         return;
     }
     let presses: Vec<InputEvent> = keys.iter().map(|key| key_event(*key, true)).collect();
     let releases: Vec<InputEvent> = keys.iter().rev().map(|key| key_event(*key, false)).collect();
     emit_press_release(&presses, &releases);
+}
+
+fn parse_chord(chord: &str) -> Vec<KeyCode> {
+    chord
+        .split('+')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .filter_map(to_key_code)
+        .collect()
+}
+
+pub struct HeldChord {
+    keys: Vec<KeyCode>,
+}
+
+pub fn hold_chord(chord: &str) -> Option<HeldChord> {
+    let keys = parse_chord(chord);
+    if keys.is_empty() {
+        return None;
+    }
+    let presses: Vec<InputEvent> = keys.iter().map(|key| key_event(*key, true)).collect();
+    let mut slot = device();
+    if !ensure_device(&mut slot) {
+        return None;
+    }
+    if let Some(device) = slot.as_mut() {
+        if let Err(err) = device.emit(&presses) {
+            log::write_err("ACTION", "uinput write failed", &err);
+        }
+    }
+    Some(HeldChord { keys })
+}
+
+impl Drop for HeldChord {
+    fn drop(&mut self) {
+        let releases: Vec<InputEvent> = self.keys.iter().rev().map(|key| key_event(*key, false)).collect();
+        let mut slot = device();
+        if !ensure_device(&mut slot) {
+            return;
+        }
+        if let Some(device) = slot.as_mut() {
+            if let Err(err) = device.emit(&releases) {
+                log::write_err("ACTION", "uinput write failed", &err);
+            }
+        }
+    }
 }
 
 fn to_key_code(value: &str) -> Option<KeyCode> {
@@ -221,4 +263,15 @@ fn to_key_code(value: &str) -> Option<KeyCode> {
 
 fn mouse_right_click() {
     emit_press_release(&[key_event(KeyCode::BTN_RIGHT, true)], &[key_event(KeyCode::BTN_RIGHT, false)]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mouse_and_keyboard_chords() {
+        assert_eq!(parse_chord("ALT+RMB"), vec![KeyCode::KEY_LEFTALT, KeyCode::BTN_RIGHT]);
+        assert_eq!(parse_chord("ctrl + z"), vec![KeyCode::KEY_LEFTCTRL, KeyCode::KEY_Z]);
+    }
 }

@@ -17,6 +17,8 @@ export global Sf {
 export component SfButton inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
+    /// Emphasised default action of a dialog (Save): accent border, tinted ground.
+    in property <bool> primary: false;
     in property <length> pad-x: 12px;
     in property <length> pad-y: 5px;
     in property <length> font-size: 13px;
@@ -27,9 +29,9 @@ export component SfButton inherits Rectangle {
     out property <bool> pressed: touch.pressed;
     callback clicked();
 
-    background: !root.enabled ? #161616 : root.pressed ? #33C5FF : root.has-hover ? #00A5E6 : #1E1E1E;
+    background: !root.enabled ? #161616 : root.pressed ? #33C5FF : root.has-hover ? #00A5E6 : root.primary ? #0B3A52 : #1E1E1E;
     border-width: 1px;
-    border-color: root.enabled ? #3A96DD : #26343D;
+    border-color: root.enabled ? (root.primary ? Sf.accent : #3A96DD) : #26343D;
 
     HorizontalLayout {
         padding-left: root.pad-x;
@@ -129,11 +131,17 @@ export component SfToggle inherits Rectangle {
 }
 
 /// Dark context menu (DarkContextMenu) with the 0.2 s fade / scale-in. Place it as a direct child of
-/// the window root; `menu-x` / `menu-y` are window coordinates, `show()` opens it.
+/// the window root; `show()` opens it. The menu places itself from its own laid-out height: below the
+/// anchor rectangle (the button that opened it, in window coordinates) when it fits in the window, else
+/// above it; x is the anchor's left edge clamped inside the window (PlaceMenuInsideWindow).
 export component SfMenu inherits Rectangle {
-    in property <length> menu-x;
-    in property <length> menu-y;
+    in property <length> anchor-x;
+    in property <length> anchor-top;
+    in property <length> anchor-bottom;
+    in property <length> window-width;
+    in property <length> window-height;
     in property <length> menu-width: 100px;
+    in property <length> gap: 4px;
     property <bool> open-state: popup.is-open;
 
     x: 0px;
@@ -150,12 +158,16 @@ export component SfMenu inherits Rectangle {
     }
 
     popup := PopupWindow {
-        x: root.menu-x;
-        y: root.menu-y;
+        property <length> menu-height: content.preferred-height;
+        property <bool> fits-below: root.anchor-bottom + root.gap + self.menu-height <= root.window-height;
+        x: max(0px, min(root.anchor-x, max(0px, root.window-width - root.menu-width)));
+        y: self.fits-below ? root.anchor-bottom + root.gap
+            : max(0px, root.anchor-top - root.gap - self.menu-height);
         width: root.menu-width;
-        Rectangle {
+        height: self.menu-height;
+        content := Rectangle {
             opacity: root.open-state ? 1 : 0;
-            transform-origin: { x: self.width / 2, y: 0px };
+            transform-origin: { x: self.width / 2, y: popup.fits-below ? 0px : self.height };
             transform-scale-y: root.open-state ? 100% : 97%;
             animate opacity, transform-scale-y {
                 duration: 200ms;
@@ -176,6 +188,8 @@ export component SfMenuItem inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
     in property <bool> centered: false;
+    in property <bool> checkable: false;
+    in property <bool> checked: false;
     in property <length> pad-x: 14px;
     callback clicked();
 
@@ -194,6 +208,15 @@ export component SfMenuItem inherits Rectangle {
             horizontal-alignment: root.centered ? center : left;
             vertical-alignment: center;
             overflow: elide;
+        }
+
+        if root.checkable: Text {
+            width: 16px;
+            text: root.checked ? "✓" : "";
+            font-family: Sf.mono;
+            color: touch.has-hover ? #FFFFFF : Sf.text;
+            horizontal-alignment: right;
+            vertical-alignment: center;
         }
     }
 
@@ -273,5 +296,126 @@ export component SfScrollArea inherits Rectangle {
             flick.content-y = max(-max(0px, flick.content-height - root.height), min(0px, flick.content-y + e.delta-y));
             accept
         }
+    }
+}
+
+/// Single-line text field in the dark palette (ground #0C0C0C, border #333333, accent border on focus).
+export component SfLineEdit inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <bool> enabled: true;
+    in property <bool> read-only: false;
+    in property <length> font-size: 13px;
+    out property <bool> has-focus: input.has-focus;
+
+    height: 28px;
+    background: root.enabled ? Sf.ground : Sf.panel;
+    border-width: 1px;
+    border-color: !root.enabled ? #26343D : root.has-focus ? Sf.accent : Sf.border;
+    clip: true;
+
+    input := TextInput {
+        x: 8px;
+        width: root.width - 16px;
+        height: root.height;
+        enabled: root.enabled;
+        read-only: root.read-only;
+        font-family: Sf.mono;
+        font-size: root.font-size;
+        color: root.enabled ? Sf.text : #3A5261;
+        vertical-alignment: center;
+        single-line: true;
+        selection-background-color: Sf.accent;
+        selection-foreground-color: #FFFFFF;
+        wrap: no-wrap;
+    }
+}
+
+/// Drop-down list in the dark palette; the list is an `SfMenu`-styled popup under the field.
+export component SfComboBox inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index: -1;
+    in property <bool> enabled: true;
+    in property <length> font-size: 13px;
+    out property <bool> has-hover: touch.has-hover;
+    /// Fired only by a user choice, after `current-index` changed.
+    callback selected(string);
+
+    height: 28px;
+    background: !root.enabled ? Sf.panel : popup.is-open || root.has-hover ? #1E1E1E : Sf.ground;
+    border-width: 1px;
+    border-color: !root.enabled ? #26343D : popup.is-open ? Sf.accent : root.has-hover ? #3A96DD : Sf.border;
+
+    Text {
+        x: 8px;
+        width: root.width - 32px;
+        height: root.height;
+        text: root.current-index >= 0 && root.current-index < root.model.length ? root.model[root.current-index] : "";
+        font-family: Sf.mono;
+        font-size: root.font-size;
+        color: root.enabled ? Sf.text : #3A5261;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // Chevron: two strokes drawn as a path, so it follows the text colour.
+    Path {
+        x: root.width - 20px;
+        y: (root.height - 6px) / 2;
+        width: 10px;
+        height: 6px;
+        viewbox-width: 10;
+        viewbox-height: 6;
+        commands: "M 1 1 L 5 5 L 9 1";
+        stroke: root.enabled ? Sf.text : #3A5261;
+        stroke-width: 1.5px;
+        fill: transparent;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            popup.show();
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height - 1px;
+        width: root.width;
+        Rectangle {
+            background: Sf.panel;
+            border-width: 1px;
+            border-color: Sf.border;
+            VerticalLayout {
+                padding: 3px;
+                for item[index] in root.model: SfMenuItem {
+                    text: item;
+                    pad-x: 8px;
+                    clicked => {
+                        popup.close();
+                        root.current-index = index;
+                        root.selected(item);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One line of text that is cut with "…" where it is wider than its place: the whole text is its tooltip then.
+export component SfElidedText inherits Rectangle {
+    in property <string> text;
+    in property <color> text-color;
+    height: label.preferred-height;
+    label := Text {
+        x: 0px;
+        width: root.width;
+        text: root.text;
+        font-family: Sf.mono;
+        color: root.text-color;
+        overflow: elide;
+    }
+    if label.preferred-width > root.width : Tooltip {
+        text: @markdown("\{root.text}");
     }
 }

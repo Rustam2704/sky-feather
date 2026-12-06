@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/base", "crates/pens", "crates/input", "crates/radial", "crates/tools", "app"]
+members = ["crates/base", "crates/pens", "crates/input", "crates/radial", "crates/tools", "app", "xtask"]
 
 [workspace.package]
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 
 [profile.release]

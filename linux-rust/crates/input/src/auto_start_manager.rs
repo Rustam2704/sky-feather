@@ -6,7 +6,7 @@
 use sky_feather_base::app_paths;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const AUTO_START_ARGUMENT: &str = "--autostart";
 
@@ -34,7 +34,7 @@ pub fn is_enabled() -> bool {
     has_exec
 }
 
-pub fn set_enabled(enabled: bool) -> io::Result<()> {
+pub fn set_enabled(enabled: bool, program: &Path) -> io::Result<()> {
     let path = entry_path();
     if !enabled {
         return match fs::remove_file(&path) {
@@ -43,11 +43,10 @@ pub fn set_enabled(enabled: bool) -> io::Result<()> {
         };
     }
 
-    let executable = std::env::current_exe()?;
     // Desktop Entry quoting: inside double quotes `"`, `` ` ``, `$` and `\` are
     // backslash-escaped (and `\` again at the string level); `%` is doubled.
     let mut quoted = String::new();
-    for c in executable.to_string_lossy().chars() {
+    for c in program.to_string_lossy().chars() {
         match c {
             '"' | '`' | '$' => {
                 quoted.push_str("\\\\");

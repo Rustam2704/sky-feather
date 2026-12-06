@@ -31,6 +31,26 @@ impl MainWindowLogic {
         });
     }
 
+    pub(super) fn lower_hold_on_click(self: &Rc<Self>) {
+        let current = self.config().lower_button_hold.clone();
+        let this = Rc::downgrade(self);
+        binding_editor_window::show(&format!("{} — {}", t("LowerHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
+            let Some(logic) = this.upgrade() else { return };
+            logic.config().lower_button_hold = ButtonBinding::new(&name, kind, &value);
+            logic.persist_bindings();
+        });
+    }
+
+    pub(super) fn upper_hold_on_click(self: &Rc<Self>) {
+        let current = self.config().upper_button_hold.clone();
+        let this = Rc::downgrade(self);
+        binding_editor_window::show(&format!("{} — {}", t("UpperHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
+            let Some(logic) = this.upgrade() else { return };
+            logic.config().upper_button_hold = ButtonBinding::new(&name, kind, &value);
+            logic.persist_bindings();
+        });
+    }
+
     pub(super) fn save_on_click(&self) {
         let enabled = self.window.get_auto_start_toggle_checked();
         // The lock is held for the change only: the pen threads read the same
@@ -38,10 +58,11 @@ impl MainWindowLogic {
         let snapshot = {
             let mut config = self.config();
             config.pressure_preset = self.window.get_pressure_preset_value();
+            config.pressure_custom = self.window.get_pressure_mode_toggle_checked();
             config.auto_start_enabled = enabled;
             config.clone()
         };
-        if let Err(err) = auto_start_manager::set_enabled(enabled) {
+        if let Err(err) = crate::updater::launcher_program().and_then(|program| auto_start_manager::set_enabled(enabled, &program)) {
             log::write_err("AUTOSTART", "Failed to apply autostart on save", &err);
         }
         if let Err(err) = snapshot.save() {
@@ -72,8 +93,10 @@ impl MainWindowLogic {
     pub(super) fn refresh_binding_ui(&self) {
         {
             let config = self.config();
-            self.window.set_lower_binding_button_text(format!("{}: {}", t("Lower"), config.lower_button.name).into());
-            self.window.set_upper_binding_button_text(format!("{}: {}", t("Upper"), config.upper_button.name).into());
+            self.window.set_lower_binding_button_text(format!("{} · {}: {}", t("Lower"), t("Tap"), config.lower_button.name).into());
+            self.window.set_upper_binding_button_text(format!("{} · {}: {}", t("Upper"), t("Tap"), config.upper_button.name).into());
+            self.window.set_lower_hold_button_text(format!("{} · {}: {}", t("Lower"), t("Hold"), config.lower_button_hold.name).into());
+            self.window.set_upper_hold_button_text(format!("{} · {}: {}", t("Upper"), t("Hold"), config.upper_button_hold.name).into());
         }
         // The bindings may have changed: every drawn state of the editor is stale.
         self.radial_editor_images.borrow_mut().clear();

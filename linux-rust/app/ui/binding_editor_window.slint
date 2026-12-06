@@ -1,5 +1,5 @@
-// BindingEditorWindow.xaml translated to Slint: 470x300, light, fixed size.
-import { Button, ComboBox, LineEdit, Palette } from "std-widgets.slint";
+// BindingEditorWindow.xaml translated to Slint: 470x300, fixed size, in the settings window palette (widgets.slint).
+import { Sf, SfButton, SfComboBox, SfLineEdit } from "widgets.slint";
 
 export component BindingEditorWindow inherits Window {
     icon: @image-url("../assets/sky-feather-256.png");
@@ -7,7 +7,8 @@ export component BindingEditorWindow inherits Window {
     title: root.window-title;
     width: 470px;
     height: 300px;
-    background: #F4F4F4;
+    background: Sf.panel;
+    default-font-size: 13px;
 
     in property <string> target-title-text;
     in property <string> name-label-text: "Name";
@@ -37,19 +38,16 @@ export component BindingEditorWindow inherits Window {
         value-scope.focus();
     }
 
-    init => {
-        Palette.color-scheme = ColorScheme.light;
-    }
-
     VerticalLayout {
         padding: 20px;
         spacing: 0px;
 
         Text {
             text: root.target-title-text;
-            font-size: 20px;
+            font-family: Sf.mono;
+            font-size: 18px;
             font-weight: 600;
-            color: #000000;
+            color: Sf.header;
             overflow: elide;
         }
 
@@ -59,11 +57,12 @@ export component BindingEditorWindow inherits Window {
             Text {
                 width: 115px;
                 text: root.name-label-text;
-                color: #000000;
+                font-family: Sf.mono;
+                color: Sf.text;
                 vertical-alignment: center;
             }
 
-            LineEdit {
+            SfLineEdit {
                 text <=> root.binding-name-text;
             }
         }
@@ -73,11 +72,12 @@ export component BindingEditorWindow inherits Window {
             Text {
                 width: 115px;
                 text: root.action-label-text;
-                color: #000000;
+                font-family: Sf.mono;
+                color: Sf.text;
                 vertical-alignment: center;
             }
 
-            ComboBox {
+            SfComboBox {
                 model: root.action-type-items;
                 current-index <=> root.action-type-index;
                 selected(value) => {
@@ -92,10 +92,12 @@ export component BindingEditorWindow inherits Window {
             VerticalLayout {
                 width: 115px;
                 alignment: start;
-                padding-top: 7px;
                 Text {
+                    height: 28px;
                     text: root.value-label-text;
-                    color: #000000;
+                    font-family: Sf.mono;
+                    color: Sf.text;
+                    vertical-alignment: center;
                 }
             }
 
@@ -104,7 +106,10 @@ export component BindingEditorWindow inherits Window {
                 // Keys are captured in Rust from the window's raw key events (see
                 // binding_editor_window.rs); the scope only takes the focus, as the original does.
                 value-scope := FocusScope {
-                    LineEdit {
+                    height: 28px;
+                    SfLineEdit {
+                        width: parent.width;
+                        height: parent.height;
                         text <=> root.binding-value-text;
                         enabled: root.binding-value-enabled;
                         read-only: root.capturing;
@@ -115,8 +120,10 @@ export component BindingEditorWindow inherits Window {
             if root.browse-button-visible: VerticalLayout {
                 alignment: start;
                 padding-left: 8px;
-                Button {
+                SfButton {
+                    height: 28px;
                     text: root.browse-button-text;
+                    pad-x: 14px;
                     clicked => {
                         root.browse-clicked();
                     }
@@ -126,8 +133,10 @@ export component BindingEditorWindow inherits Window {
             if root.capture-button-visible: VerticalLayout {
                 alignment: start;
                 padding-left: 8px;
-                Button {
+                SfButton {
+                    height: 28px;
                     text: root.capture-button-text;
+                    pad-x: 14px;
                     clicked => {
                         root.capture-clicked();
                     }
@@ -138,16 +147,20 @@ export component BindingEditorWindow inherits Window {
         HorizontalLayout {
             alignment: end;
             spacing: 8px;
-            Button {
+            SfButton {
+                height: 28px;
                 text: root.cancel-button-text;
+                pad-x: 20px;
                 clicked => {
                     root.cancel-clicked();
                 }
             }
 
-            Button {
+            SfButton {
+                height: 28px;
                 text: root.save-button-text;
                 primary: true;
+                pad-x: 20px;
                 clicked => {
                     root.save-clicked();
                 }

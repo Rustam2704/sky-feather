@@ -16,9 +16,16 @@ pub struct Config {
     #[serde(skip)]
     pub is_fresh_install: bool,
     pub language: String,
+    /// Window uses the compositor's own title bar instead of the app's header.
+    pub system_title_bar: bool,
     pub pressure_preset: i32,
+    /// "Custom" pressure mode (the preset curve is applied) instead of "Default" (linear).
+    pub pressure_custom: bool,
     pub lower_button: ButtonBinding,
     pub upper_button: ButtonBinding,
+    pub lower_button_hold: ButtonBinding,
+    pub upper_button_hold: ButtonBinding,
+    pub hold_delay_ms: u32,
     pub radial_center: ButtonBinding,
     pub radial: Vec<RadialBinding>,
 }
@@ -30,9 +37,14 @@ impl Default for Config {
             auto_start_enabled: true,
             is_fresh_install: false,
             language: "EN".into(),
+            system_title_bar: true,
             pressure_preset: 3,
+            pressure_custom: false,
             lower_button: ButtonBinding::new("Undo -", ActionKind::Keys, "CTRL+Z"),
             upper_button: ButtonBinding::new("Radial Menu", ActionKind::RadialMenu, ""),
+            lower_button_hold: ButtonBinding::new("Disabled", ActionKind::None, ""),
+            upper_button_hold: ButtonBinding::new("Brush size", ActionKind::Keys, "ALT+RMB"),
+            hold_delay_ms: 250,
             radial_center: ButtonBinding::new("Right Click", ActionKind::RightClick, ""),
             radial: default_radial(),
         }
@@ -50,6 +62,7 @@ impl Config {
             {
                 Ok(mut loaded) => {
                     if loaded.radial.len() != 8 { loaded.radial = default_radial(); }
+                    loaded.hold_delay_ms = loaded.hold_delay_ms.clamp(100, 2000);
                     return loaded;
                 }
                 Err(error) => crate::log::write_err("CONFIG", "Invalid settings ignored; defaults loaded", &error),
@@ -66,15 +79,9 @@ impl Config {
         fs::rename(&temporary, &path)
     }
 
-    pub fn transform_pressure(&self, raw: i32, maximum: i32) -> f64 {
-        if maximum <= 0 { return 0.0; } // a pen that reports no pressure range
-        let x = (raw as f64 / maximum as f64).clamp(0.0, 1.0);
-        x.powf(Self::pressure_gamma(self.pressure_preset))
-    }
-
     /// Maps a pressure preset (0 = fast, 3 = linear, 6 = soft) to the gamma
-    /// exponent applied to the normalised pressure. Shared by the runtime
-    /// transform and the settings-window curve preview.
+    /// exponent of the settings-window curve preview; the pressure presets of
+    /// `sky_feather_input::pressure_curve` are Bezier fits of the same gammas.
     pub fn pressure_gamma(preset: i32) -> f64 {
         match preset { 0 => 2.20, 1 => 1.60, 2 => 1.25, 4 => 0.80, 5 => 0.64, 6 => 0.50, _ => 1.0 }
     }

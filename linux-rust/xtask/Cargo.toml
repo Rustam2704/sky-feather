@@ -1,0 +1,13 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+description = "Sky Feather release tool: install, dist, keygen, manifest, publish"
+publish = false
+
+[dependencies]
+rustam-release = { git = "https://github.com/Rustam2704/rustam", rev = "7bd004357847598510765d30494493c9c7521314" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

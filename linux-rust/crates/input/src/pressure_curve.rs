@@ -1,0 +1,439 @@
+//! The pen pressure response curve. The owner of the curve is KWin: it applies
+//! it to every tablet-tool axis event before the pressure reaches a client and
+//! saves it itself (`TabletToolPressureCurve` in `kcminputrc`). This module only
+//! reads and writes KWin's `pressureCurve` property of the pen's input device
+//! (`org.kde.KWin.InputDevice`, the property Plasma's "Drawing Tablet" page edits),
+//! so there is no second device, no grab and nothing to re-apply at login.
+//!
+//! The device node (`eventN`) is not stable, so it is resolved on every call.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::mpsc::{self, Sender};
+use zbus::blocking::Connection;
+use zbus::zvariant::{OwnedValue, Value};
+
+const SOURCE: &str = "PRESSURE";
+const KWIN: &str = "org.kde.KWin";
+const ROOT: &str = "/org/kde/KWin/InputDevice";
+const DEVICE: &str = "org.kde.KWin.InputDevice";
+const MANAGER: &str = "org.kde.KWin.InputDeviceManager";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const PROPERTY: &str = "pressureCurve";
+/// The pen of the owner's laptop (ELAN2513:00 04F3:422B), preferred when several tablet tools exist.
+const PREFERRED_VENDOR: u32 = 0x04F3;
+const PREFERRED_PRODUCT: u32 = 0x422B;
+/// Two curves closer than this in every coordinate are the same curve (KWin keeps six significant digits).
+const SAME_CURVE_TOLERANCE: f64 = 1e-4;
+
+/// The preset the app calls linear (the slider's middle step).
+pub const LINEAR_PRESET: i32 = 3;
+
+/// KWin's curve: a cubic Bezier from (0,0) to (1,1) with the two control points `p1` and `p2`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Curve {
+    pub p1: (f64, f64),
+    pub p2: (f64, f64),
+}
+
+/// One source of truth for the presets: index = preset (0 = fast ... 3 = linear ... 6 = soft),
+/// each a Bezier fitted to `y = x^gamma` with `Config::pressure_gamma` (max error 0.0004).
+pub const PRESET_CURVES: [Curve; 7] = [
+    Curve { p1: (0.223, 0.0), p2: (0.58, 0.074) },     // gamma 2.20
+    Curve { p1: (0.031, 0.002), p2: (0.385, 0.015) },  // gamma 1.60
+    Curve { p1: (0.015, 0.0), p2: (0.288, 0.112) },    // gamma 1.25
+    Curve { p1: (0.0, 0.0), p2: (1.0, 1.0) },          // gamma 1.00, KWin's default
+    Curve { p1: (0.0, 0.015), p2: (0.113, 0.29) },     // gamma 0.80
+    Curve { p1: (0.002, 0.031), p2: (0.024, 0.375) },  // gamma 0.64
+    Curve { p1: (0.0, 0.297), p2: (0.265, 0.633) },    // gamma 0.50
+];
+
+/// What a curve read from KWin means for the app's controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurveKind {
+    /// The straight line: the app's "Default".
+    Linear,
+    /// One of the six non-linear presets: "Custom" with that preset.
+    Preset(i32),
+    /// Anything else, e.g. drawn in System Settings.
+    Other,
+}
+
+impl Curve {
+    pub const LINEAR: Curve = PRESET_CURVES[LINEAR_PRESET as usize];
+
+    /// The curve of a preset; an out-of-range preset counts as linear.
+    pub fn of_preset(preset: i32) -> Curve {
+        usize::try_from(preset).ok().and_then(|i| PRESET_CURVES.get(i)).copied().unwrap_or(Curve::LINEAR)
+    }
+
+    pub fn kind(&self) -> CurveKind {
+        if self.same_as(&Curve::LINEAR) {
+            return CurveKind::Linear;
+        }
+        PRESET_CURVES
+            .iter()
+            .position(|preset| self.same_as(preset))
+            .and_then(|index| i32::try_from(index).ok())
+            .map_or(CurveKind::Other, CurveKind::Preset)
+    }
+
+    fn same_as(&self, other: &Curve) -> bool {
+        let close = |a: f64, b: f64| (a - b).abs() <= SAME_CURVE_TOLERANCE;
+        close(self.p1.0, other.p1.0) && close(self.p1.1, other.p1.1) && close(self.p2.0, other.p2.0) && close(self.p2.1, other.p2.1)
+    }
+
+    /// Parses KWin's `"x1,y1;x2,y2;"`: at least two points, the first two are the control points.
+    pub fn parse(text: &str) -> Result<Curve, PressureError> {
+        let bad = || PressureError::BadCurve(text.to_owned());
+        let mut points = Vec::with_capacity(2);
+        for part in text.split(';').filter(|part| !part.trim().is_empty()) {
+            let (x, y) = part.split_once(',').ok_or_else(bad)?;
+            let coordinate = |s: &str| s.trim().parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(bad);
+            points.push((coordinate(x)?, coordinate(y)?));
+        }
+        match points[..] {
+            [p1, p2, ..] => Ok(Curve { p1, p2 }),
+            _ => Err(bad()),
+        }
+    }
+
+    /// KWin's text form, decimal point always `.`, at most four decimals (`0`, `1`, `0.223`).
+    pub fn serialize(&self) -> String {
+        let number = |v: f64| {
+            let text = format!("{:.4}", v.clamp(0.0, 1.0));
+            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+        };
+        format!("{},{};{},{};", number(self.p1.0), number(self.p1.1), number(self.p2.0), number(self.p2.1))
+    }
+}
+
+#[derive(Debug)]
+pub enum PressureError {
+    /// No session bus, KWin not on it, or a call failed.
+    Bus(String),
+    /// KWin lists no tablet tool.
+    NoDevice,
+    /// KWin sent a curve string that could not be parsed (or we tried to send one).
+    BadCurve(String),
+}
+
+impl fmt::Display for PressureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PressureError::Bus(message) => write!(f, "KWin D-Bus: {message}"),
+            PressureError::NoDevice => write!(f, "KWin has no tablet tool device"),
+            PressureError::BadCurve(text) => write!(f, "unreadable pressure curve {text:?}"),
+        }
+    }
+}
+
+impl std::error::Error for PressureError {}
+
+/// What `choose_device` needs to know about one KWin input device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Candidate {
+    path: String,
+    tablet_tool: bool,
+    vendor: u32,
+    product: u32,
+}
+
+/// The preferred pen if present, else the first tablet tool.
+fn choose_device(candidates: &[Candidate]) -> Option<&Candidate> {
+    let tools = || candidates.iter().filter(|c| c.tablet_tool);
+    tools().find(|c| c.vendor == PREFERRED_VENDOR && c.product == PREFERRED_PRODUCT).or_else(|| tools().next())
+}
+
+fn bus<E: fmt::Display>(context: &str) -> impl FnOnce(E) -> PressureError + '_ {
+    move |e| PressureError::Bus(format!("{context}: {e}"))
+}
+
+fn find_device(connection: &Connection) -> Result<String, PressureError> {
+    let names: Vec<String> = connection
+        .call_method(Some(KWIN), ROOT, Some(PROPERTIES), "Get", &(MANAGER, "devicesSysNames"))
+        .and_then(|reply| reply.body().deserialize::<OwnedValue>())
+        .map_err(bus("devicesSysNames"))
+        .and_then(|value| Vec::<String>::try_from(value).map_err(bus("devicesSysNames")))?;
+    let mut candidates = Vec::new();
+    for name in names {
+        let path = format!("{ROOT}/{name}");
+        // A device removed between the list and this call is simply skipped.
+        let Ok(properties) = connection
+            .call_method(Some(KWIN), path.as_str(), Some(PROPERTIES), "GetAll", &(DEVICE,))
+            .and_then(|reply| reply.body().deserialize::<HashMap<String, OwnedValue>>())
+        else {
+            continue;
+        };
+        let value = |key: &str| properties.get(key).and_then(|v| v.try_clone().ok());
+        candidates.push(Candidate {
+            tablet_tool: value("tabletTool").and_then(|v| bool::try_from(v).ok()).unwrap_or(false),
+            vendor: value("vendor").and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+            product: value("product").and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+            path,
+        });
+    }
+    choose_device(&candidates).map(|c| c.path.clone()).ok_or(PressureError::NoDevice)
+}
+
+/// The curve KWin applies to the pen now.
+pub fn read() -> Result<Curve, PressureError> {
+    let connection = Connection::session().map_err(bus("session bus"))?;
+    let path = find_device(&connection)?;
+    let text: String = connection
+        .call_method(Some(KWIN), path.as_str(), Some(PROPERTIES), "Get", &(DEVICE, PROPERTY))
+        .and_then(|reply| reply.body().deserialize::<OwnedValue>())
+        .map_err(bus(PROPERTY))
+        .and_then(|value| String::try_from(value).map_err(bus(PROPERTY)))?;
+    Curve::parse(&text)
+}
+
+/// Makes KWin apply `curve` to the pen; KWin saves it to `kcminputrc` itself.
+pub fn write(curve: &Curve) -> Result<(), PressureError> {
+    let connection = Connection::session().map_err(bus("session bus"))?;
+    let path = find_device(&connection)?;
+    connection
+        .call_method(Some(KWIN), path.as_str(), Some(PROPERTIES), "Set", &(DEVICE, PROPERTY, Value::from(curve.serialize())))
+        .map(|_| ())
+        .map_err(bus(PROPERTY))
+}
+
+const BUS: &str = "org.freedesktop.DBus";
+const BUS_PATH: &str = "/org/freedesktop/DBus";
+
+/// True for the messages that mean "KWin's list of input devices may have changed":
+/// `deviceAdded` / `deviceRemoved` of its device manager, and KWin (re)appearing on the bus.
+fn devices_changed(interface: &str, member: &str, name_owner_change: impl FnOnce() -> Option<(String, String)>) -> bool {
+    match (interface, member) {
+        (MANAGER, "deviceAdded" | "deviceRemoved") => true,
+        (BUS, "NameOwnerChanged") => name_owner_change().is_some_and(|(name, new_owner)| name == KWIN && !new_owner.is_empty()),
+        _ => false,
+    }
+}
+
+/// Calls `on_change` (on a background thread) whenever KWin adds or removes an input device,
+/// or KWin itself restarts, so the pen KWin knows about is picked up the moment KWin knows it.
+/// The match rules are installed before this returns; the thread then lives as long as the process.
+pub fn watch_devices(on_change: impl Fn() + Send + 'static) -> Result<(), PressureError> {
+    let connection = Connection::session().map_err(bus("session bus"))?;
+    let rules = [
+        format!("type='signal',sender='{KWIN}',path='{ROOT}',interface='{MANAGER}',member='deviceAdded'"),
+        format!("type='signal',sender='{KWIN}',path='{ROOT}',interface='{MANAGER}',member='deviceRemoved'"),
+        format!("type='signal',sender='{BUS}',path='{BUS_PATH}',interface='{BUS}',member='NameOwnerChanged',arg0='{KWIN}'"),
+    ];
+    for rule in &rules {
+        connection.call_method(Some(BUS), BUS_PATH, Some(BUS), "AddMatch", &(rule.as_str(),)).map_err(bus("AddMatch"))?;
+    }
+    std::thread::Builder::new()
+        .name("kwin-devices".into())
+        .spawn(move || {
+            for message in zbus::blocking::MessageIterator::from(connection).flatten() {
+                let header = message.header();
+                let (Some(interface), Some(member)) = (header.interface(), header.member()) else { continue };
+                let owner_change = || message.body().deserialize::<(String, String, String)>().ok().map(|(name, _, new)| (name, new));
+                if devices_changed(interface.as_str(), member.as_str(), owner_change) {
+                    on_change();
+                }
+            }
+            sky_feather_base::log::write(SOURCE, "KWin device watcher ended");
+        })
+        .map(|_| ())
+        .map_err(bus("watcher thread"))
+}
+
+/// What the Pressure controls show for the answer of KWin's `pressureCurve` read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Controls {
+    /// The Default/Custom toggle can be used (KWin has a pen to write to).
+    pub enabled: bool,
+    /// The toggle's state: Custom.
+    pub custom: bool,
+    /// The slider position to show; `None` leaves the slider where it is.
+    pub preset: Option<i32>,
+}
+
+impl Controls {
+    /// KWin's curve is the truth: linear is Default, a preset is Custom with that preset, any
+    /// other curve (drawn in System Settings) is Custom with the slider left alone. Without a
+    /// readable curve the toggle is disabled.
+    pub fn from_kwin(answer: &Result<Curve, PressureError>) -> Controls {
+        match answer.as_ref().map(Curve::kind) {
+            Ok(CurveKind::Linear) => Controls { enabled: true, custom: false, preset: None },
+            Ok(CurveKind::Preset(preset)) => Controls { enabled: true, custom: true, preset: Some(preset) },
+            Ok(CurveKind::Other) => Controls { enabled: true, custom: true, preset: None },
+            Err(_) => Controls { enabled: false, custom: false, preset: None },
+        }
+    }
+}
+
+/// Writes curves one after another on its own thread, so a slider drag cannot reorder
+/// them and the UI thread never waits for the bus. Of a burst only the newest is written.
+/// A failed write is logged and handed to `on_error` (called on the writer thread).
+pub struct CurveWriter {
+    queue: Sender<Curve>,
+}
+
+impl CurveWriter {
+    pub fn start(on_error: impl Fn(&PressureError) + Send + 'static) -> CurveWriter {
+        let (queue, pending) = mpsc::channel::<Curve>();
+        let spawned = std::thread::Builder::new().name("pressure-curve".into()).spawn(move || {
+            while let Ok(first) = pending.recv() {
+                let curve = pending.try_iter().last().unwrap_or(first);
+                if let Err(err) = write(&curve) {
+                    sky_feather_base::log::write_err(SOURCE, "Writing the pressure curve failed", &err);
+                    on_error(&err);
+                }
+            }
+        });
+        if let Err(err) = spawned {
+            sky_feather_base::log::write_err(SOURCE, "Writer thread did not start", &err);
+        }
+        CurveWriter { queue }
+    }
+
+    pub fn set(&self, curve: Curve) {
+        // The only failure is a writer thread that never started, already logged.
+        let _ = self.queue.send(curve);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cubic Bezier from (0,0) to (1,1); returns the y at the given x by bisection on t.
+    fn bezier_y(curve: &Curve, x: f64) -> f64 {
+        let at = |t: f64, a: f64, b: f64| {
+            let u = 1.0 - t;
+            3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+        };
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..60 {
+            let mid = (lo + hi) / 2.0;
+            if at(mid, curve.p1.0, curve.p2.0) < x { lo = mid } else { hi = mid }
+        }
+        at((lo + hi) / 2.0, curve.p1.1, curve.p2.1)
+    }
+
+    #[test]
+    fn presets_follow_the_gamma_of_the_config() {
+        for (preset, curve) in PRESET_CURVES.iter().enumerate() {
+            let gamma = sky_feather_base::Config::pressure_gamma(i32::try_from(preset).unwrap_or(-1));
+            let worst = (0..=200)
+                .map(|i| {
+                    let x = f64::from(i) / 200.0;
+                    (bezier_y(curve, x) - x.powf(gamma)).abs()
+                })
+                .fold(0.0, f64::max);
+            assert!(worst < 0.002, "preset {preset} deviates by {worst}");
+        }
+    }
+
+    #[test]
+    fn serializes_like_kwin() {
+        assert_eq!(Curve::LINEAR.serialize(), "0,0;1,1;");
+        assert_eq!(PRESET_CURVES[0].serialize(), "0.223,0;0.58,0.074;");
+        assert_eq!(PRESET_CURVES[6].serialize(), "0,0.297;0.265,0.633;");
+    }
+
+    #[test]
+    fn parses_what_it_serializes() {
+        for curve in PRESET_CURVES {
+            assert_eq!(Curve::parse(&curve.serialize()).ok(), Some(curve));
+        }
+    }
+
+    #[test]
+    fn parse_accepts_kwin_forms_and_rejects_junk() {
+        assert_eq!(Curve::parse("0.25,0.5;0.75,0.5").ok(), Some(Curve { p1: (0.25, 0.5), p2: (0.75, 0.5) }));
+        assert_eq!(Curve::parse("0,0;1,1;1,1;").ok(), Some(Curve::LINEAR));
+        assert!(Curve::parse("").is_err());
+        assert!(Curve::parse("0,0;").is_err());
+        assert!(Curve::parse("0,0;abc,1;").is_err());
+        assert!(Curve::parse("0,0;1;").is_err());
+        assert!(Curve::parse("0,0;inf,1;").is_err());
+    }
+
+    #[test]
+    fn serialize_clamps_and_trims() {
+        let curve = Curve { p1: (-0.5, 0.123_456), p2: (1.7, 0.5) };
+        assert_eq!(curve.serialize(), "0,0.1235;1,0.5;");
+    }
+
+    #[test]
+    fn kind_tells_linear_presets_and_other() {
+        assert_eq!(Curve::LINEAR.kind(), CurveKind::Linear);
+        for preset in [0, 1, 2, 4, 5, 6] {
+            assert_eq!(Curve::of_preset(preset).kind(), CurveKind::Preset(preset));
+        }
+        assert_eq!(Curve { p1: (0.3, 0.1), p2: (0.7, 0.9) }.kind(), CurveKind::Other);
+        assert_eq!(Curve::of_preset(9), Curve::LINEAR);
+        assert_eq!(Curve::of_preset(-1), Curve::LINEAR);
+    }
+
+    #[test]
+    fn device_choice_prefers_the_known_pen() {
+        let tool = |path: &str, tablet_tool, vendor, product| Candidate { path: path.into(), tablet_tool, vendor, product };
+        let all = [
+            tool("/a", false, PREFERRED_VENDOR, PREFERRED_PRODUCT),
+            tool("/b", true, 1, 2),
+            tool("/c", true, PREFERRED_VENDOR, PREFERRED_PRODUCT),
+        ];
+        assert_eq!(choose_device(&all).map(|c| c.path.as_str()), Some("/c"));
+        assert_eq!(choose_device(&all[..2]).map(|c| c.path.as_str()), Some("/b"));
+        assert_eq!(choose_device(&all[..1]), None);
+        assert_eq!(choose_device(&[]), None);
+    }
+
+    #[test]
+    fn controls_follow_kwin() {
+        let on = |custom, preset| Controls { enabled: true, custom, preset };
+        assert_eq!(Controls::from_kwin(&Ok(Curve::LINEAR)), on(false, None));
+        assert_eq!(Controls::from_kwin(&Ok(Curve::of_preset(5))), on(true, Some(5)));
+        assert_eq!(Controls::from_kwin(&Ok(Curve { p1: (0.3, 0.1), p2: (0.7, 0.9) })), on(true, None));
+        let off = Controls { enabled: false, custom: false, preset: None };
+        assert_eq!(Controls::from_kwin(&Err(PressureError::NoDevice)), off);
+        assert_eq!(Controls::from_kwin(&Err(PressureError::Bus("x".into()))), off);
+    }
+
+    #[test]
+    fn only_device_changes_and_kwin_appearing_count() {
+        let none = || None;
+        assert!(devices_changed(MANAGER, "deviceAdded", none));
+        assert!(devices_changed(MANAGER, "deviceRemoved", none));
+        assert!(!devices_changed(MANAGER, "other", none));
+        let owner = |name: &'static str, new: &'static str| move || Some((name.to_owned(), new.to_owned()));
+        assert!(devices_changed(BUS, "NameOwnerChanged", owner(KWIN, ":1.42")));
+        assert!(!devices_changed(BUS, "NameOwnerChanged", owner(KWIN, "")));
+        assert!(!devices_changed(BUS, "NameOwnerChanged", owner("org.other", ":1.1")));
+        assert!(!devices_changed(BUS, "NameOwnerChanged", none));
+    }
+
+    /// Live: installs the watcher and waits 5 s; no device is touched. `cargo test -p sky-feather-input -- --ignored --nocapture live_watch`
+    #[test]
+    #[ignore = "talks to the real KWin"]
+    fn live_watch() {
+        watch_devices(|| println!("KWIN_DEVICES_CHANGED")).expect("match rules accepted");
+        println!("KWIN_WATCH_INSTALLED");
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+
+    /// Live: prints the curve KWin applies. `cargo test -p sky-feather-input -- --ignored --nocapture live_read`
+    #[test]
+    #[ignore = "talks to the real KWin"]
+    fn live_read() {
+        println!("KWIN_CURVE={}", read().map(|c| c.serialize()).unwrap_or_else(|e| e.to_string()));
+    }
+
+    /// Live: writes the curve of `SF_PRESSURE_CURVE` through `write` and reads it back.
+    #[test]
+    #[ignore = "changes the real pen curve of KWin"]
+    fn live_write() {
+        let text = std::env::var("SF_PRESSURE_CURVE").expect("set SF_PRESSURE_CURVE");
+        let curve = Curve::parse(&text).expect("parse");
+        write(&curve).expect("write");
+        let back = read().expect("read back");
+        println!("KWIN_CURVE_AFTER={}", back.serialize());
+        assert_eq!(back, curve);
+    }
+}

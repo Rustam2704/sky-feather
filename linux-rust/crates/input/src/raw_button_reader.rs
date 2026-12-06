@@ -42,7 +42,7 @@ pub struct Handlers {
     /// The full decoded pen state from the same stream. Used to dismiss the
     /// radial menu when the pen leaves range.
     pub pen_changed: Box<dyn Fn(PenSample) + Send + Sync>,
-    pub side_button_pressed: Box<dyn Fn(i32, Point) + Send + Sync>,
+    pub side_button_changed: Box<dyn Fn(i32, bool, Point) + Send + Sync>,
     pub status_changed: Box<dyn Fn(String) + Send + Sync>,
 }
 
@@ -52,7 +52,7 @@ enum Event {
     PenMoved(Point),
     PenData(PenData),
     PenChanged(PenSample),
-    SideButton(i32, Point),
+    SideButton(i32, bool, Point),
     PenTapped(Point),
 }
 
@@ -72,12 +72,23 @@ struct State {
 }
 
 impl State {
-    fn reset_input(&mut self) {
-        self.button0 = false;
-        self.button1 = false;
+    fn reset_input(&mut self, events: &mut Vec<Event>) {
+        self.release_buttons(events);
         self.tip = false;
         self.moved_x = i32::MIN;
         self.moved_y = i32::MIN;
+    }
+
+    fn release_buttons(&mut self, events: &mut Vec<Event>) {
+        let point = self.last_pen_point.unwrap_or_default();
+        if self.button0 {
+            self.button0 = false;
+            events.push(Event::SideButton(0, false, point));
+        }
+        if self.button1 {
+            self.button1 = false;
+            events.push(Event::SideButton(1, false, point));
+        }
     }
 
     fn update_pen_point(&mut self, x: i32, y: i32, events: &mut Vec<Event>) {
@@ -120,16 +131,20 @@ impl State {
             self.button0 = button0;
             if button0 {
                 if let Some(point) = self.last_pen_point {
-                    events.push(Event::SideButton(0, point));
+                    events.push(Event::SideButton(0, true, point));
                 }
+            } else {
+                events.push(Event::SideButton(0, false, self.last_pen_point.unwrap_or_default()));
             }
         }
         if button1 != self.button1 {
             self.button1 = button1;
             if button1 {
                 if let Some(point) = self.last_pen_point {
-                    events.push(Event::SideButton(1, point));
+                    events.push(Event::SideButton(1, true, point));
                 }
+            } else {
+                events.push(Event::SideButton(1, false, self.last_pen_point.unwrap_or_default()));
             }
         }
     }
@@ -198,10 +213,16 @@ impl Shared {
                 Event::PenMoved(point) => (handlers.pen_moved)(point),
                 Event::PenData(data) => (handlers.pen_data_changed)(data),
                 Event::PenChanged(sample) => (handlers.pen_changed)(sample),
-                Event::SideButton(index, point) => (handlers.side_button_pressed)(index, point),
+                Event::SideButton(index, down, point) => (handlers.side_button_changed)(index, down, point),
                 Event::PenTapped(point) => (handlers.pen_tapped)(point),
             }
         }
+    }
+
+    fn release_buttons(&self) {
+        let mut events = Vec::new();
+        self.state().release_buttons(&mut events);
+        self.dispatch(&mut events);
     }
 }
 
@@ -263,11 +284,13 @@ impl RawButtonReader {
         if let Some(previous) = running.take() {
             previous.stop();
         }
+        let mut events = Vec::new();
         {
             let mut state = self.shared.state();
             state.layout = Some(layout);
-            state.reset_input();
+            state.reset_input(&mut events);
         }
+        self.shared.dispatch(&mut events);
         let (stop_reader, stop_writer) = match std::io::pipe() {
             Ok(pair) => pair,
             Err(err) => {
@@ -356,7 +379,7 @@ fn read_node(shared: &Shared, node: &PathBuf, stop: PipeReader) {
             Ok(polled) => polled,
             Err(err) => {
                 log::write_err("RAW-PEN", &format!("poll failed on {}", node.display()), &err);
-                return;
+                break;
             }
         };
         if polled.stopped {
@@ -365,12 +388,12 @@ fn read_node(shared: &Shared, node: &PathBuf, stop: PipeReader) {
         if polled.revents & libc::POLLIN == 0 {
             // POLLERR / POLLHUP / POLLNVAL without data: the device is gone.
             log::write("RAW-PEN", &format!("hidraw node {} hung up; reader stopped", node.display()));
-            return;
+            break;
         }
         match file.read(&mut buffer) {
             Ok(0) => {
                 log::write("RAW-PEN", &format!("hidraw node {} closed; reader stopped", node.display()));
-                return;
+                break;
             }
             Ok(length) => {
                 // One read() returns exactly one report.
@@ -380,8 +403,9 @@ fn read_node(shared: &Shared, node: &PathBuf, stop: PipeReader) {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => {
                 log::write_err("RAW-PEN", &format!("read failed on {}", node.display()), &err);
-                return;
+                break;
             }
         }
     }
+    shared.release_buttons();
 }

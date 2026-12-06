@@ -47,7 +47,7 @@ fn main() -> ExitCode {
 
     let directories: Vec<PathBuf> = match std::env::args().nth(1) {
         Some(directory) => vec![PathBuf::from(directory)],
-        None => vec![app_paths::profiles_directory(), app_paths::user_profiles_directory()],
+        None => vec![app_paths::user_profiles_directory()],
     };
     let profiles = load_profiles(&directories);
     c.check(

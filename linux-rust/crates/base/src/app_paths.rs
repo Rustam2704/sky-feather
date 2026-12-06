@@ -20,15 +20,6 @@ pub fn settings() -> PathBuf { root().join("settings.json") }
 pub fn log_directory() -> PathBuf { root().join("logs") }
 pub fn pens_directory() -> PathBuf { root().join("pens") }
 
-/// Per-model pen profiles shipped next to the executable; loaded from disk at
-/// runtime, so adding or tuning a stylus is a JSON edit — no rebuild.
-pub fn profiles_directory() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("Profiles")))
-        .unwrap_or_else(|| PathBuf::from("Profiles"))
-}
-
 /// Profiles added by the user. Lives outside the installation folder so an
 /// update cannot lose them; they win over shipped ones with the same keyword.
 pub fn user_profiles_directory() -> PathBuf { root().join("Profiles") }

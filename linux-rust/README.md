@@ -23,20 +23,25 @@ reading, OTD sync), `crates/input` (pen reader, actions, autostart, hot-plug, sc
 ## Build and run
 
 ```sh
-cargo build --release
-target/release/sky-feather-setup      # per-user install, no root; `--remove` uninstalls
+cargo run --release -p xtask -- install
 sudo install -m644 udev/70-sky-feather.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+sky-feather update
+sky-feather update --back
 ```
 
-`sky-feather-setup` copies the program, the tools and `Profiles/` to `~/.local/lib/sky-feather/`,
-links `~/.local/bin/sky-feather`, and installs the launcher entry and the icons
-(`packaging/`) under `~/.local/share`. The launcher entry is also what gives the windows their
-icon on Wayland. To run from the build folder instead: `cp -r Profiles target/release/ &&
-target/release/sky-feather`.
+The install command builds and packages the app under `~/.local/share/sky-feather/versions/<id>`,
+links `~/.local/bin/sky-feather`, and installs the launcher entry and icons. The launcher entry
+also gives the windows their icon on Wayland. Built-in pen profiles are compiled into the app;
+user profiles live in `~/.local/share/SkyFeather/Profiles` by default.
+
+## Releases
+
+One GitHub release per version holds the Windows and Linux files. The repository-root workflow
+`.github/workflows/release-linux.yml` makes the draft; `cargo run -p xtask -- publish --version <V> --key <file>`
+signs and publishes it.
 
 ## Not translated yet
 
-- Updates (Velopack): there is no Linux release channel; "Check for updates" reports a non-installed copy.
 - Dismissing the radial menu on an outside mouse click or any key press (the Windows low-level
   hooks): a Wayland client has no global hooks. Pen leaving range, a pen tap outside and a
   right click on the menu still dismiss it.

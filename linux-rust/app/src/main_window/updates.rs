@@ -1,81 +1,104 @@
-// MainWindow.Updates.cs
+//! Update checks and launches from the settings window.
 use std::rc::Rc;
 
 use sky_feather_base::localization::t;
 
-use super::{MainWindowLogic, confirm, post, run_worker};
-use crate::update_service::{self, UpdateCheck, UpdateInfo, UpdateState};
+use super::{MainWindowLogic, confirm, run_worker};
+use crate::update_service::{self, UpdateCheck};
 
 impl MainWindowLogic {
-    /// Checks for a new release and, if the user agrees, downloads and installs it.
-    /// The check runs on a worker thread; each later step continues on the UI thread.
+    pub(super) fn refresh_previous_button(&self) {
+        self.window.set_back_button_visible(update_service::previous().is_some());
+    }
+
     pub(super) fn check_updates_on_click(self: &Rc<Self>) {
-        if self.updating.get() {
-            return;
-        }
-        self.updating.set(true);
-        self.window.set_updates_button_enabled(false);
+        if self.updating.get() { return }
+        self.updates_started();
         self.set_device_status(t("UpdateChecking"));
         run_worker(update_service::check, UpdateCheck::failed, |logic, check| logic.update_check_finished(check));
     }
 
     fn update_check_finished(self: &Rc<Self>, check: UpdateCheck) {
-        match check.state {
-            UpdateState::NotInstalled => {
+        self.refresh_previous_button();
+        match check {
+            UpdateCheck::NotInstalled => {
                 self.set_device_status(t("UpdateNotInstalled"));
                 self.updates_done();
             }
-            UpdateState::Failed => {
-                self.set_device_status(format!("{}{}", t("UpdateFailed"), check.error.unwrap_or_default()));
-                self.updates_done();
-            }
-            UpdateState::UpToDate => {
+            UpdateCheck::UpToDate => {
                 self.set_device_status(format!("{}{}", t("UpdateUpToDate"), update_service::current_version()));
                 self.updates_done();
             }
-            UpdateState::Available => {
+            UpdateCheck::Ahead { version, release } => {
+                self.set_device_status(t("UpdateAhead").replace("{0}", &version).replace("{1}", &release));
+                self.updates_done();
+            }
+            UpdateCheck::NoBuild(version) => {
+                self.set_device_status(t("UpdateNoBuild").replace("{0}", &version));
+                self.updates_done();
+            }
+            UpdateCheck::NoLinuxRelease => {
+                self.set_device_status(t("UpdateNoLinuxRelease"));
+                self.updates_done();
+            }
+            UpdateCheck::Failed(error) => {
+                self.set_device_status(format!("{}{}", t("UpdateFailed"), error));
+                self.updates_done();
+            }
+            UpdateCheck::Available(version) => {
                 let body = t("UpdateAvailableBody")
                     .replace("{0}", update_service::current_version())
-                    .replace("{1}", &check.version.unwrap_or_default());
+                    .replace("{1}", &version);
                 let this = Rc::downgrade(self);
-                let info = check.info;
                 confirm(&t("UpdateAvailableTitle"), &body, move |yes| {
                     if let Some(logic) = this.upgrade() {
-                        logic.update_answered(yes, info);
+                        if yes {
+                            logic.start_selected_update(version, false);
+                        } else {
+                            logic.set_device_status(t("UpdateAvailableTitle"));
+                            logic.updates_done();
+                        }
                     }
                 });
             }
         }
     }
 
-    fn update_answered(self: &Rc<Self>, yes: bool, info: Option<UpdateInfo>) {
-        let Some(info) = info.filter(|_| yes) else {
-            self.set_device_status(t("UpdatePostponed"));
-            self.updates_done();
+    pub(super) fn back_on_click(self: &Rc<Self>) {
+        if self.updating.get() { return }
+        let Some(version) = update_service::previous() else {
+            self.refresh_previous_button();
             return;
         };
-        // release_resources runs after the download succeeded and immediately before the
-        // process is replaced, so the tray icon and the input hooks are given up cleanly
-        // rather than left behind.
+        self.updates_started();
+        let body = t("UpdateBackBody").replace("{0}", &version);
+        let this = Rc::downgrade(self);
+        confirm(&t("UpdateBackTitle"), &body, move |yes| {
+            if let Some(logic) = this.upgrade() {
+                if yes { logic.start_selected_update(version, true) } else { logic.updates_done() }
+            }
+        });
+    }
+
+    fn start_selected_update(self: &Rc<Self>, version: String, back: bool) {
+        self.set_device_status(t("UpdateStarting").replace("{0}", &version));
         run_worker(
-            move || {
-                update_service::download_and_restart(
-                    &info,
-                    &|percent| post(move |logic| logic.set_device_status(format!("{} {percent}%", t("UpdateDownloading")))),
-                    Box::new(|| post(|logic| logic.release_resources())),
-                )
-            },
-            Some,
-            |logic, error| {
-                if let Some(error) = error {
+            move || if back { update_service::start_back() } else { update_service::start_update() },
+            Err,
+            |logic, result| {
+                if let Err(error) = result {
                     logic.set_device_status(format!("{}{}", t("UpdateFailed"), error));
+                    logic.updates_done();
                 }
-                logic.updates_done();
             },
         );
     }
 
-    // The `finally` of the original handler.
+    fn updates_started(&self) {
+        self.updating.set(true);
+        self.window.set_updates_button_enabled(false);
+    }
+
     fn updates_done(&self) {
         self.updating.set(false);
         self.window.set_updates_button_enabled(true);

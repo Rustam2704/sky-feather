@@ -1,7 +1,7 @@
 // MainWindow.xaml translated to Slint. Naming: every x:Name element's dynamic facet is a root
 // property `<name>-<facet>`, every XAML event handler is a root callback (see the brief).
 import { Slider, Palette } from "std-widgets.slint";
-import { Sf, SfButton, SfGroupBox, SfToggle, SfMenu, SfMenuItem, SfMenuSeparator, SfScrollArea } from "widgets.slint";
+import { Sf, SfButton, SfGroupBox, SfToggle, SfMenu, SfMenuItem, SfMenuSeparator, SfScrollArea, SfElidedText } from "widgets.slint";
 
 export struct PenLine {
     text: string,
@@ -13,12 +13,16 @@ export component MainWindow inherits Window {
     title: "Sky Feather";
     preferred-width: 900px;
     preferred-height: 660px;
-    no-frame: true;
+    // The app's own frameless chrome, or the compositor's title bar when `system-title-bar` is on.
+    // The backend re-reads `no-frame` whenever it changes, so toggling needs no restart.
+    no-frame: !root.system-title-bar;
     background: #0C0C0CD9;
     default-font-size: 13px;
 
     // ---- window chrome -------------------------------------------------
     in property <bool> window-maximized: false;
+    in property <bool> system-title-bar: false;
+    callback system-title-bar-clicked();
     callback top-bar-drag-started();
     callback resize-started(string);
     callback minimize-window-clicked();
@@ -28,15 +32,21 @@ export component MainWindow inherits Window {
     in property <string> maximize-window-button-tooltip: "Maximize";
     in property <string> close-window-button-tooltip: "Close";
 
-    // ---- top bar ---------------------------------------------------------
+    // ---- settings menu (gear in the content) and updates ---------------------
     in property <string> pen-database-menu-item-text: "Pen database";
+    in property <string> settings-button-tooltip: "Settings";
+    in property <string> language-menu-item-text: "Language";
+    in property <string> system-title-bar-menu-item-text: "System title bar";
     in property <string> sync-menu-item-text: "Sync with OTD…";
     in property <bool> sync-menu-item-enabled: true;
     in property <string> sync-status-item-text: "Not synchronized";
     in property <string> updates-button-text: "Check for updates";
     in property <bool> updates-button-enabled: true;
+    in property <string> back-button-text: "Previous version";
+    in property <bool> back-button-visible: false;
     callback sync-clicked();
     callback check-updates-clicked();
+    callback back-clicked();
     callback language-selected(string);
 
     // ---- status / detected pens -------------------------------------------
@@ -64,15 +74,20 @@ export component MainWindow inherits Window {
     in property <string> graph-linear-text;
     in property <string> graph-selected-text;
     callback pressure-preset-changed(int);
+    callback pressure-mode-toggled();
 
     // ---- side buttons ------------------------------------------------------
     in property <string> side-buttons-group-text: "Side buttons";
     in property <string> lower-binding-button-text;
+    in property <string> lower-hold-button-text;
     in property <bool> lower-binding-button-enabled: true;
     in property <string> upper-binding-button-text;
+    in property <string> upper-hold-button-text;
     in property <bool> upper-binding-button-enabled: true;
     callback lower-binding-clicked();
     callback upper-binding-clicked();
+    callback lower-hold-clicked();
+    callback upper-hold-clicked();
 
     // ---- startup -----------------------------------------------------------
     in property <string> startup-group-text: "Startup";
@@ -97,11 +112,6 @@ export component MainWindow inherits Window {
     callback save-clicked();
     callback hide-clicked();
 
-    // PlaceMenuInsideWindow: x clamped to [0, max(0, window width - menu width)].
-    pure function place-menu-x(wanted: length, menu-width: length) -> length {
-        return max(0px, min(wanted, max(0px, root.width - menu-width)));
-    }
-
     init => {
         Palette.color-scheme = ColorScheme.dark;
         preset-slider.value = root.pressure-preset-value;
@@ -114,8 +124,8 @@ export component MainWindow inherits Window {
     VerticalLayout {
         spacing: 0px;
 
-        // ---- top bar (40 px) ----
-        Rectangle {
+        // ---- top bar (40 px), only for the frameless window ----
+        if !root.system-title-bar: Rectangle {
             height: 40px;
             background: Sf.panel;
 
@@ -129,45 +139,8 @@ export component MainWindow inherits Window {
 
             HorizontalLayout {
                 alignment: stretch;
-                pen-db-button := SfButton {
-                    height: 40px;
-                    pad-x: 14px;
-                    pad-y: 0px;
-                    text: root.pen-database-menu-item-text;
-                    clicked => {
-                        pen-db-menu.show();
-                    }
-                }
-
-                SfButton {
-                    height: 40px;
-                    pad-x: 14px;
-                    pad-y: 0px;
-                    text: root.updates-button-text;
-                    enabled: root.updates-button-enabled;
-                    clicked => {
-                        root.check-updates-clicked();
-                    }
-                }
-
                 Rectangle {
                     horizontal-stretch: 1;
-                }
-
-                language-button := SfButton {
-                    width: 40px;
-                    height: 40px;
-                    pad-x: 0px;
-                    pad-y: 0px;
-                    text: "🌐";
-                    font-family: "";
-                    font-size: 17px;
-                    clicked => {
-                        language-menu.show();
-                    }
-                    Tooltip {
-                        text: @markdown("Language");
-                    }
                 }
 
                 SfButton {
@@ -232,20 +205,20 @@ export component MainWindow inherits Window {
                     horizontal-stretch: 5;
                     preferred-width: 0px;
                     header: root.status-group-text;
-                    VerticalLayout {
-                        alignment: center;
-                        Text {
-                            text: root.device-status-text;
-                            font-family: Sf.mono;
-                            color: #3B78FF;
-                            overflow: elide;
-                        }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            SfElidedText {
+                                text: root.device-status-text;
+                                text-color: #3B78FF;
+                            }
 
-                        Text {
-                            text: root.live-status-text;
-                            font-family: Sf.mono;
-                            color: Sf.muted;
-                            overflow: elide;
+                            SfElidedText {
+                                text: root.live-status-text;
+                                text-color: Sf.muted;
+                            }
                         }
                     }
                 }
@@ -309,6 +282,9 @@ export component MainWindow inherits Window {
                                     SfToggle {
                                         checked <=> root.pressure-mode-toggle-checked;
                                         enabled: root.pressure-mode-toggle-enabled;
+                                        toggled => {
+                                            root.pressure-mode-toggled();
+                                        }
                                     }
 
                                     Text {
@@ -474,25 +450,53 @@ export component MainWindow inherits Window {
                             header: root.side-buttons-group-text;
                             VerticalLayout {
                                 spacing: 8px;
-                                SfButton {
-                                    text: root.lower-binding-button-text;
-                                    enabled: root.lower-binding-button-enabled;
-                                    text-align: left;
-                                    pad-x: 10px;
-                                    pad-y: 7px;
-                                    clicked => {
-                                        root.lower-binding-clicked();
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    SfButton {
+                                        text: root.lower-binding-button-text;
+                                        enabled: root.lower-binding-button-enabled;
+                                        text-align: left;
+                                        pad-x: 10px;
+                                        pad-y: 7px;
+                                        horizontal-stretch: 1;
+                                        clicked => {
+                                            root.lower-binding-clicked();
+                                        }
+                                    }
+                                    SfButton {
+                                        text: root.lower-hold-button-text;
+                                        text-align: left;
+                                        pad-x: 10px;
+                                        pad-y: 7px;
+                                        horizontal-stretch: 1;
+                                        clicked => {
+                                            root.lower-hold-clicked();
+                                        }
                                     }
                                 }
 
-                                SfButton {
-                                    text: root.upper-binding-button-text;
-                                    enabled: root.upper-binding-button-enabled;
-                                    text-align: left;
-                                    pad-x: 10px;
-                                    pad-y: 7px;
-                                    clicked => {
-                                        root.upper-binding-clicked();
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    SfButton {
+                                        text: root.upper-binding-button-text;
+                                        enabled: root.upper-binding-button-enabled;
+                                        text-align: left;
+                                        pad-x: 10px;
+                                        pad-y: 7px;
+                                        horizontal-stretch: 1;
+                                        clicked => {
+                                            root.upper-binding-clicked();
+                                        }
+                                    }
+                                    SfButton {
+                                        text: root.upper-hold-button-text;
+                                        text-align: left;
+                                        pad-x: 10px;
+                                        pad-y: 7px;
+                                        horizontal-stretch: 1;
+                                        clicked => {
+                                            root.upper-hold-clicked();
+                                        }
                                     }
                                 }
                             }
@@ -583,34 +587,69 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // row 2: version + Save / Minimize (Margin 0,16,0,0)
+            // row 2: version + gear below it (bottom-left), Save / Minimize (Margin 0,16,0,0)
             HorizontalLayout {
                 padding-top: 16px;
                 spacing: 8px;
-                Text {
-                    text: root.version-text-text;
-                    font-family: Sf.mono;
-                    color: Sf.muted;
-                    vertical-alignment: center;
+                VerticalLayout {
+                    spacing: 4px;
                     horizontal-stretch: 1;
-                }
+                    Text {
+                        text: root.version-text-text;
+                        font-family: Sf.mono;
+                        color: Sf.muted;
+                        vertical-alignment: center;
+                    }
 
-                SfButton {
-                    text: root.save-button-text;
-                    enabled: root.save-button-enabled;
-                    pad-x: 20px;
-                    pad-y: 8px;
-                    clicked => {
-                        root.save-clicked();
+                    // Settings menu (pen database, updates, language): in the content, not the
+                    // title bar, so the bar can be replaced by the system's own.
+                    HorizontalLayout {
+                        alignment: start;
+                        gear-button := SfButton {
+                            width: 32px;
+                            height: 32px;
+                            pad-x: 0px;
+                            pad-y: 0px;
+                            clicked => {
+                                settings-menu.show();
+                            }
+                            Image {
+                                width: 20px;
+                                height: 20px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("../assets/gear.svg");
+                                colorize: gear-button.has-hover ? #FFFFFF : Sf.text;
+                            }
+                            Tooltip {
+                                text: @markdown("\{root.settings-button-tooltip}");
+                            }
+                        }
                     }
                 }
 
-                SfButton {
-                    text: root.hide-button-text;
-                    pad-x: 20px;
-                    pad-y: 8px;
-                    clicked => {
-                        root.hide-clicked();
+                VerticalLayout {
+                    alignment: end;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SfButton {
+                            text: root.save-button-text;
+                            enabled: root.save-button-enabled;
+                            pad-x: 20px;
+                            pad-y: 8px;
+                            clicked => {
+                                root.save-clicked();
+                            }
+                        }
+
+                        SfButton {
+                            text: root.hide-button-text;
+                            pad-x: 20px;
+                            pad-y: 8px;
+                            clicked => {
+                                root.hide-clicked();
+                            }
+                        }
                     }
                 }
             }
@@ -618,10 +657,19 @@ export component MainWindow inherits Window {
     }
 
     // ---- menus (window-level popups, under their buttons, clamped inside the window) ----
-    pen-db-menu := SfMenu {
-        menu-width: 240px;
-        menu-x: root.place-menu-x(pen-db-button.absolute-position.x, self.menu-width);
-        menu-y: pen-db-button.absolute-position.y + pen-db-button.height;
+    settings-menu := SfMenu {
+        menu-width: 260px;
+        // the menu places itself from the gear's rectangle: below if it fits, else above (the gear is at the bottom-left)
+        anchor-x: gear-button.absolute-position.x;
+        anchor-top: gear-button.absolute-position.y;
+        anchor-bottom: gear-button.absolute-position.y + gear-button.height;
+        window-width: root.width;
+        window-height: root.height;
+        SfMenuItem {
+            text: root.pen-database-menu-item-text;
+            enabled: false;
+        }
+
         SfMenuItem {
             text: root.sync-menu-item-text;
             enabled: root.sync-menu-item-enabled;
@@ -630,22 +678,49 @@ export component MainWindow inherits Window {
             }
         }
 
-        SfMenuSeparator { }
-
         SfMenuItem {
             text: root.sync-status-item-text;
             enabled: false;
         }
-    }
 
-    language-menu := SfMenu {
-        menu-width: 78px;
-        menu-x: root.place-menu-x(language-button.absolute-position.x + language-button.width - self.menu-width, self.menu-width);
-        menu-y: language-button.absolute-position.y + language-button.height;
+        SfMenuSeparator { }
+
+        SfMenuItem {
+            text: root.updates-button-text;
+            enabled: root.updates-button-enabled;
+            clicked => {
+                root.check-updates-clicked();
+            }
+        }
+
+        if root.back-button-visible: SfMenuItem {
+            text: root.back-button-text;
+            enabled: root.updates-button-enabled;
+            clicked => {
+                root.back-clicked();
+            }
+        }
+
+        SfMenuSeparator { }
+
+        SfMenuItem {
+            text: root.system-title-bar-menu-item-text;
+            checkable: true;
+            checked: root.system-title-bar;
+            clicked => {
+                root.system-title-bar-clicked();
+            }
+        }
+
+        SfMenuSeparator { }
+
+        SfMenuItem {
+            text: root.language-menu-item-text;
+            enabled: false;
+        }
+
         SfMenuItem {
             text: "EN";
-            centered: true;
-            pad-x: 18px;
             clicked => {
                 root.language-selected("EN");
             }
@@ -653,8 +728,6 @@ export component MainWindow inherits Window {
 
         SfMenuItem {
             text: "UA";
-            centered: true;
-            pad-x: 18px;
             clicked => {
                 root.language-selected("UA");
             }
@@ -662,8 +735,6 @@ export component MainWindow inherits Window {
 
         SfMenuItem {
             text: "RU";
-            centered: true;
-            pad-x: 18px;
             clicked => {
                 root.language-selected("RU");
             }
@@ -676,7 +747,7 @@ export component MainWindow inherits Window {
         y: 0px;
         width: root.width - 14px;
         height: 7px;
-        enabled: !root.window-maximized;
+        enabled: !root.window-maximized && !root.system-title-bar;
         mouse-cursor: MouseCursor.ns-resize;
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
@@ -690,7 +761,7 @@ export component MainWindow inherits Window {
         y: root.height - 7px;
         width: root.width - 14px;
         height: 7px;
-        enabled: !root.window-maximized;
+        enabled: !root.window-maximized && !root.system-title-bar;
         mouse-cursor: MouseCursor.ns-resize;
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
@@ -704,7 +775,7 @@ export component MainWindow inherits Window {
         y: 7px;
         width: 7px;
         height: root.height - 14px;
-        enabled: !root.window-maximized;
+        enabled: !root.window-maximized && !root.system-title-bar;
         mouse-cursor: MouseCursor.ew-resize;
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
@@ -718,7 +789,7 @@ export component MainWindow inherits Window {
         y: 7px;
         width: 7px;
         height: root.height - 14px;
-        enabled: !root.window-maximized;
+        enabled: !root.window-maximized && !root.system-title-bar;
         mouse-cursor: MouseCursor.ew-resize;
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
@@ -732,7 +803,7 @@ export component MainWindow inherits Window {
         y: 0px;
         width: 7px;
         height: 7px;
-        enabled: !root.window-maximized;
+        enabled: !root.window-maximized && !root.system-title-bar;
         mouse-cursor: MouseCursor.nwse-resize;
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
@@ -746,7 +817,7 @@ export component MainWindow inherits Window {
         y: 0px;
         width: 7px;
         height: 7px;
-        enabled: !root.window-maximized;
+        enabled: !root.window-maximized && !root.system-title-bar;
         mouse-cursor: MouseCursor.nesw-resize;
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
@@ -760,7 +831,7 @@ export component MainWindow inherits Window {
         y: root.height - 7px;
         width: 7px;
         height: 7px;
-        enabled: !root.window-maximized;
+        enabled: !root.window-maximized && !root.system-title-bar;
         mouse-cursor: MouseCursor.nesw-resize;
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
@@ -774,7 +845,7 @@ export component MainWindow inherits Window {
         y: root.height - 7px;
         width: 7px;
         height: 7px;
-        enabled: !root.window-maximized;
+        enabled: !root.window-maximized && !root.system-title-bar;
         mouse-cursor: MouseCursor.nwse-resize;
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {

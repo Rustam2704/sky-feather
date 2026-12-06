@@ -30,7 +30,9 @@ use sky_feather_base::localization::{self, t};
 use sky_feather_base::{ActionKind, Config, PenSample, Point, log};
 use sky_feather_input::action_executor;
 use sky_feather_input::auto_start_manager;
+use sky_feather_input::button_gesture::{ButtonGestures, ButtonInput, Gesture, GestureEvent};
 use sky_feather_input::device_monitor::DeviceMonitor;
+use sky_feather_input::pressure_curve::{self, Controls, Curve, CurveWriter, PressureError};
 use sky_feather_input::raw_button_reader::{Handlers, PenData, RawButtonReader};
 use sky_feather_pens::otd_profile_index::OtdProfileIndex;
 use sky_feather_radial::radial_menu_host::RadialMenuHost;
@@ -140,6 +142,7 @@ pub struct MainWindowLogic {
     /// The one shared config; reader threads read the bindings under the lock.
     config: Arc<Mutex<Config>>,
     reader: RefCell<Option<RawButtonReader>>,
+    buttons: RefCell<Option<Arc<ButtonGestures>>>,
     radial_menu: RefCell<Option<Arc<RadialMenuHost>>>,
     tray: RefCell<Option<AppTray>>,
     device_monitor: RefCell<Option<DeviceMonitor>>,
@@ -160,6 +163,11 @@ pub struct MainWindowLogic {
     radial_editor_images: RefCell<Vec<Option<slint::Image>>>,
     /// The last capabilities line written to the log.
     logged_capabilities: RefCell<String>,
+    /// Writes the pressure curve to KWin (its owner) off the UI thread.
+    pressure_writer: CurveWriter,
+    /// Counts the user's pressure edits, so a KWin read that started before an edit
+    /// cannot overwrite what the edit set (see `apply_kwin_pressure`).
+    pressure_edits: Cell<u32>,
 }
 
 impl MainWindowLogic {
@@ -177,7 +185,7 @@ impl MainWindowLogic {
         // Autostart is on by default: enable it on the first run, then honour the
         // system entry (i.e. the user's later choice) on subsequent runs.
         if config.is_fresh_install {
-            if let Err(err) = auto_start_manager::set_enabled(true) {
+            if let Err(err) = crate::updater::launcher_program().and_then(|program| auto_start_manager::set_enabled(true, &program)) {
                 log::write_err("AUTOSTART", "Failed to enable by default", &err);
             }
             config.auto_start_enabled = true;
@@ -186,7 +194,7 @@ impl MainWindowLogic {
             // The entry names the program by its path; rewriting it keeps it pointing at
             // this copy after the program was installed to, or moved to, another folder.
             if config.auto_start_enabled {
-                if let Err(err) = auto_start_manager::set_enabled(true) {
+                if let Err(err) = crate::updater::launcher_program().and_then(|program| auto_start_manager::set_enabled(true, &program)) {
                     log::write_err("AUTOSTART", "Failed to refresh the autostart entry", &err);
                 }
             }
@@ -197,13 +205,28 @@ impl MainWindowLogic {
 
         let radial_menu = Arc::new(RadialMenuHost::new(config.clone()));
         let preset = config.pressure_preset;
+        let pressure_custom = config.pressure_custom;
         let auto_start_enabled = config.auto_start_enabled;
+        let system_title_bar = config.system_title_bar;
         let config = Arc::new(Mutex::new(config));
+        let gesture_config = Arc::clone(&config);
+        let gesture_host = Arc::clone(&radial_menu);
+        let mut held: [Option<action_executor::HeldChord>; 2] = [None, None];
+        let buttons = match ButtonGestures::start(Box::new(move |event| {
+            Self::on_gesture(&gesture_config, &gesture_host, &mut held, event);
+        })) {
+            Ok(buttons) => Arc::new(buttons),
+            Err(err) => {
+                log::write_err("BUTTON", "Could not start button gesture thread", &err);
+                return None;
+            }
+        };
 
         let logic = Rc::new(Self {
             window,
             config: Arc::clone(&config),
             reader: RefCell::new(None),
+            buttons: RefCell::new(Some(Arc::clone(&buttons))),
             radial_menu: RefCell::new(Some(Arc::clone(&radial_menu))),
             tray: RefCell::new(None),
             device_monitor: RefCell::new(None),
@@ -216,22 +239,29 @@ impl MainWindowLogic {
             radial_hovered: Cell::new(-1),
             radial_editor_images: RefCell::new(Vec::new()),
             logged_capabilities: RefCell::new(String::new()),
+            pressure_writer: CurveWriter::start(|err| {
+                let text = format!("{}{err}", t("PressureWriteFailed"));
+                post(move |logic| logic.set_device_status(text));
+            }),
+            pressure_edits: Cell::new(0),
         });
         LOGIC.with(|cell| *cell.borrow_mut() = Rc::downgrade(&logic));
         logic.wire();
         logic.apply_localization();
+        logic.window.set_system_title_bar(system_title_bar);
 
         logic.window.set_pressure_preset_value(preset);
         logic.window.set_pressure_value_text(preset.to_string().into());
         logic.draw_pressure_curve(preset);
-        logic.window.set_pressure_mode_toggle_checked(false);
+        // KWin owns the curve: the toggle stays disabled, and shows the saved mode, until KWin answers.
+        logic.window.set_pressure_mode_toggle_checked(pressure_custom);
         logic.update_pressure_mode_ui();
         logic.window.set_auto_start_toggle_checked(auto_start_enabled);
         logic.update_auto_start_ui();
         logic.refresh_binding_ui();
         logic.window.set_version_text_text(format!("v{}", update_service::current_version()).into());
 
-        *logic.reader.borrow_mut() = Some(RawButtonReader::new(Self::reader_handlers(&logic.window, &config, &radial_menu)));
+        *logic.reader.borrow_mut() = Some(RawButtonReader::new(Self::reader_handlers(&logic.window, &config, &radial_menu, &buttons)));
 
         *logic.tray.borrow_mut() = tray::create();
 
@@ -242,25 +272,27 @@ impl MainWindowLogic {
             Ok(monitor) => *logic.device_monitor.borrow_mut() = Some(monitor),
             Err(err) => log::write_err("PEN", "Device monitor failed to start", &err),
         }
+        // KWin registers the pen on its own schedule: probe again when it adds or removes a device or restarts.
+        if let Err(err) = pressure_curve::watch_devices(|| post(|logic| logic.probe_pressure_curve())) {
+            log::write_err("PRESSURE", "KWin device watcher failed to start", &err);
+        }
         logic.settings_ready.set(true);
         Some(logic)
     }
 
     /// The handlers of the original's `RawButtonReader` events. They run on the reader
     /// threads: nothing here touches a UI object except through `upgrade_in_event_loop`.
-    fn reader_handlers(window: &MainWindow, config: &Arc<Mutex<Config>>, radial_menu: &Arc<RadialMenuHost>) -> Handlers {
+    fn reader_handlers(window: &MainWindow, config: &Arc<Mutex<Config>>, radial_menu: &Arc<RadialMenuHost>, buttons: &Arc<ButtonGestures>) -> Handlers {
         let pen_in_range = Arc::new(AtomicBool::new(false));
         let last_ui: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-        // Debounces each side button so one physical press fires once.
-        let last_button_fire: Arc<Mutex<[Option<Instant>; 2]>> = Arc::new(Mutex::new([None, None]));
 
         // Fed straight from the HID thread; the host marshals onto its own thread, so the
         // main UI thread is not involved in the menu at all.
         let tapped_host = Arc::clone(radial_menu);
         let moved_host = Arc::clone(radial_menu);
         let range_host = Arc::clone(radial_menu);
-        let button_host = Arc::clone(radial_menu);
         let button_config = Arc::clone(config);
+        let button_gestures = Arc::clone(buttons);
         let data_window = window.as_weak();
         let status_window = window.as_weak();
         Handlers {
@@ -270,8 +302,15 @@ impl MainWindowLogic {
                 Self::update_live_status(&data_window, &last_ui, data.x, data.y, data.pressure, data.max_pressure);
             }),
             pen_changed: Box::new(move |sample: PenSample| Self::on_pen(&pen_in_range, &range_host, sample)),
-            side_button_pressed: Box::new(move |hardware_button: i32, pen_point: Point| {
-                Self::on_side_button(&button_config, &button_host, &last_button_fire, hardware_button, pen_point);
+            side_button_changed: Box::new(move |hardware_button: i32, down: bool, pen_point: Point| {
+                let Ok(button) = usize::try_from(hardware_button) else { return };
+                if button >= 2 { return; }
+                let hold_delay = {
+                    let config = button_config.lock().unwrap_or_else(PoisonError::into_inner);
+                    Duration::from_millis(u64::from(config.hold_delay_ms))
+                };
+                log::write("BUTTON", &format!("Side button {hardware_button} {} at {},{}", if down { "pressed" } else { "released" }, pen_point.x, pen_point.y));
+                button_gestures.send(ButtonInput { button, down, point: pen_point, hold_delay });
             }),
             status_changed: Box::new(move |text: String| {
                 let _ = status_window.upgrade_in_event_loop(move |window| window.set_device_status_text(text.into()));
@@ -307,11 +346,16 @@ impl MainWindowLogic {
         bind!(on_close_window_clicked, close_window_on_click);
         bind!(on_sync_clicked, sync_on_click);
         bind!(on_check_updates_clicked, check_updates_on_click);
+        bind!(on_back_clicked, back_on_click);
         bind!(on_language_selected, language_on_click, language);
+        bind!(on_system_title_bar_clicked, system_title_bar_on_click);
         bind!(on_rescan_pens_clicked, rescan_pens_on_click);
         bind!(on_pressure_preset_changed, pressure_preset_on_value_changed, value);
+        bind!(on_pressure_mode_toggled, pressure_mode_on_toggled);
         bind!(on_lower_binding_clicked, lower_binding_on_click);
         bind!(on_upper_binding_clicked, upper_binding_on_click);
+        bind!(on_lower_hold_clicked, lower_hold_on_click);
+        bind!(on_upper_hold_clicked, upper_hold_on_click);
         bind!(on_auto_start_toggle_changed, auto_start_toggle_on_changed);
         bind!(on_radial_editor_moved, radial_editor_on_moved, x, y);
         bind!(on_radial_editor_exited, radial_editor_on_exited);
@@ -335,8 +379,7 @@ impl MainWindowLogic {
     }
 
     // Full pen state from the universal reader: dismisses the menu when the pen leaves
-    // range. Custom pressure injection is disabled because it creates a second system pen
-    // alongside the native digitizer.
+    // range. The pressure curve is not applied here: KWin owns it (see `pressure_curve`).
     fn on_pen(pen_in_range: &AtomicBool, radial_menu: &RadialMenuHost, sample: PenSample) {
         let was_in_range = pen_in_range.swap(sample.in_range, Ordering::Relaxed);
         if was_in_range && !sample.in_range {
@@ -365,33 +408,42 @@ impl MainWindowLogic {
         let _ = window.upgrade_in_event_loop(move |window| window.set_live_status_text(text.into()));
     }
 
-    fn on_side_button(
+    fn on_gesture(
         config: &Mutex<Config>,
         radial_menu: &RadialMenuHost,
-        last_button_fire: &Mutex<[Option<Instant>; 2]>,
-        hardware_button: i32,
-        pen_point: Point,
+        held: &mut [Option<action_executor::HeldChord>; 2],
+        event: GestureEvent,
     ) {
-        let Some(slot) = usize::try_from(hardware_button).ok().filter(|slot| *slot < 2) else {
-            return;
-        };
-        let now = Instant::now();
-        {
-            let mut fired = last_button_fire.lock().unwrap_or_else(PoisonError::into_inner);
-            if matches!(fired[slot], Some(previous) if now.duration_since(previous) < Duration::from_millis(300)) {
-                return;
+        if event.button >= 2 { return; }
+        match event.gesture {
+            Gesture::HoldEnd => {
+                held[event.button] = None;
+                log::write("BUTTON", &format!("Side button {} hold ended", event.button));
             }
-            fired[slot] = Some(now);
-        }
-        log::write("BUTTON", &format!("Side button {hardware_button} pressed at {},{}", pen_point.x, pen_point.y));
-        let binding = {
-            let config = config.lock().unwrap_or_else(PoisonError::into_inner);
-            if hardware_button == 0 { config.lower_button.clone() } else { config.upper_button.clone() }
-        };
-        if binding.kind == ActionKind::RadialMenu {
-            radial_menu.show(Some(pen_point));
-        } else {
-            std::thread::spawn(move || action_executor::execute(binding.kind, &binding.value));
+            Gesture::Tap | Gesture::HoldStart => {
+                let binding = {
+                    let config = config.lock().unwrap_or_else(PoisonError::into_inner);
+                    match (event.button, event.gesture) {
+                        (0, Gesture::Tap) => config.lower_button.clone(),
+                        (1, Gesture::Tap) => config.upper_button.clone(),
+                        (0, Gesture::HoldStart) => config.lower_button_hold.clone(),
+                        (1, Gesture::HoldStart) => config.upper_button_hold.clone(),
+                        _ => unreachable!(),
+                    }
+                };
+                if event.gesture == Gesture::HoldStart {
+                    log::write("BUTTON", &format!("Side button {} hold started", event.button));
+                }
+                if binding.kind == ActionKind::None {
+                    // A disabled binding: nothing to do (a disabled hold leaves the pen's own action).
+                } else if binding.kind == ActionKind::RadialMenu {
+                    radial_menu.show(Some(event.point));
+                } else if event.gesture == Gesture::HoldStart && binding.kind == ActionKind::Keys {
+                    held[event.button] = action_executor::hold_chord(&binding.value);
+                } else {
+                    std::thread::spawn(move || action_executor::execute(binding.kind, &binding.value));
+                }
+            }
         }
     }
 
@@ -400,7 +452,7 @@ impl MainWindowLogic {
         self.config.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn set_device_status(&self, text: impl Into<SharedString>) {
+    pub(crate) fn set_device_status(&self, text: impl Into<SharedString>) {
         self.window.set_device_status_text(text.into());
     }
 
@@ -415,6 +467,7 @@ impl MainWindowLogic {
             return;
         }
         if !self.loaded.replace(true) {
+            self.refresh_previous_button();
             post(|logic| logic.on_loaded());
         }
     }
@@ -496,7 +549,57 @@ impl MainWindowLogic {
     fn pressure_preset_on_value_changed(&self, value: i32) {
         self.window.set_pressure_value_text(value.to_string().into());
         self.draw_pressure_curve(value);
+        self.pressure_edits.set(self.pressure_edits.get().wrapping_add(1));
+        if self.window.get_pressure_mode_toggle_checked() {
+            self.pressure_writer.set(Curve::of_preset(value));
+        }
         self.mark_dirty();
+    }
+
+    // The Default/Custom toggle: Custom applies the slider's preset curve, Default the straight line.
+    fn pressure_mode_on_toggled(&self) {
+        self.pressure_edits.set(self.pressure_edits.get().wrapping_add(1));
+        self.update_pressure_mode_ui();
+        let curve = if self.window.get_pressure_mode_toggle_checked() {
+            Curve::of_preset(self.window.get_pressure_preset_value())
+        } else {
+            Curve::LINEAR
+        };
+        self.pressure_writer.set(curve);
+        self.mark_dirty();
+    }
+
+    // Reads the curve KWin applies to the pen now; the answer decides whether the toggle is usable.
+    // Runs at startup and on every pen rescan (Refresh, hot-plug), so a pen that appears later is picked up.
+    pub(super) fn probe_pressure_curve(&self) {
+        let seen = self.pressure_edits.get();
+        run_worker(pressure_curve::read, |message| Err(PressureError::Bus(message)), move |logic, result| {
+            logic.apply_kwin_pressure(&result, seen);
+        });
+    }
+
+    // KWin's curve is the truth (see `Controls::from_kwin`); nothing is written until the user
+    // touches a control. An answer to a read that started before the user's last edit is stale:
+    // it may only decide whether the toggle is usable, not overwrite what the edit set.
+    fn apply_kwin_pressure(&self, answer: &Result<Curve, PressureError>, seen_edits: u32) {
+        if let Err(err) = answer {
+            log::write_err("PRESSURE", "KWin pressure curve unavailable", err);
+        }
+        let controls = Controls::from_kwin(answer);
+        self.window.set_pressure_mode_toggle_enabled(controls.enabled);
+        if self.pressure_edits.get() == seen_edits {
+            self.window.set_pressure_mode_toggle_checked(controls.custom);
+            if let Some(preset) = controls.preset {
+                self.window.set_pressure_preset_value(preset);
+                self.pressure_preset_shown(preset);
+            }
+        }
+        self.update_pressure_mode_ui();
+    }
+
+    fn pressure_preset_shown(&self, preset: i32) {
+        self.window.set_pressure_value_text(preset.to_string().into());
+        self.draw_pressure_curve(preset);
     }
 
     // The Save button is only active once a saveable setting has changed since
@@ -551,9 +654,26 @@ impl MainWindowLogic {
         self.draw_pressure_curve(self.window.get_pressure_preset_value());
     }
 
+    // `no-frame` in the markup is bound to this property, so the window backend swaps the
+    // frame (and the markup drops its own header and edge strips) without a restart.
+    fn system_title_bar_on_click(&self) {
+        let enabled = !self.config().system_title_bar;
+        self.config().system_title_bar = enabled;
+        let saved = self.config().save();
+        if let Err(err) = saved {
+            self.config().system_title_bar = !enabled;
+            log::write_err("CONFIG", "Settings save failed", &err);
+            return;
+        }
+        self.window.set_system_title_bar(enabled);
+    }
+
     fn apply_localization(&self) {
         let window = &self.window;
         window.set_pen_database_menu_item_text(t("PenDatabase").into());
+        window.set_settings_button_tooltip(t("Settings").into());
+        window.set_language_menu_item_text(t("Language").into());
+        window.set_system_title_bar_menu_item_text(t("SystemTitleBar").into());
         window.set_sync_menu_item_text(t("Sync").into());
         window.set_status_group_text(t("Status").into());
         window.set_detected_pens_group_text(t("DetectedPens").into());
@@ -568,6 +688,7 @@ impl MainWindowLogic {
         window.set_save_button_text(t("Save").into());
         window.set_hide_button_text(t("Minimize").into());
         window.set_updates_button_text(t("CheckUpdates").into());
+        window.set_back_button_text(t("UpdateBackButton").into());
         window.set_minimize_window_button_tooltip(t("Minimize").into());
         window.set_maximize_window_button_tooltip(t("Maximize").into());
         window.set_close_window_button_tooltip(t("Close").into());
@@ -608,6 +729,7 @@ impl MainWindowLogic {
         self.device_monitor.borrow_mut().take();
         // The reader drops first: its handlers hold the radial host.
         self.reader.borrow_mut().take();
+        self.buttons.borrow_mut().take();
         self.radial_menu.borrow_mut().take();
         self.tray.borrow_mut().take();
     }
