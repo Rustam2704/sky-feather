@@ -100,6 +100,8 @@ export component MainWindow inherits Window {
     in property <string> radial-editor-group-text: "Radial Menu — click a sector to change its binding";
     in property <image> radial-editor-image;
     in property <bool> radial-editor-hand: false;
+    // "Edit: <name>" of the hovered sector; empty = no tooltip.
+    in property <string> radial-editor-tooltip;
     callback radial-editor-moved(length, length);
     callback radial-editor-exited();
     callback radial-editor-clicked(length, length);
@@ -571,6 +573,12 @@ export component MainWindow inherits Window {
                                         clicked => {
                                             root.radial-editor-clicked(self.mouse-x, self.mouse-y);
                                         }
+                                    }
+
+                                    // One tooltip for the whole editor: its text follows the hovered
+                                    // region and the popup exists only while there is a region.
+                                    if root.radial-editor-tooltip != "": Tooltip {
+                                        text: @markdown("\{root.radial-editor-tooltip}");
                                     }
 
                                     // pointer left the surface

@@ -159,6 +159,7 @@ fn thread_main(
             };
             let signal = event_loop.get_signal();
             let handle = event_loop.handle();
+            window.set_loop_handle(handle.clone());
             let wired = WaylandSource::new(conn, event_queue)
                 .insert(handle.clone())
                 .map_err(|e| e.to_string())

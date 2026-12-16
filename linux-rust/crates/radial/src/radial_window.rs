@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use sky_feather_base::{log, Config, Point};
 use sky_feather_input::action_executor;
+use sky_feather_input::pointer_watch::{self, PressDetector};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData},
     delegate_registry,
@@ -36,6 +37,9 @@ use smithay_client_toolkit::{
         WaylandSurface,
     },
     shm::{slot::SlotPool, Shm, ShmHandler},
+};
+use smithay_client_toolkit::reexports::calloop::{
+    generic::Generic, Interest, LoopHandle, Mode, PostAction, RegistrationToken,
 };
 use tiny_skia::{BlendMode, FilterQuality, Pixmap, PixmapPaint, Transform};
 
@@ -211,6 +215,13 @@ pub struct RadialWindow {
     latest_hover: Arc<AtomicU64>,
     rendered_hover: u64,
     hover_rendering: bool,
+
+    /// The host thread's event loop, where the pointing devices are watched.
+    loop_handle: Option<LoopHandle<'static, RadialWindow>>,
+    /// The pointing devices read while the menu is shown; empty otherwise.
+    pointer_watch: Vec<RegistrationToken>,
+    /// The `wl_pointer` is over the menu's own surface (set by Enter/Leave).
+    pointer_over_menu: bool,
 }
 
 impl RadialWindow {
@@ -259,12 +270,20 @@ impl RadialWindow {
             latest_hover,
             rendered_hover: hover_now,
             hover_rendering: false,
+            loop_handle: None,
+            pointer_watch: Vec::new(),
+            pointer_over_menu: false,
         };
         // Outputs and seats announce themselves in two rounds (wl_output, then xdg_output).
         for _ in 0..2 {
             event_queue.roundtrip(&mut window).map_err(|e| format!("wayland roundtrip: {e}"))?;
         }
         Ok((window, conn, event_queue))
+    }
+
+    /// Gives the window the host loop's handle (set once, right after the loop is created).
+    pub fn set_loop_handle(&mut self, handle: LoopHandle<'static, RadialWindow>) {
+        self.loop_handle = Some(handle);
     }
 
     /// Replaces the window's contents with ones built from `config`: the host's
@@ -339,10 +358,65 @@ impl RadialWindow {
         layer.commit();
         self.layer = Some(layer);
         self.dirty = true;
-        // NOT translated: `InstallDismissHooks` / `RemoveDismissHooks`. The original
-        // installs low-level mouse and keyboard hooks that dismiss the menu on any
-        // outside click or key press while the input still passes on. A Wayland
-        // client has no global input hooks, so there is no counterpart in this wave.
+        // `InstallDismissHooks`, mouse half only: a Wayland client has no global
+        // input hook, so the mouse and touchpad evdev nodes are read passively (no
+        // grab: the click still reaches the app) while the menu is shown and closed
+        // again in `hide_menu`. Keyboards are left out by the owner's decision.
+        self.start_pointer_watch();
+    }
+
+    /// Opens the pointing devices and watches them on the host loop; a press while the
+    /// pointer is not over the menu dismisses it (`WM_*BUTTONDOWN` outside the window).
+    fn start_pointer_watch(&mut self) {
+        self.stop_pointer_watch();
+        let Some(handle) = self.loop_handle.clone() else { return };
+        for device in pointer_watch::open_pointer_devices() {
+            let mut detector = PressDetector::default();
+            let source = Generic::new(device, Interest::READ, Mode::Level);
+            let inserted = handle.insert_source(source, move |_, device, window: &mut RadialWindow| {
+                // SAFETY: the device is only read here; it is never moved out of the source.
+                let device = unsafe { device.get_mut() };
+                let mut pressed = false;
+                match device.fetch_events() {
+                    Ok(events) => {
+                        for event in events {
+                            pressed |= detector.feed(&event);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => {
+                        // The device went away: stop watching it.
+                        log::write_err("RADIAL", "pointing device read", &e);
+                        return Ok(PostAction::Remove);
+                    }
+                }
+                if pressed {
+                    window.on_outside_press();
+                }
+                Ok(PostAction::Continue)
+            });
+            match inserted {
+                Ok(token) => self.pointer_watch.push(token),
+                Err(e) => log::write("RADIAL", &format!("pointing device watch: {e}")),
+            }
+        }
+    }
+
+    /// Removes every watch source, which closes the devices.
+    fn stop_pointer_watch(&mut self) {
+        if let Some(handle) = &self.loop_handle {
+            for token in self.pointer_watch.drain(..) {
+                handle.remove(token);
+            }
+        }
+    }
+
+    /// A mouse or touchpad press: the menu's own surface handles its clicks through
+    /// `wl_pointer`; anywhere else dismisses the menu.
+    fn on_outside_press(&mut self) {
+        if !self.pointer_over_menu {
+            self.hide_menu();
+        }
     }
 
     pub fn hide_menu(&mut self) {
@@ -350,9 +424,11 @@ impl RadialWindow {
             return;
         }
         self.armed = false;
+        self.stop_pointer_watch();
         self.reset_visual_state();
         // Dropping the layer surface unmaps it; a new one is created on the next show.
         self.layer = None;
+        self.pointer_over_menu = false;
         self.configured = false;
         // The frame callbacks stop with the surface: the hover rendering ends with it.
         self.hover_rendering = false;
@@ -767,12 +843,15 @@ impl PointerHandler for RadialWindow {
             if !self.owns_surface(&event.surface) {
                 continue;
             }
-            if let PointerEventKind::Press { button, .. } = event.kind {
-                match button {
+            match event.kind {
+                PointerEventKind::Enter { .. } => self.pointer_over_menu = true,
+                PointerEventKind::Leave { .. } => self.pointer_over_menu = false,
+                PointerEventKind::Press { button, .. } => match button {
                     BTN_LEFT => self.surface_on_mouse_left_button_down(event.position),
                     BTN_RIGHT => self.surface_on_mouse_right_button_down(),
                     _ => {}
-                }
+                },
+                _ => {}
             }
         }
     }

@@ -7,3 +7,7 @@ SUBSYSTEM=="hidraw", KERNELS=="i2c-ELAN2513:*", TAG+="uaccess"
 SUBSYSTEM=="hidraw", KERNELS=="i2c-ELAN9008:*", TAG+="uaccess"
 SUBSYSTEM=="hidraw", KERNELS=="i2c-ELAN9009:*", TAG+="uaccess"
 KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+# Mouse and touchpad button presses only (read passively to dismiss the radial menu on an outside click).
+# Keyboards are excluded on purpose.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", ENV{ID_INPUT_KEYBOARD}!="1", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHPAD}=="1", ENV{ID_INPUT_KEYBOARD}!="1", TAG+="uaccess"

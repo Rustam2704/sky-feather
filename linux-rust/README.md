@@ -42,12 +42,13 @@ signs and publishes it.
 
 ## Not translated yet
 
-- Dismissing the radial menu on an outside mouse click or any key press (the Windows low-level
-  hooks): a Wayland client has no global hooks. Pen leaving range, a pen tap outside and a
-  right click on the menu still dismiss it.
+- Dismissing the radial menu on any key press (the Windows keyboard hook): left out on purpose.
+  A Wayland client has no global hooks, so it would need read access to the keyboard, which is
+  keylogger-grade. An outside mouse or touchpad press does dismiss it: those devices are read
+  passively (never grabbed, the click still reaches the app) only while the menu is shown, with
+  access from the mouse/touchpad lines of `udev/70-sky-feather.rules`.
 - `Profiles/elan2513.json` is derived from the device's HID descriptor; which bit is the lower and
   which the upper side button has not been measured with `button_probe` yet.
-- Per-sector tooltips in the radial editor.
 
 ## Several digitizers for one pen
 
@@ -66,8 +67,9 @@ the ELAN lines of `udev/70-sky-feather.rules` are device data that match only th
   checked on a rotated screen.
 - The pen-to-output binding is read from KWin (`outputName`, `mapToWorkspace`, `outputArea` of the
   tablet device, re-read when KWin saves `kcminputrc` or a device comes or goes). On other
-  compositors, and in KWin for a pen with no explicit binding, the pen goes to the built-in panel
-  (`eDP`/`LVDS`/`DSI`), else to the first output.
+  compositors, in KWin for a pen with no explicit binding, and for a pen bound to an output that is
+  not present, the pen goes to the built-in panel (`eDP`/`LVDS`/`DSI`), else to the first output.
+  With several digitizers such a digitizer is ignored instead (see above).
 
 Deliberately as in the original, or different by design:
 

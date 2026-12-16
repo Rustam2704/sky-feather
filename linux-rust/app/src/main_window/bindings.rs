@@ -98,9 +98,21 @@ impl MainWindowLogic {
             self.window.set_lower_hold_button_text(format!("{} · {}: {}", t("Lower"), t("Hold"), config.lower_button_hold.name).into());
             self.window.set_upper_hold_button_text(format!("{} · {}: {}", t("Upper"), t("Hold"), config.upper_button_hold.name).into());
         }
-        // The bindings may have changed: every drawn state of the editor is stale.
+        // The bindings or the language may have changed: every drawn state of the editor is
+        // stale, and so is the text of the tooltip under a pointer that has not moved.
         self.radial_editor_images.borrow_mut().clear();
         self.draw_radial_editor();
+        self.update_radial_tooltip();
+    }
+
+    // The tooltip of the hovered region ("Edit: <name>" / "Edit center: <name>"), empty
+    // when nothing is hovered; the markup shows its tooltip only while this is not empty.
+    fn update_radial_tooltip(&self) {
+        let text = {
+            let config = self.config();
+            radial_tooltip_text(self.radial_hovered.get(), &config.radial, &config.radial_center)
+        };
+        self.window.set_radial_editor_tooltip(text.into());
     }
 
     // Each hover state (none, eight sectors, centre) is drawn once per set of bindings and
@@ -123,7 +135,7 @@ impl MainWindowLogic {
 
     // Rendered by the same routine as the live menu, so the preview is identical to what
     // the pen shows. On top of that shared visual the editor adds click-to-edit and a
-    // hover that brightens the sector label (per-sector tooltips are not in the markup).
+    // hover that brightens the sector label and a tooltip naming the binding of the sector.
     fn render_radial_editor(&self) -> Image {
         let radial = self.config().radial.clone();
         let pixmap = render_editor(&radial, "×", 25.0, self.radial_hovered.get(), 2.0);
@@ -144,6 +156,7 @@ impl MainWindowLogic {
         self.radial_hovered.set(region);
         self.window.set_radial_editor_hand(region >= 0);
         self.draw_radial_editor();
+        self.update_radial_tooltip();
     }
 
     pub(super) fn radial_editor_on_moved(&self, x: f32, y: f32) {
@@ -198,5 +211,38 @@ impl MainWindowLogic {
                 logic.persist_bindings();
             },
         );
+    }
+}
+
+// WPF's per-sector ToolTip content (MainWindow.Bindings.cs): the sector's name after the
+// "Edit" prefix, the centre's after "EditCenter"; no region (or a stale index) has none.
+fn radial_tooltip_text(region: i32, radial: &[RadialBinding], center: &ButtonBinding) -> String {
+    if region == CENTER_REGION {
+        return format!("{}{}", t("EditCenter"), center.name);
+    }
+    match usize::try_from(region).ok().and_then(|index| radial.get(index)) {
+        Some(sector) => format!("{}{}", t("Edit"), sector.name),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sky_feather_base::ActionKind;
+
+    #[test]
+    fn tooltip_text_follows_the_hovered_region() {
+        let radial = vec![
+            RadialBinding::new("Top", "Undo", ActionKind::Keys, "ctrl+z"),
+            RadialBinding::new("Right", "Redo", ActionKind::Keys, "ctrl+y"),
+        ];
+        let center = ButtonBinding::new("Brush", ActionKind::Keys, "b");
+
+        assert_eq!(radial_tooltip_text(-1, &radial, &center), "");
+        assert_eq!(radial_tooltip_text(0, &radial, &center), format!("{}Undo", t("Edit")));
+        assert_eq!(radial_tooltip_text(1, &radial, &center), format!("{}Redo", t("Edit")));
+        assert_eq!(radial_tooltip_text(2, &radial, &center), "");
+        assert_eq!(radial_tooltip_text(CENTER_REGION, &radial, &center), format!("{}Brush", t("EditCenter")));
     }
 }

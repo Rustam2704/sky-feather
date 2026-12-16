@@ -13,6 +13,9 @@ use std::sync::{Mutex, MutexGuard};
 
 static DEVICE: Mutex<Option<VirtualDevice>> = Mutex::new(None);
 
+/// The virtual device's name; the pointer watch recognises its own device by it.
+pub const VIRTUAL_DEVICE_NAME: &str = "Sky Feather virtual input";
+
 const LETTERS: [KeyCode; 26] = [
     KeyCode::KEY_A, KeyCode::KEY_B, KeyCode::KEY_C, KeyCode::KEY_D, KeyCode::KEY_E, KeyCode::KEY_F,
     KeyCode::KEY_G, KeyCode::KEY_H, KeyCode::KEY_I, KeyCode::KEY_J, KeyCode::KEY_K, KeyCode::KEY_L,
@@ -120,7 +123,7 @@ fn create_device() -> std::io::Result<VirtualDevice> {
     axes.insert(RelativeAxisCode::REL_X);
     axes.insert(RelativeAxisCode::REL_Y);
     VirtualDevice::builder()?
-        .name("Sky Feather virtual input")
+        .name(VIRTUAL_DEVICE_NAME)
         .with_keys(&keys)?
         .with_relative_axes(&axes)?
         .build()
