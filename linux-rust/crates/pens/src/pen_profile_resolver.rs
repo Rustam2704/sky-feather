@@ -1,6 +1,5 @@
 //! Translation of `Pens/PenProfileResolver.cs`.
 
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use sky_feather_base::localization::t;
@@ -9,9 +8,10 @@ use crate::generic_digitizer_probe;
 use crate::hid::{get_hid_devices, HidDevice};
 use crate::known_pen_profiles::KnownPenProfiles;
 use crate::otd_profile_index::OtdProfileIndex;
-use crate::{PenCapabilities, PenInputBinding, PenProfileSource};
+use crate::{PenCapabilities, PenInputBinding, PenProfileSource, PenReportLayout, TabletId};
 
-/// Resolves the connected pen into `PenCapabilities` through the
+/// Resolves the connected pens into `PenCapabilities` (and the digitizers we
+/// can read into `PenInputBinding`s) through the
 /// agreed fallback chain: our built-in profile → synced OTD metadata → a "bold"
 /// default for anything unidentified so it still works at all. (Live descriptor
 /// discovery — the Generic level — plugs in here.)
@@ -136,35 +136,47 @@ impl PenProfileResolver {
         found.into_iter().map(|(_, caps)| caps).collect()
     }
 
-    /// Finds the input binding (device-match keyword + report layout) for the
-    /// connected pen we know how to parse, or `None` if none is connected. Only
-    /// devices with a layout in `KnownPenProfiles::layout_by_path_keyword`
-    /// can have their buttons captured today.
-    pub fn resolve_active_input(&self) -> Option<PenInputBinding> {
-        for device in self.devices() {
-            for (keyword, layout) in KnownPenProfiles::layout_by_path_keyword() {
-                if path_contains(device, keyword) {
-                    return Some(PenInputBinding {
-                        device_keyword: keyword.clone(),
-                        layout: *layout,
-                        vendor_id: device.vendor_id,
-                        product_id: device.product_id,
-                    });
-                }
-            }
-        }
-        None
+    /// The input bindings of the connected digitizers we know how to parse, one
+    /// per matching profile keyword in profile order (empty if none is
+    /// connected). Only devices with a layout in
+    /// `KnownPenProfiles::layout_by_path_keyword` can have their buttons
+    /// captured today.
+    pub fn resolve_active_inputs(&self) -> Vec<PenInputBinding> {
+        bindings_from(self.devices(), KnownPenProfiles::layout_by_path_keyword(), KnownPenProfiles::by_path_keyword())
     }
+}
 
-    /// `hidraw_path` of every device whose `device_path` contains the keyword
-    /// (case-insensitive).
-    pub fn active_input_nodes(&self, keyword: &str) -> Vec<PathBuf> {
-        self.devices()
+/// One binding per `(keyword, layout)` that matches at least one device. A
+/// device is claimed by the first keyword that matches it; the binding's ids
+/// are those of its first matched device, its nodes those of all of them.
+fn bindings_from(
+    devices: &[HidDevice],
+    layouts: &[(String, PenReportLayout)],
+    caps: &[(String, PenCapabilities)],
+) -> Vec<PenInputBinding> {
+    let mut claimed = vec![false; devices.len()];
+    let mut bindings = Vec::new();
+    for (keyword, layout) in layouts {
+        let matched: Vec<usize> =
+            (0..devices.len()).filter(|&i| !claimed[i] && path_contains(&devices[i], keyword)).collect();
+        let Some(&first) = matched.first() else { continue };
+        for &i in &matched {
+            claimed[i] = true;
+        }
+        let capabilities = caps
             .iter()
-            .filter(|device| path_contains(device, keyword))
-            .map(|device| device.hidraw_path.clone())
-            .collect()
+            .find(|(k, _)| k.eq_ignore_ascii_case(keyword))
+            .map(|(_, c)| c.clone())
+            .unwrap_or_else(|| PenCapabilities::new(keyword.clone(), 2, 0, 0, 0, PenProfileSource::Builtin));
+        bindings.push(PenInputBinding {
+            device_keyword: keyword.clone(),
+            id: TabletId { vendor_id: devices[first].vendor_id, product_id: devices[first].product_id },
+            capabilities,
+            layout: *layout,
+            nodes: matched.iter().map(|&i| devices[i].hidraw_path.clone()).collect(),
+        });
     }
+    bindings
 }
 
 fn path_contains(device: &HidDevice, keyword: &str) -> bool {
@@ -182,4 +194,75 @@ fn looks_like_digitizer(device: &HidDevice) -> bool {
 fn safe_name(device: &HidDevice) -> String {
     let name = device.get_product_name();
     if name.trim().is_empty() { t("Stylus") } else { name }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn device(node: &str, name: &str, vendor_id: i32, product_id: i32) -> HidDevice {
+        HidDevice {
+            hidraw_path: PathBuf::from(format!("/dev/{node}")),
+            sysfs_path: PathBuf::from(format!("/sys/devices/{node}")),
+            name: name.into(),
+            vendor_id,
+            product_id,
+            device_path: format!("/sys/devices/{node} {name}"),
+        }
+    }
+
+    fn layout(max_y: f64) -> PenReportLayout {
+        PenReportLayout {
+            report_id: 7,
+            status_byte_offset: 1,
+            button0_mask: 0x02,
+            button1_mask: 0x04,
+            tip_mask: 0x01,
+            x_offset: 2,
+            y_offset: 4,
+            max_x: 20000.0,
+            max_y,
+            pressure_offset: None,
+            max_pressure: 0,
+            in_range_mask: 0x20,
+        }
+    }
+
+    fn caps(name: &str) -> PenCapabilities {
+        PenCapabilities::new(name, 2, 0, 0, 0, PenProfileSource::Builtin)
+    }
+
+    #[test]
+    fn one_binding_per_matching_profile() {
+        let devices = vec![
+            device("hidraw0", "ELAN9008:00 04F3:4063", 0x04F3, 0x4063),
+            device("hidraw1", "ELAN9009:00 04F3:4068", 0x04F3, 0x4068),
+            device("hidraw2", "Some Keyboard", 0x1234, 0x5678),
+        ];
+        let layouts = vec![("ELAN9008".to_string(), layout(12032.0)), ("ELAN9009".to_string(), layout(6144.0))];
+        let caps = vec![("elan9008".to_string(), caps("main pen")), ("ELAN9009".to_string(), caps("lower pen"))];
+        let bindings = bindings_from(&devices, &layouts, &caps);
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].device_keyword, "ELAN9008");
+        assert_eq!(bindings[0].nodes, vec![PathBuf::from("/dev/hidraw0")]);
+        assert_eq!(bindings[0].id, TabletId { vendor_id: 0x04F3, product_id: 0x4063 });
+        assert_eq!(bindings[0].capabilities.name, "main pen");
+        assert_eq!(bindings[0].layout.max_y, 12032.0);
+        assert_eq!(bindings[1].nodes, vec![PathBuf::from("/dev/hidraw1")]);
+        assert_eq!(bindings[1].id, TabletId { vendor_id: 0x04F3, product_id: 0x4068 });
+        assert_eq!(bindings[1].capabilities.name, "lower pen");
+        assert_eq!(bindings[1].layout.max_y, 6144.0);
+        assert!(bindings_from(&devices[2..], &layouts, &caps).is_empty());
+    }
+
+    #[test]
+    fn device_is_claimed_by_one_profile_only() {
+        let devices = vec![device("hidraw0", "ELAN9008:00 04F3:4063", 0x04F3, 0x4063)];
+        let layouts = vec![("ELAN9008".to_string(), layout(12032.0)), ("04F3:4063".to_string(), layout(12032.0))];
+        let bindings = bindings_from(&devices, &layouts, &[]);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].nodes, vec![PathBuf::from("/dev/hidraw0")]);
+        assert_eq!(bindings[0].capabilities.name, "ELAN9008");
+    }
 }

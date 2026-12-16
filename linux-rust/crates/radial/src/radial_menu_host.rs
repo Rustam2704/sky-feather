@@ -27,7 +27,7 @@ use crate::radial_window::RadialWindow;
 
 /// The work the host thread is asked to do (the lambdas given to `Post`).
 enum Command {
-    Show(Option<Point>),
+    Show(Point),
     Tap(Point),
     Close,
     Refresh(Box<Config>),
@@ -55,7 +55,7 @@ impl RadialMenuHost {
     }
 
     /// Shows the already-rendered menu at a point (global logical coordinates).
-    pub fn show(&self, at: Option<Point>) {
+    pub fn show(&self, at: Point) {
         self.post(Command::Show(at));
     }
 

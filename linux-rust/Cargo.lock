@@ -4502,6 +4502,7 @@ dependencies = [
  "rustam-update",
  "sky-feather-base",
  "sky-feather-input",
+ "sky-feather-multipen",
  "sky-feather-pens",
  "sky-feather-radial",
  "slint",
@@ -4530,6 +4531,14 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "zbus",
+]
+
+[[package]]
+name = "sky-feather-multipen"
+version = "1.0.4"
+dependencies = [
+ "sky-feather-base",
+ "sky-feather-input",
 ]
 
 [[package]]

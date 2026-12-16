@@ -49,6 +49,17 @@ signs and publishes it.
   which the upper side button has not been measured with `button_probe` yet.
 - Per-sector tooltips in the radial editor.
 
+## Several digitizers for one pen
+
+The core (`crates/input`, `crates/radial`, the app) has one path for any number of digitizers: each bound
+digitizer gets its own reader, decode state and screen mapping, and the pen counts as out of range only when no
+digitizer sees it. `crates/multipen` adds what only makes sense with 2+ digitizers: it detects the topology, makes
+the mapper ignore a digitizer whose output is missing or not yet bound, and lets the first digitizer that sees
+the pen own it at the hinge. The app turns it on only when 2+ distinct digitizers are bound. The rule: only
+behaviour that has no meaning with a single digitizer lives there; anything that also applies to one digitizer
+belongs in the core, so a fix there reaches every machine. `Profiles/elan9008.json`, `Profiles/elan9009.json` and
+the ELAN lines of `udev/70-sky-feather.rules` are device data that match only that hardware (ASUS UX582ZM).
+
 ## Known gaps
 
 - Rotated screens: the 90°/270° mapping follows the `wl_output` protocol text and has not been

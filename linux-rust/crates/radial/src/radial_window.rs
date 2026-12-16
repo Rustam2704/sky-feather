@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use sky_feather_base::{log, Config, Point};
 use sky_feather_input::action_executor;
-use sky_feather_input::pen_screen_mapper;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData},
     delegate_registry,
@@ -144,6 +143,28 @@ fn fresh_overlay() -> ActiveOverlay {
 /// `(left, top, width, height)`.
 type OutputRect = (i32, i32, i32, i32);
 
+/// Squared distance from `p` to the rectangle `r`; 0 when `p` is inside.
+fn distance_squared(r: &OutputRect, p: Point) -> i64 {
+    let axis = |v: i32, start: i32, size: i32| {
+        let (v, start, end) = (i64::from(v), i64::from(start), i64::from(start) + i64::from(size));
+        if v < start {
+            start - v
+        } else if v >= end {
+            v - end + 1
+        } else {
+            0
+        }
+    };
+    let (dx, dy) = (axis(p.x, r.0, r.2), axis(p.y, r.1, r.3));
+    dx * dx + dy * dy
+}
+
+/// The output containing `p`, else the one whose rectangle is nearest to it
+/// (the first of equally near ones); `None` only for an empty list.
+fn nearest_output<T>(outputs: &[T], rect: impl Fn(&T) -> OutputRect, p: Point) -> Option<&T> {
+    outputs.iter().min_by_key(|o| distance_squared(&rect(o), p))
+}
+
 fn output_rect(info: &OutputInfo) -> Option<OutputRect> {
     if let (Some((x, y)), Some((w, h))) = (info.logical_position, info.logical_size) {
         return Some((x, y, w, h));
@@ -265,12 +286,7 @@ impl RadialWindow {
 
     // ------------------------------------------------------------ show / hide
 
-    pub fn show_at_cursor(&mut self, at: Option<Point>) {
-        // Fall back to the centre of the pen's output when no point is given.
-        let p = at.unwrap_or_else(|| {
-            let m = pen_screen_mapper::current();
-            Point::new(m.left + m.width / 2, m.top + m.height / 2)
-        });
+    pub fn show_at_cursor(&mut self, p: Point) {
 
         let mut outputs: Vec<(wl_output::WlOutput, OutputRect, i32)> = Vec::new();
         for output in self.output_state.outputs() {
@@ -280,10 +296,7 @@ impl RadialWindow {
                 }
             }
         }
-        let contains = |r: &OutputRect| {
-            p.x >= r.0 && p.x < r.0 + r.2 && p.y >= r.1 && p.y < r.1 + r.3
-        };
-        let chosen = outputs.iter().find(|o| contains(&o.1)).or_else(|| outputs.first());
+        let chosen = nearest_output(&outputs, |o| o.1, p);
         let Some((output, working, output_scale)) = chosen else {
             log::write("RADIAL", "no output available, menu not shown");
             return;
@@ -781,3 +794,21 @@ impl ProvidesRegistryState for RadialWindow {
 }
 
 smithay_client_toolkit::delegate_dispatch2!(RadialWindow);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn point_in_a_gap_opens_on_the_nearer_output() {
+        let outputs: [OutputRect; 2] = [(0, 0, 1920, 1080), (443, 1200, 2057, 1286)];
+        let pick = |x, y| nearest_output(&outputs, |r| *r, Point::new(x, y)).copied();
+        assert_eq!(pick(1000, 1100), Some(outputs[0]));
+        assert_eq!(pick(1000, 1190), Some(outputs[1]));
+        assert_eq!(pick(100, 100), Some(outputs[0]));
+        assert_eq!(pick(500, 1500), Some(outputs[1]));
+        // Left of the lower output, below the upper one: nearer to the upper one's corner.
+        assert_eq!(pick(100, 1150), Some(outputs[0]));
+        assert_eq!(nearest_output(&[] as &[OutputRect], |r| *r, Point::new(0, 0)), None);
+    }
+}

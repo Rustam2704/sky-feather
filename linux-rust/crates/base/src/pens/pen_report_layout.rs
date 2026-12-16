@@ -1,5 +1,7 @@
 //! Translation of `Pens/PenReportLayout.cs`.
 
+use super::pen_capabilities::PenCapabilities;
+
 /// How to read one digitizer input report: which report id carries the pen
 /// state, where the status/button byte and X/Y live, which bits are the two
 /// side buttons and the tip, and the logical X/Y range for screen mapping.
@@ -24,14 +26,28 @@ pub struct PenReportLayout {
     pub in_range_mask: u8,
 }
 
-/// Pairs a device keyword (which HID device to accept) with the report layout
-/// to parse it by.
+/// HID ids of one digitizer; the compositor's per-device settings (the output
+/// the pen is bound to) are keyed by them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TabletId {
+    pub vendor_id: i32,
+    pub product_id: i32,
+}
+
+impl std::fmt::Display for TabletId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:04X}:{:04X}", self.vendor_id, self.product_id)
+    }
+}
+
+/// One digitizer to read: the device keyword (which HID devices to accept),
+/// its HID ids, its capabilities, the report layout to parse it by and the
+/// hidraw nodes of the matched devices.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PenInputBinding {
     pub device_keyword: String,
+    pub id: TabletId,
+    pub capabilities: PenCapabilities,
     pub layout: PenReportLayout,
-    /// HID ids of the matched device; the compositor's per-device settings (the
-    /// output the pen is bound to) are keyed by them.
-    pub vendor_id: i32,
-    pub product_id: i32,
+    pub nodes: Vec<std::path::PathBuf>,
 }

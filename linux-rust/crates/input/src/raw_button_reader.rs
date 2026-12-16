@@ -1,24 +1,26 @@
 //! Translation of `RawButtonReader.cs`.
 //!
-//! Reads the active pen's digitizer reports and turns them into position, tip,
+//! Reads the pen's digitizer reports and turns them into position, tip,
 //! side-button and live-data events. This is the single input path for the
 //! whole app; nothing else opens the HID device directly.
 //!
 //! The Windows Raw Input path becomes Linux hidraw: `/dev/hidrawN` delivers the
-//! same raw input reports (byte 0 = report id), one report per `read()`. Which
-//! nodes to read and how to decode each report is supplied per pen through
-//! [`RawButtonReader::configure`] as a list of hidraw nodes and a
-//! [`PenReportLayout`]; reports are parsed at the offsets and masks the layout
-//! describes.
+//! same raw input reports (byte 0 = report id), one report per `read()`. One
+//! physical pen may be seen by several digitizers (one per screen). Each one is
+//! supplied through [`RawButtonReader::configure`] as a [`PenInputBinding`]
+//! (its hidraw nodes and the [`PenReportLayout`] to parse them by) and gets its
+//! own decode state and its own screen mapping; reports are parsed at the
+//! offsets and masks the layout describes.
 
 use crate::pen_screen_mapper;
 use sky_feather_base::localization::t;
-use sky_feather_base::pens::PenReportLayout;
-use sky_feather_base::{log, PenSample, Point};
+use sky_feather_base::pens::{PenInputBinding, PenReportLayout, TabletId};
+use sky_feather_base::{log, Point};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Read};
 use std::os::fd::{AsRawFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -39,27 +41,27 @@ pub struct Handlers {
     /// Pen moved while hovering.
     pub pen_moved: Box<dyn Fn(Point) + Send + Sync>,
     pub pen_data_changed: Box<dyn Fn(PenData) + Send + Sync>,
-    /// The full decoded pen state from the same stream. Used to dismiss the
-    /// radial menu when the pen leaves range.
-    pub pen_changed: Box<dyn Fn(PenSample) + Send + Sync>,
+    /// The pen is in range of no digitizer any more. Used to dismiss the radial
+    /// menu.
+    pub pen_left_range: Box<dyn Fn() + Send + Sync>,
     pub side_button_changed: Box<dyn Fn(i32, bool, Point) + Send + Sync>,
     pub status_changed: Box<dyn Fn(String) + Send + Sync>,
 }
 
 /// What one report produced; collected under the state lock and dispatched
-/// after it is released, so a handler may call [`RawButtonReader::last_pen_point`].
+/// after it is released.
 enum Event {
     PenMoved(Point),
     PenData(PenData),
-    PenChanged(PenSample),
+    InRange(TabletId, bool),
     SideButton(i32, bool, Point),
     PenTapped(Point),
 }
 
-struct State {
-    // Which layout to parse — set from the active pen's profile by `configure`;
-    // until then no report is parsed.
-    layout: Option<PenReportLayout>,
+/// The decode state of one digitizer.
+struct DigitizerState {
+    id: TabletId,
+    layout: PenReportLayout,
     button0: bool,
     button1: bool,
     tip: bool,
@@ -67,16 +69,33 @@ struct State {
     moved_y: i32,
     /// The pen's latest position, mapped to the desktop. It is taken from the
     /// raw report, not from the OS pointer events, because the menu must open at
-    /// the pen even while the pen hovers over another application.
+    /// the pen even while the pen hovers over another application. `None` while
+    /// the output this digitizer is bound to is not present.
     last_pen_point: Option<Point>,
 }
 
-impl State {
-    fn reset_input(&mut self, events: &mut Vec<Event>) {
+impl DigitizerState {
+    /// A fresh state: nothing pressed, nothing seen.
+    fn new(id: TabletId, layout: PenReportLayout) -> Self {
+        Self {
+            id,
+            layout,
+            button0: false,
+            button1: false,
+            tip: false,
+            moved_x: i32::MIN,
+            moved_y: i32::MIN,
+            last_pen_point: None,
+        }
+    }
+
+    /// Releases whatever this digitizer holds: buttons up, tip up, out of range.
+    fn release(&mut self, events: &mut Vec<Event>) {
         self.release_buttons(events);
         self.tip = false;
         self.moved_x = i32::MIN;
         self.moved_y = i32::MIN;
+        events.push(Event::InRange(self.id, false));
     }
 
     fn release_buttons(&mut self, events: &mut Vec<Event>) {
@@ -91,12 +110,17 @@ impl State {
         }
     }
 
-    fn update_pen_point(&mut self, x: i32, y: i32, events: &mut Vec<Event>) {
+    /// False when `map` ignored the point (the digitizer's input is ignored); a
+    /// (0, 0) report carries no position and leaves the state as it is.
+    fn update_pen_point(&mut self, x: i32, y: i32, map: &dyn Fn(i32, i32) -> Option<Point>, events: &mut Vec<Event>) -> bool {
         if x == 0 && y == 0 {
-            return;
+            return true;
         }
-        let Some(layout) = &self.layout else { return };
-        let point = pen_screen_mapper::map(x, y, layout.max_x, layout.max_y);
+        let Some(point) = map(x, y) else {
+            // The mapper ignores this digitizer's input (e.g. its output is not present).
+            self.last_pen_point = None;
+            return false;
+        };
         self.last_pen_point = Some(point);
         // Only report meaningful movement, so the radial highlight updates
         // smoothly without flooding the UI thread on every jittery report.
@@ -107,6 +131,7 @@ impl State {
             self.moved_y = point.y;
             events.push(Event::PenMoved(point));
         }
+        true
     }
 
     fn update_tip(&mut self, down: bool, events: &mut Vec<Event>) {
@@ -149,9 +174,10 @@ impl State {
         }
     }
 
-    /// Decodes one report (the loop body of the original's WndProc).
-    fn process_report(&mut self, report: &[u8], events: &mut Vec<Event>) {
-        let Some(layout) = self.layout else { return };
+    /// Decodes one report (the loop body of the original's WndProc). `map` turns a
+    /// raw coordinate into a desktop point, `None` when the input is to be ignored.
+    fn process_report(&mut self, report: &[u8], map: &dyn Fn(i32, i32) -> Option<Point>, events: &mut Vec<Event>) {
+        let layout = self.layout;
         // Layout offsets count from the report id byte (Raw Input's framing). hidraw
         // delivers that byte only for devices that number their reports; a layout with
         // report id 0 describes an unnumbered device, whose data starts at byte 0.
@@ -169,41 +195,124 @@ impl State {
                 Some(offset) if byte(offset + 1).is_some() => word(offset),
                 _ => 0,
             };
-            self.update_pen_point(x, y, events);
-            events.push(Event::PenData(PenData {
-                x,
-                y,
-                pressure,
-                max_pressure: layout.max_pressure,
-            }));
-            events.push(Event::PenChanged(PenSample {
-                x,
-                y,
-                pressure,
-                tip: bits & layout.tip_mask != 0,
-                barrel: bits & layout.button1_mask != 0,
-                eraser: false,
-                barrel2: false,
-                invert: false,
-                in_range: bits & layout.in_range_mask != 0,
-                tilt_x: 0,
-                tilt_y: 0,
-                scan_time: 0,
-            }));
+            if self.update_pen_point(x, y, map, events) {
+                events.push(Event::PenData(PenData {
+                    x,
+                    y,
+                    pressure,
+                    max_pressure: layout.max_pressure,
+                }));
+                events.push(Event::InRange(self.id, bits & layout.in_range_mask != 0));
+            } else {
+                // An ignored digitizer does not hold the pen in range and shows no live data.
+                events.push(Event::InRange(self.id, false));
+            }
         }
         self.update_buttons(bits & layout.button0_mask != 0, bits & layout.button1_mask != 0, events);
         self.update_tip(bits & layout.tip_mask != 0, events);
     }
 }
 
+fn lock(state: &Mutex<DigitizerState>) -> MutexGuard<'_, DigitizerState> {
+    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Updates the set of digitizers that see the pen; true when it goes from
+/// non-empty to empty (the pen left range of every digitizer).
+fn range_left(set: &mut HashSet<TabletId>, id: TabletId, on: bool) -> bool {
+    if on {
+        set.insert(id);
+        false
+    } else {
+        set.remove(&id) && set.is_empty()
+    }
+}
+
+/// Every reading node's state: its digitizer's keyword and whether it could be opened.
+type NodeStatus = HashMap<PathBuf, (String, bool)>;
+
+/// The keywords of the digitizers with a node that could not be read, sorted and
+/// without repeats; `None` when every node reads or none is known.
+fn failed_keywords(status: &NodeStatus) -> Option<Result<(), Vec<String>>> {
+    if status.is_empty() {
+        return None;
+    }
+    let mut failed: Vec<String> =
+        status.values().filter(|(_, ok)| !ok).map(|(keyword, _)| keyword.clone()).collect();
+    failed.sort();
+    failed.dedup();
+    Some(if failed.is_empty() { Ok(()) } else { Err(failed) })
+}
+
+/// Decides, when one pen is seen by several digitizers, whose input counts. Set only on machines with 2+ digitizers.
+pub trait DigitizerArbiter: Send {
+    /// One report of `id` was decoded; `in_range` is its in-range state if the report carried one.
+    /// Returns whether this report's presses, taps, moves and live data pass.
+    fn admit(&mut self, id: TabletId, in_range: Option<bool>) -> bool;
+    /// `id` stopped (removed, died or reconfigured): it no longer owns anything.
+    fn forget(&mut self, id: TabletId);
+}
+
+/// Drops what a rejected report would press, tap, move or show; releases and
+/// range changes pass, so nothing stays held.
+fn filter_rejected(events: &mut Vec<Event>) {
+    events.retain(|event| {
+        !matches!(event, Event::PenMoved(_) | Event::PenData(_) | Event::PenTapped(_) | Event::SideButton(_, true, _))
+    });
+}
+
 struct Shared {
     handlers: Handlers,
-    state: Mutex<State>,
+    /// The digitizers that currently see the pen.
+    in_range: Mutex<HashSet<TabletId>>,
+    /// Per hidraw node: the digitizer's keyword and whether the node reads.
+    status: Mutex<NodeStatus>,
+    /// Set only when several digitizers see the pen; `None` passes every event.
+    arbiter: Mutex<Option<Box<dyn DigitizerArbiter>>>,
 }
 
 impl Shared {
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// Records the state of one node (`None` removes it) and, when that changed
+    /// anything, reports the status of all of them: OK only when every node reads.
+    fn set_node_status(&self, node: &Path, keyword: &str, ok: Option<bool>) {
+        let aggregate = {
+            let mut status = self.status.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let changed = match ok {
+                Some(ok) => status.insert(node.to_path_buf(), (keyword.to_owned(), ok)) != Some((keyword.to_owned(), ok)),
+                None => status.remove(node).is_some(),
+            };
+            if !changed {
+                return;
+            }
+            failed_keywords(&status)
+        };
+        match aggregate {
+            Some(Ok(())) => (self.handlers.status_changed)(t("ButtonsRawInput")),
+            Some(Err(failed)) => {
+                (self.handlers.status_changed)(format!("{} ({})", t("ButtonsRegisterFailed"), failed.join(", ")));
+            }
+            None => {}
+        }
+    }
+
+    /// Lets the arbiter, if one is set, drop the events of a report of `id` it rejects.
+    fn arbitrate(&self, id: TabletId, events: &mut Vec<Event>) {
+        let mut arbiter = self.arbiter.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(arbiter) = arbiter.as_mut() else { return };
+        let in_range = events.iter().rev().find_map(|event| match event {
+            Event::InRange(event_id, on) if *event_id == id => Some(*on),
+            _ => None,
+        });
+        if !arbiter.admit(id, in_range) {
+            filter_rejected(events);
+        }
+    }
+
+    /// Tells the arbiter, if one is set, that `id` stopped.
+    fn forget(&self, id: TabletId) {
+        if let Some(arbiter) = self.arbiter.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
+            arbiter.forget(id);
+        }
     }
 
     fn dispatch(&self, events: &mut Vec<Event>) {
@@ -212,95 +321,45 @@ impl Shared {
             match event {
                 Event::PenMoved(point) => (handlers.pen_moved)(point),
                 Event::PenData(data) => (handlers.pen_data_changed)(data),
-                Event::PenChanged(sample) => (handlers.pen_changed)(sample),
+                Event::InRange(id, on) => {
+                    let left = {
+                        let mut set = self.in_range.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        range_left(&mut set, id, on)
+                    };
+                    if left {
+                        (handlers.pen_left_range)();
+                    }
+                }
                 Event::SideButton(index, down, point) => (handlers.side_button_changed)(index, down, point),
                 Event::PenTapped(point) => (handlers.pen_tapped)(point),
             }
         }
     }
-
-    fn release_buttons(&self) {
-        let mut events = Vec::new();
-        self.state().release_buttons(&mut events);
-        self.dispatch(&mut events);
-    }
 }
 
-/// The running reader threads of one `configure` call. Dropping the write end
-/// of the stop pipe wakes every thread's `poll`; the threads are then joined.
-struct Running {
-    nodes: Vec<PathBuf>,
-    layout: PenReportLayout,
+/// The running reader threads of one digitizer. Dropping the write end of the
+/// stop pipe wakes every thread's `poll`; the threads are then joined.
+struct Digitizer {
+    binding: PenInputBinding,
+    state: Arc<Mutex<DigitizerState>>,
     stop: Option<PipeWriter>,
     threads: Vec<JoinHandle<()>>,
 }
 
-impl Running {
-    fn stop(mut self) {
-        drop(self.stop.take());
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
-        }
-    }
-}
-
-pub struct RawButtonReader {
-    shared: Arc<Shared>,
-    running: Mutex<Option<Running>>,
-}
-
-impl RawButtonReader {
-    pub fn new(handlers: Handlers) -> Self {
-        let state = State {
-            layout: None,
-            button0: false,
-            button1: false,
-            tip: false,
-            moved_x: i32::MIN,
-            moved_y: i32::MIN,
-            last_pen_point: None,
-        };
-        Self {
-            shared: Arc::new(Shared { handlers, state: Mutex::new(state) }),
-            running: Mutex::new(None),
-        }
-    }
-
-    /// Binds the reader to the active pen: which hidraw nodes to read and the
-    /// layout to parse them by. Stops the previous reader threads, resets the
-    /// button/tip/movement state, starts one thread per node. Safe to call at
-    /// any time (e.g. on hotplug).
-    pub fn configure(&self, nodes: Vec<PathBuf>, layout: PenReportLayout) {
-        let mut running = self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Nothing to do when the same nodes are already being read by the same layout:
-        // a hot-plug of some other HID device must not restart the pen's readers (and
-        // lose the state of a pen that is touching the screen).
-        let unchanged = running.as_ref().is_some_and(|current| {
-            current.nodes == nodes && current.layout == layout && current.threads.iter().all(|thread| !thread.is_finished())
-        });
-        if unchanged {
-            return;
-        }
-        if let Some(previous) = running.take() {
-            previous.stop();
-        }
-        let mut events = Vec::new();
-        {
-            let mut state = self.shared.state();
-            state.layout = Some(layout);
-            state.reset_input(&mut events);
-        }
-        self.shared.dispatch(&mut events);
+impl Digitizer {
+    /// Starts one reader thread per node of `binding`, on a fresh state.
+    fn start(shared: &Arc<Shared>, binding: PenInputBinding) -> Option<Self> {
         let (stop_reader, stop_writer) = match std::io::pipe() {
             Ok(pair) => pair,
             Err(err) => {
                 log::write_err("RAW-PEN", "Could not create the stop pipe", &err);
-                (self.shared.handlers.status_changed)(t("ButtonsRegisterFailed"));
-                return;
+                (shared.handlers.status_changed)(t("ButtonsRegisterFailed"));
+                return None;
             }
         };
+        let state = Arc::new(Mutex::new(DigitizerState::new(binding.id, binding.layout)));
         let mut threads = Vec::new();
-        for node in &nodes {
+        for node in &binding.nodes {
             let node = node.clone();
             let stop = match stop_reader.try_clone() {
                 Ok(stop) => stop,
@@ -309,23 +368,111 @@ impl RawButtonReader {
                     continue;
                 }
             };
-            let shared = Arc::clone(&self.shared);
-            threads.push(std::thread::spawn(move || read_node(&shared, &node, stop)));
+            let shared = Arc::clone(shared);
+            let state = Arc::clone(&state);
+            let keyword = binding.device_keyword.clone();
+            threads.push(std::thread::spawn(move || read_node(&shared, &state, &node, &keyword, stop)));
         }
-        *running = Some(Running { nodes, layout, stop: Some(stop_writer), threads });
+        let Some(threads) = any_started(threads) else {
+            log::write("RAW-PEN", &format!("no hidraw node of {} could be read", binding.device_keyword));
+            return None;
+        };
+        Some(Self { binding, state, stop: Some(stop_writer), threads })
     }
 
-    /// The pen's latest position on the desktop.
-    pub fn last_pen_point(&self) -> Option<Point> {
-        self.shared.state().last_pen_point
+    fn is_alive(&self) -> bool {
+        self.threads.iter().all(|thread| !thread.is_finished())
+    }
+
+    /// Stops the threads, then releases what this digitizer held.
+    fn stop(mut self, shared: &Shared) {
+        drop(self.stop.take());
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        // A node that could not be opened keeps its failed entry until its digitizer stops.
+        for node in &self.binding.nodes {
+            shared.set_node_status(node, &self.binding.device_keyword, None);
+        }
+        let mut events = Vec::new();
+        lock(&self.state).release(&mut events);
+        shared.dispatch(&mut events);
+        shared.forget(self.binding.id);
+    }
+}
+
+/// The reader threads of a digitizer, or `None` when not one was started.
+fn any_started<T>(threads: Vec<T>) -> Option<Vec<T>> {
+    if threads.is_empty() { None } else { Some(threads) }
+}
+
+/// Which running digitizers to stop (indexes into `current`) and which wanted
+/// bindings to start (indexes into `wanted`). A running digitizer is kept only
+/// when it is alive and its binding is wanted unchanged.
+fn reconcile(current: &[(&PenInputBinding, bool)], wanted: &[PenInputBinding]) -> (Vec<usize>, Vec<usize>) {
+    let keep = |&(binding, alive): &(&PenInputBinding, bool)| alive && wanted.contains(binding);
+    let stop = (0..current.len()).filter(|&i| !keep(&current[i])).collect();
+    let start = (0..wanted.len())
+        .filter(|&j| !current.iter().any(|entry| keep(entry) && *entry.0 == wanted[j]))
+        .collect();
+    (stop, start)
+}
+
+pub struct RawButtonReader {
+    shared: Arc<Shared>,
+    running: Mutex<Vec<Digitizer>>,
+}
+
+impl RawButtonReader {
+    pub fn new(handlers: Handlers) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                handlers,
+                in_range: Mutex::new(HashSet::new()),
+                status: Mutex::new(HashMap::new()),
+                arbiter: Mutex::new(None),
+            }),
+            running: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Sets (or with `None` removes) the arbiter that decides which digitizer's
+    /// input counts when several see the pen. Without one every event passes.
+    pub fn set_arbiter(&self, arbiter: Option<Box<dyn DigitizerArbiter>>) {
+        *self.shared.arbiter.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = arbiter;
+    }
+
+    /// Binds the reader to the given digitizers. A digitizer that is unchanged
+    /// and still alive keeps running (a hot-plug of some other HID device must
+    /// not lose the state of a pen that is touching the screen); a removed,
+    /// changed or dead one is stopped and released; a new one starts on a fresh
+    /// state. An empty list stops everything. Safe to call at any time (e.g. on
+    /// hotplug).
+    pub fn configure(&self, bindings: Vec<PenInputBinding>) {
+        let mut running = self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (stop, start) = {
+            let current: Vec<(&PenInputBinding, bool)> =
+                running.iter().map(|digitizer| (&digitizer.binding, digitizer.is_alive())).collect();
+            reconcile(&current, &bindings)
+        };
+        for index in stop.into_iter().rev() {
+            running.remove(index).stop(&self.shared);
+        }
+        for (index, binding) in bindings.into_iter().enumerate() {
+            if start.contains(&index) {
+                if let Some(digitizer) = Digitizer::start(&self.shared, binding) {
+                    running.push(digitizer);
+                }
+            }
+        }
     }
 }
 
 impl Drop for RawButtonReader {
     fn drop(&mut self) {
         let running = self.running.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(running) = running.take() {
-            running.stop();
+        for digitizer in running.drain(..) {
+            digitizer.stop(&self.shared);
         }
     }
 }
@@ -358,19 +505,19 @@ pub(crate) fn poll_with_stop(fd: RawFd, stop: RawFd) -> io::Result<PollResult> {
     }
 }
 
-/// One reader thread: opens the node read-only and feeds every report to the
-/// shared state machine until stopped or the device goes away.
-fn read_node(shared: &Shared, node: &PathBuf, stop: PipeReader) {
+/// One reader thread: opens the node read-only and feeds every report to its
+/// digitizer's state machine until stopped or the device goes away.
+fn read_node(shared: &Shared, state: &Mutex<DigitizerState>, node: &Path, keyword: &str, stop: PipeReader) {
     let mut file = match File::open(node) {
         Ok(file) => file,
         Err(err) => {
             log::write("RAW-PEN", &format!("Could not open hidraw node {}: {err}", node.display()));
-            (shared.handlers.status_changed)(t("ButtonsRegisterFailed"));
+            shared.set_node_status(node, keyword, Some(false));
             return;
         }
     };
-    log::write("RAW-PEN", &format!("Reading hidraw node {}", node.display()));
-    (shared.handlers.status_changed)(t("ButtonsRawInput"));
+    log::write("RAW-PEN", &format!("Reading hidraw node {} ({keyword})", node.display()));
+    shared.set_node_status(node, keyword, Some(true));
 
     let mut buffer = [0u8; 4096];
     let mut events = Vec::new();
@@ -383,6 +530,7 @@ fn read_node(shared: &Shared, node: &PathBuf, stop: PipeReader) {
             }
         };
         if polled.stopped {
+            shared.set_node_status(node, keyword, None);
             return;
         }
         if polled.revents & libc::POLLIN == 0 {
@@ -397,7 +545,14 @@ fn read_node(shared: &Shared, node: &PathBuf, stop: PipeReader) {
             }
             Ok(length) => {
                 // One read() returns exactly one report.
-                shared.state().process_report(&buffer[..length], &mut events);
+                let id = {
+                    let mut state = lock(state);
+                    let (id, layout) = (state.id, state.layout);
+                    let map = |x: i32, y: i32| pen_screen_mapper::map(id, x, y, layout.max_x, layout.max_y);
+                    state.process_report(&buffer[..length], &map, &mut events);
+                    id
+                };
+                shared.arbitrate(id, &mut events);
                 shared.dispatch(&mut events);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
@@ -407,5 +562,157 @@ fn read_node(shared: &Shared, node: &PathBuf, stop: PipeReader) {
             }
         }
     }
-    shared.release_buttons();
+    shared.set_node_status(node, keyword, None);
+    let id = {
+        let mut state = lock(state);
+        state.release(&mut events);
+        state.id
+    };
+    shared.dispatch(&mut events);
+    shared.forget(id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sky_feather_base::pens::{PenCapabilities, PenProfileSource};
+    use std::path::PathBuf;
+
+    const A: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4063 };
+    const B: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4068 };
+
+    fn layout(max_y: f64) -> PenReportLayout {
+        PenReportLayout {
+            report_id: 7,
+            status_byte_offset: 1,
+            button0_mask: 0x02,
+            button1_mask: 0x04,
+            tip_mask: 0x01,
+            x_offset: 2,
+            y_offset: 4,
+            max_x: 20000.0,
+            max_y,
+            pressure_offset: None,
+            max_pressure: 0,
+            in_range_mask: 0x20,
+        }
+    }
+
+    fn binding(product_id: i32, node: &str, max_y: f64) -> PenInputBinding {
+        PenInputBinding {
+            device_keyword: format!("kw{product_id}"),
+            id: TabletId { vendor_id: 0x04F3, product_id },
+            capabilities: PenCapabilities::new("pen", 2, 0, 0, 0, PenProfileSource::Builtin),
+            layout: layout(max_y),
+            nodes: vec![PathBuf::from(node)],
+        }
+    }
+
+    #[test]
+    fn reconcile_keeps_live_unchanged_and_restarts_dead_or_changed() {
+        let live = binding(1, "/dev/hidraw0", 100.0);
+        let dead = binding(2, "/dev/hidraw1", 100.0);
+        let changed_old = binding(3, "/dev/hidraw2", 100.0);
+        let changed_new = binding(3, "/dev/hidraw2", 200.0);
+        let removed = binding(4, "/dev/hidraw3", 100.0);
+        let added = binding(5, "/dev/hidraw4", 100.0);
+        let current = [(&live, true), (&dead, false), (&changed_old, true), (&removed, true)];
+        let wanted = vec![live.clone(), dead.clone(), changed_new, added];
+        let (stop, start) = reconcile(&current, &wanted);
+        assert_eq!(stop, vec![1, 2, 3]);
+        assert_eq!(start, vec![1, 2, 3]);
+        let (stop, start) = reconcile(&current, &[]);
+        assert_eq!(stop, vec![0, 1, 2, 3]);
+        assert!(start.is_empty());
+    }
+
+    fn report(bits: u8) -> [u8; 6] {
+        [7, bits, 100, 0, 100, 0]
+    }
+
+    fn run(map: &dyn Fn(i32, i32) -> Option<Point>) -> Vec<Event> {
+        let mut state = DigitizerState::new(B, layout(6144.0));
+        let mut events = Vec::new();
+        // In range with the tip down, then the tip up with the lower button down.
+        state.process_report(&report(0x21), map, &mut events);
+        state.process_report(&report(0x22), map, &mut events);
+        events
+    }
+
+    #[test]
+    fn disabled_output_suppresses_press_tap_and_move() {
+        let events = run(&|_, _| None);
+        assert!(!events.iter().any(|e| matches!(e, Event::SideButton(_, true, _))));
+        assert!(!events.iter().any(|e| matches!(e, Event::PenTapped(_))));
+        assert!(!events.iter().any(|e| matches!(e, Event::PenMoved(_))));
+
+        let events = run(&|x, y| Some(Point::new(x, y)));
+        assert!(events.iter().any(|e| matches!(e, Event::SideButton(0, true, _))));
+        assert!(events.iter().any(|e| matches!(e, Event::PenTapped(_))));
+        assert!(events.iter().any(|e| matches!(e, Event::PenMoved(_))));
+    }
+
+    #[test]
+    fn ignored_digitizer_is_out_of_range_without_live_data() {
+        // Both reports have the in-range bit set.
+        let events = run(&|_, _| None);
+        assert!(!events.iter().any(|e| matches!(e, Event::PenData(_))));
+        assert!(!events.iter().any(|e| matches!(e, Event::InRange(_, true))));
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::InRange(id, false) if *id == B)).count(), 2);
+
+        let events = run(&|x, y| Some(Point::new(x, y)));
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::PenData(_))).count(), 2);
+        assert!(events.iter().any(|e| matches!(e, Event::InRange(id, true) if *id == B)));
+        assert!(!events.iter().any(|e| matches!(e, Event::InRange(_, false))));
+    }
+
+    #[test]
+    fn digitizer_without_a_reader_thread_is_not_created() {
+        assert_eq!(any_started(Vec::<u8>::new()), None);
+        assert_eq!(any_started(vec![1u8]), Some(vec![1u8]));
+    }
+
+    #[test]
+    fn status_is_ok_only_when_every_node_reads() {
+        let mut status = NodeStatus::new();
+        assert_eq!(failed_keywords(&status), None);
+        status.insert(PathBuf::from("/dev/hidraw0"), ("main".into(), true));
+        assert_eq!(failed_keywords(&status), Some(Ok(())));
+        status.insert(PathBuf::from("/dev/hidraw1"), ("lower".into(), false));
+        status.insert(PathBuf::from("/dev/hidraw2"), ("lower".into(), false));
+        status.insert(PathBuf::from("/dev/hidraw3"), ("alpha".into(), false));
+        assert_eq!(failed_keywords(&status), Some(Err(vec!["alpha".to_owned(), "lower".to_owned()])));
+        status.retain(|_, (_, ok)| *ok);
+        assert_eq!(failed_keywords(&status), Some(Ok(())));
+    }
+
+    #[test]
+    fn rejected_report_keeps_only_releases_and_range() {
+        let point = Point::new(1, 2);
+        let data = PenData { x: 1, y: 2, pressure: 3, max_pressure: 4 };
+        let mut events = vec![
+            Event::PenMoved(point),
+            Event::PenData(data),
+            Event::InRange(B, true),
+            Event::SideButton(0, true, point),
+            Event::SideButton(1, false, point),
+            Event::PenTapped(point),
+            Event::InRange(B, false),
+        ];
+        filter_rejected(&mut events);
+        assert_eq!(events.len(), 3);
+        assert!(matches!(events[0], Event::InRange(id, true) if id == B));
+        assert!(matches!(events[1], Event::SideButton(1, false, _)));
+        assert!(matches!(events[2], Event::InRange(id, false) if id == B));
+    }
+
+    #[test]
+    fn menu_closes_only_when_no_digitizer_sees_pen() {
+        let mut set = HashSet::new();
+        assert!(!range_left(&mut set, A, true));
+        assert!(!range_left(&mut set, B, true));
+        assert!(!range_left(&mut set, A, false));
+        assert!(range_left(&mut set, B, false));
+        assert!(!range_left(&mut set, B, false));
+    }
 }

@@ -5,8 +5,13 @@
 //! (`org.kde.KWin.InputDevice`, the property Plasma's "Drawing Tablet" page edits),
 //! so there is no second device, no grab and nothing to re-apply at login.
 //!
+//! The curve goes to the KWin tablet tool of every digitizer Sky Feather reads
+//! (`pen_screen_mapper::active_pens`) and is read from the first of them.
+//!
 //! The device node (`eventN`) is not stable, so it is resolved on every call.
 
+use crate::pen_screen_mapper;
+use sky_feather_base::pens::TabletId;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::mpsc::{self, Sender};
@@ -130,7 +135,7 @@ impl fmt::Display for PressureError {
 
 impl std::error::Error for PressureError {}
 
-/// What `choose_device` needs to know about one KWin input device.
+/// What `choose_devices` needs to know about one KWin input device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Candidate {
     path: String,
@@ -139,17 +144,31 @@ struct Candidate {
     product: u32,
 }
 
-/// The preferred pen if present, else the first tablet tool.
-fn choose_device(candidates: &[Candidate]) -> Option<&Candidate> {
+/// The tablet tools of the digitizers in `pens`, in KWin's order. When none of
+/// them is known to KWin: the preferred pen if present, else the first tablet tool.
+fn choose_devices<'a>(candidates: &'a [Candidate], pens: &[TabletId]) -> Vec<&'a Candidate> {
     let tools = || candidates.iter().filter(|c| c.tablet_tool);
-    tools().find(|c| c.vendor == PREFERRED_VENDOR && c.product == PREFERRED_PRODUCT).or_else(|| tools().next())
+    let is_pen = |c: &Candidate| {
+        pens.iter().any(|pen| {
+            u32::try_from(pen.vendor_id).is_ok_and(|v| v == c.vendor) && u32::try_from(pen.product_id).is_ok_and(|p| p == c.product)
+        })
+    };
+    let bound: Vec<&Candidate> = tools().filter(|c| is_pen(c)).collect();
+    if !bound.is_empty() {
+        return bound;
+    }
+    tools()
+        .find(|c| c.vendor == PREFERRED_VENDOR && c.product == PREFERRED_PRODUCT)
+        .or_else(|| tools().next())
+        .into_iter()
+        .collect()
 }
 
 fn bus<E: fmt::Display>(context: &str) -> impl FnOnce(E) -> PressureError + '_ {
     move |e| PressureError::Bus(format!("{context}: {e}"))
 }
 
-fn find_device(connection: &Connection) -> Result<String, PressureError> {
+fn find_devices(connection: &Connection) -> Result<Vec<String>, PressureError> {
     let names: Vec<String> = connection
         .call_method(Some(KWIN), ROOT, Some(PROPERTIES), "Get", &(MANAGER, "devicesSysNames"))
         .and_then(|reply| reply.body().deserialize::<OwnedValue>())
@@ -173,29 +192,66 @@ fn find_device(connection: &Connection) -> Result<String, PressureError> {
             path,
         });
     }
-    choose_device(&candidates).map(|c| c.path.clone()).ok_or(PressureError::NoDevice)
+    let paths: Vec<String> =
+        choose_devices(&candidates, &pen_screen_mapper::active_pens()).into_iter().map(|c| c.path.clone()).collect();
+    if paths.is_empty() {
+        return Err(PressureError::NoDevice);
+    }
+    Ok(paths)
 }
 
-/// The curve KWin applies to the pen now.
-pub fn read() -> Result<Curve, PressureError> {
-    let connection = Connection::session().map_err(bus("session bus"))?;
-    let path = find_device(&connection)?;
+fn read_curve(connection: &Connection, path: &str) -> Result<Curve, PressureError> {
     let text: String = connection
-        .call_method(Some(KWIN), path.as_str(), Some(PROPERTIES), "Get", &(DEVICE, PROPERTY))
+        .call_method(Some(KWIN), path, Some(PROPERTIES), "Get", &(DEVICE, PROPERTY))
         .and_then(|reply| reply.body().deserialize::<OwnedValue>())
         .map_err(bus(PROPERTY))
         .and_then(|value| String::try_from(value).map_err(bus(PROPERTY)))?;
     Curve::parse(&text)
 }
 
-/// Makes KWin apply `curve` to the pen; KWin saves it to `kcminputrc` itself.
+/// The curve KWin applies to the pen now, read from the first device. With several
+/// devices the others are read too, and a disagreement is logged (nothing is written).
+pub fn read() -> Result<Curve, PressureError> {
+    let connection = Connection::session().map_err(bus("session bus"))?;
+    let paths = find_devices(&connection)?;
+    let curve = read_curve(&connection, &paths[0])?;
+    if paths.len() > 1 {
+        let mut curves = vec![(paths[0].as_str(), Ok(curve))];
+        curves.extend(paths[1..].iter().map(|path| (path.as_str(), read_curve(&connection, path))));
+        let differs = curves.iter().any(|(_, other)| other.as_ref().is_ok_and(|other| !other.same_as(&curve)));
+        if differs {
+            let list: Vec<String> = curves
+                .iter()
+                .map(|(path, answer)| match answer {
+                    Ok(c) => format!("{path}={}", c.serialize()),
+                    Err(err) => format!("{path}=<{err}>"),
+                })
+                .collect();
+            sky_feather_base::log::write(SOURCE, &format!("tablet devices disagree: {}", list.join(", ")));
+        }
+    }
+    Ok(curve)
+}
+
+/// Makes KWin apply `curve` to every pen device; KWin saves it to `kcminputrc` itself.
+/// Every device is tried; the first error (if any) is returned after the rest were tried.
 pub fn write(curve: &Curve) -> Result<(), PressureError> {
     let connection = Connection::session().map_err(bus("session bus"))?;
-    let path = find_device(&connection)?;
-    connection
-        .call_method(Some(KWIN), path.as_str(), Some(PROPERTIES), "Set", &(DEVICE, PROPERTY, Value::from(curve.serialize())))
-        .map(|_| ())
-        .map_err(bus(PROPERTY))
+    let text = curve.serialize();
+    let mut first_error = None;
+    for path in find_devices(&connection)? {
+        let written = connection
+            .call_method(Some(KWIN), path.as_str(), Some(PROPERTIES), "Set", &(DEVICE, PROPERTY, Value::from(text.as_str())))
+            .map(|_| ())
+            .map_err(bus(PROPERTY));
+        match written {
+            Ok(()) => sky_feather_base::log::write(SOURCE, &format!("curve {text} written to {path}")),
+            Err(err) => {
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 const BUS: &str = "org.freedesktop.DBus";
@@ -371,18 +427,55 @@ mod tests {
         assert_eq!(Curve::of_preset(-1), Curve::LINEAR);
     }
 
+    fn tool(path: &str, tablet_tool: bool, vendor: u32, product: u32) -> Candidate {
+        Candidate { path: path.into(), tablet_tool, vendor, product }
+    }
+
+    fn paths(chosen: Vec<&Candidate>) -> Vec<&str> {
+        chosen.into_iter().map(|c| c.path.as_str()).collect()
+    }
+
+    const MAIN: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4063 };
+    const LOWER: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4068 };
+
     #[test]
-    fn device_choice_prefers_the_known_pen() {
-        let tool = |path: &str, tablet_tool, vendor, product| Candidate { path: path.into(), tablet_tool, vendor, product };
+    fn devices_of_two_bound_pens_both_chosen_in_kwin_order() {
+        let all = [
+            tool("/lower", true, 0x04F3, 0x4068),
+            tool("/other", true, PREFERRED_VENDOR, PREFERRED_PRODUCT),
+            tool("/main", true, 0x04F3, 0x4063),
+        ];
+        assert_eq!(paths(choose_devices(&all, &[MAIN, LOWER])), vec!["/lower", "/main"]);
+        assert_eq!(paths(choose_devices(&all, &[MAIN])), vec!["/main"]);
+    }
+
+    #[test]
+    fn without_pens_the_preferred_or_first_tool_is_chosen() {
         let all = [
             tool("/a", false, PREFERRED_VENDOR, PREFERRED_PRODUCT),
             tool("/b", true, 1, 2),
             tool("/c", true, PREFERRED_VENDOR, PREFERRED_PRODUCT),
         ];
-        assert_eq!(choose_device(&all).map(|c| c.path.as_str()), Some("/c"));
-        assert_eq!(choose_device(&all[..2]).map(|c| c.path.as_str()), Some("/b"));
-        assert_eq!(choose_device(&all[..1]), None);
-        assert_eq!(choose_device(&[]), None);
+        assert_eq!(paths(choose_devices(&all, &[])), vec!["/c"]);
+        assert_eq!(paths(choose_devices(&all[..2], &[])), vec!["/b"]);
+        assert!(choose_devices(&all[..1], &[]).is_empty());
+        assert!(choose_devices(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn pens_unknown_to_kwin_fall_back_to_the_preferred_or_first_tool() {
+        let all = [tool("/b", true, 1, 2), tool("/c", true, PREFERRED_VENDOR, PREFERRED_PRODUCT)];
+        assert_eq!(paths(choose_devices(&all, &[MAIN, LOWER])), vec!["/c"]);
+        assert_eq!(paths(choose_devices(&all[..1], &[MAIN])), vec!["/b"]);
+    }
+
+    #[test]
+    fn non_tablet_devices_are_never_chosen() {
+        let all = [tool("/kbd", false, 0x04F3, 0x4063), tool("/touch", false, PREFERRED_VENDOR, PREFERRED_PRODUCT)];
+        assert!(choose_devices(&all, &[MAIN]).is_empty());
+        assert!(choose_devices(&all, &[]).is_empty());
+        let mixed = [tool("/kbd", false, 0x04F3, 0x4063), tool("/pen", true, 0x04F3, 0x4063)];
+        assert_eq!(paths(choose_devices(&mixed, &[MAIN])), vec!["/pen"]);
     }
 
     #[test]

@@ -14,6 +14,7 @@
 //! own default (the built-in panel, else the first output).
 
 use crate::pen_screen_mapper::{self, TabletBinding};
+use sky_feather_base::pens::TabletId;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::File;
@@ -152,8 +153,7 @@ fn read_bindings(connection: &Connection) -> Result<Vec<TabletBinding>, String> 
         let id = |key: &str| value(key).and_then(|v| u32::try_from(v).ok()).and_then(|v| i32::try_from(v).ok());
         let (Some(vendor_id), Some(product_id)) = (id("vendor"), id("product")) else { continue };
         bindings.push(TabletBinding {
-            vendor_id,
-            product_id,
+            id: TabletId { vendor_id, product_id },
             output_name: value("outputName").and_then(|v| String::try_from(v).ok()).unwrap_or_default(),
             map_to_workspace: value("mapToWorkspace").and_then(|v| bool::try_from(v).ok()).unwrap_or(false),
             output_area: value("outputArea")

@@ -10,14 +10,18 @@
 //! - the compositor's per-device tablet settings (`kwin_tablet_binding`: the
 //!   output a tablet is bound to, "map to workspace", the output area);
 //!
-//! and the app names the active pen ([`set_active_pen`]). The mapping is
-//! recomputed whenever one of the three changes — the event-driven equivalent
-//! of `Invalidate()` on WM_DISPLAYCHANGE.
+//! and the app names the digitizers it reads ([`set_active_pens`]). Each one
+//! gets its own mapping, recomputed whenever one of the three changes — the
+//! event-driven equivalent of `Invalidate()` on WM_DISPLAYCHANGE.
 //!
-//! A pen without an explicit binding goes to the built-in panel (`eDP`, `LVDS`,
-//! `DSI`), else to the first output. With no output known at all [`map`] falls
-//! back to a plain stretch onto a 1920×1080 rectangle.
+//! A pen bound to an output that is not present (disabled) and a pen the
+//! compositor has not reported a binding for yet go to the built-in panel
+//! (`eDP`, `LVDS`, `DSI`), else to the first output — unless the [`Policy`] set
+//! with [`set_policy`] says to ignore such a pen: then [`map`] returns `None`
+//! for it. With no output known at all [`map`] falls back to a plain stretch
+//! onto a 1920×1080 rectangle.
 
+use sky_feather_base::pens::TabletId;
 use sky_feather_base::Point;
 use std::sync::Mutex;
 
@@ -70,8 +74,7 @@ impl Output {
 /// The compositor's settings for one tablet device.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TabletBinding {
-    pub vendor_id: i32,
-    pub product_id: i32,
+    pub id: TabletId,
     /// The output the tablet is bound to; empty = the compositor's default.
     pub output_name: String,
     /// The tablet covers the whole desktop instead of one output.
@@ -80,41 +83,66 @@ pub struct TabletBinding {
     pub output_area: (f64, f64, f64, f64),
 }
 
+/// What to do with a pen whose target is not known. `Default` (both false) sends
+/// both cases to the panel, the single-pen behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Policy {
+    /// A pen bound to an output that is not present is ignored instead of going to the panel.
+    pub ignore_missing_output: bool,
+    /// A pen without a compositor binding is ignored instead of going to the panel.
+    pub ignore_unbound: bool,
+}
+
+/// Where one digitizer's input goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PenTarget {
+    Output(PenMapping),
+    /// The pen's input is ignored (see [`Policy`]).
+    Disabled,
+}
+
 struct State {
     outputs: Vec<Output>,
     bindings: Vec<TabletBinding>,
-    active_pen: Option<(i32, i32)>,
-    resolved: Option<PenMapping>,
+    pens: Vec<TabletId>,
+    policy: Policy,
+    resolved: Vec<(TabletId, PenTarget)>,
 }
 
 const FALLBACK: PenMapping = PenMapping { left: 0, top: 0, width: 1920, height: 1080, orientation: 1 };
 
 static STATE: Mutex<State> =
-    Mutex::new(State { outputs: Vec::new(), bindings: Vec::new(), active_pen: None, resolved: None });
+    Mutex::new(State {
+        outputs: Vec::new(),
+        bindings: Vec::new(),
+        pens: Vec::new(),
+        policy: Policy { ignore_missing_output: false, ignore_unbound: false },
+        resolved: Vec::new(),
+    });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl State {
-    fn resolve(&self) -> Option<PenMapping> {
-        let binding = self
-            .active_pen
-            .and_then(|(vendor, product)| self.bindings.iter().find(|b| b.vendor_id == vendor && b.product_id == product));
-        let target = match binding {
-            Some(b) if b.map_to_workspace => self.workspace(),
-            Some(b) if !b.output_name.is_empty() => self
-                .outputs
-                .iter()
-                .find(|o| o.name.as_deref() == Some(b.output_name.as_str()))
-                .map(|o| o.mapping)
-                .or_else(|| self.default_output()),
-            _ => self.default_output(),
-        }?;
-        Some(match binding {
-            Some(b) => apply_area(target, b.output_area),
-            None => target,
-        })
+    fn resolve(&self, pen: TabletId) -> PenTarget {
+        let (Some(default), Some(workspace)) = (self.default_output(), self.workspace()) else {
+            // No output known at all.
+            return PenTarget::Output(FALLBACK);
+        };
+        match self.bindings.iter().find(|b| b.id == pen) {
+            Some(b) if b.map_to_workspace => PenTarget::Output(apply_area(workspace, b.output_area)),
+            Some(b) if !b.output_name.is_empty() => {
+                match self.outputs.iter().find(|o| o.name.as_deref() == Some(b.output_name.as_str())) {
+                    Some(o) => PenTarget::Output(apply_area(o.mapping, b.output_area)),
+                    None if self.policy.ignore_missing_output => PenTarget::Disabled,
+                    None => PenTarget::Output(apply_area(default, b.output_area)),
+                }
+            }
+            Some(b) => PenTarget::Output(apply_area(default, b.output_area)),
+            None if self.policy.ignore_unbound => PenTarget::Disabled,
+            None => PenTarget::Output(default),
+        }
     }
 
     fn default_output(&self) -> Option<PenMapping> {
@@ -136,16 +164,23 @@ impl State {
     }
 
     fn refresh(&mut self) {
-        let resolved = self.resolve();
-        if resolved != self.resolved {
-            if let Some(m) = resolved {
-                sky_feather_base::log::write(
-                    "PEN-MAP",
-                    &format!("output=({},{} {}x{}) orientation={}", m.left, m.top, m.width, m.height, m.orientation),
-                );
+        let resolved: Vec<(TabletId, PenTarget)> = self.pens.iter().map(|&id| (id, self.resolve(id))).collect();
+        for &(id, target) in &resolved {
+            if self.resolved.iter().any(|&(p, t)| p == id && t == target) {
+                continue;
             }
-            self.resolved = resolved;
+            let line = match target {
+                PenTarget::Output(m) => {
+                    format!("{id} output=({},{} {}x{}) orientation={}", m.left, m.top, m.width, m.height, m.orientation)
+                }
+                PenTarget::Disabled => match self.bindings.iter().find(|b| b.id == id) {
+                    Some(b) => format!("{id} bound output {} is not present; its pen input is ignored", b.output_name),
+                    None => format!("{id} has no compositor binding yet; its pen input is ignored"),
+                },
+            };
+            sky_feather_base::log::write("PEN-MAP", &line);
         }
+        self.resolved = resolved;
     }
 }
 
@@ -179,20 +214,34 @@ pub fn set_tablet_bindings(bindings: Vec<TabletBinding>) {
     state.refresh();
 }
 
-/// Called by the app with the HID ids of the pen the reader is bound to.
-pub fn set_active_pen(vendor_id: i32, product_id: i32) {
+/// Called by the app with the HID ids of every digitizer the reader is bound to.
+pub fn set_active_pens(pens: Vec<TabletId>) {
     let mut state = state();
-    state.active_pen = Some((vendor_id, product_id));
+    state.pens = pens;
     state.refresh();
 }
 
-/// The mapping in force right now (the resolved one, else the fallback).
-pub fn current() -> PenMapping {
-    state().resolved.unwrap_or(FALLBACK)
+/// Called with the mapping policy for pens whose target is not known.
+pub fn set_policy(policy: Policy) {
+    let mut state = state();
+    state.policy = policy;
+    state.refresh();
 }
 
-pub fn map(x: i32, y: i32, max_x: f64, max_y: f64) -> Point {
-    current().to_screen(x, y, max_x, max_y)
+/// The HID ids of every digitizer Sky Feather reads, as the app last set them.
+pub fn active_pens() -> Vec<TabletId> {
+    state().pens.clone()
+}
+
+/// `pen`'s raw coordinate on the desktop, or `None` when its input is ignored
+/// (see [`Policy`]).
+pub fn map(pen: TabletId, x: i32, y: i32, max_x: f64, max_y: f64) -> Option<Point> {
+    let state = state();
+    let target = state.resolved.iter().find(|&&(p, _)| p == pen).map(|&(_, t)| t).unwrap_or_else(|| state.resolve(pen));
+    match target {
+        PenTarget::Output(m) => Some(m.to_screen(x, y, max_x, max_y)),
+        PenTarget::Disabled => None,
+    }
 }
 
 #[cfg(test)]
@@ -203,37 +252,101 @@ mod tests {
         Output { name: Some(name.into()), mapping: PenMapping { left, top, width, height, orientation: 1 } }
     }
 
+    const PEN: TabletId = TabletId { vendor_id: 1267, product_id: 16939 };
+    const MAIN: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4063 };
+    const LOWER: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4068 };
+
     fn state(bindings: Vec<TabletBinding>) -> State {
         State {
             outputs: vec![output("DP-1", 0, 0, 1920, 1080), output("eDP-1", 443, 1080, 2057, 1286)],
             bindings,
-            active_pen: Some((1267, 16939)),
-            resolved: None,
+            pens: vec![PEN],
+            policy: Policy::default(),
+            resolved: Vec::new(),
         }
     }
 
+    const IGNORE_BOTH: Policy = Policy { ignore_missing_output: true, ignore_unbound: true };
+
+    fn with_policy(mut s: State, policy: Policy) -> State {
+        s.policy = policy;
+        s
+    }
+
     fn binding(output_name: &str, map_to_workspace: bool, output_area: (f64, f64, f64, f64)) -> TabletBinding {
-        TabletBinding { vendor_id: 1267, product_id: 16939, output_name: output_name.into(), map_to_workspace, output_area }
+        TabletBinding { id: PEN, output_name: output_name.into(), map_to_workspace, output_area }
+    }
+
+    fn bound(id: TabletId, output_name: &str) -> TabletBinding {
+        TabletBinding { id, output_name: output_name.into(), map_to_workspace: false, output_area: (0.0, 0.0, 1.0, 1.0) }
+    }
+
+    fn mapping(target: PenTarget) -> PenMapping {
+        match target {
+            PenTarget::Output(m) => m,
+            PenTarget::Disabled => panic!("expected an output, got Disabled"),
+        }
     }
 
     #[test]
     fn unbound_pen_goes_to_the_panel() {
-        let m = state(vec![binding("", false, (0.0, 0.0, 1.0, 1.0))]).resolve().unwrap();
+        let m = mapping(state(vec![binding("", false, (0.0, 0.0, 1.0, 1.0))]).resolve(PEN));
         assert_eq!((m.left, m.top, m.width, m.height), (443, 1080, 2057, 1286));
-        assert_eq!(state(Vec::new()).resolve().unwrap().left, 443);
+        assert_eq!(mapping(state(Vec::new()).resolve(PEN)).left, 443);
     }
 
     #[test]
-    fn bound_output_wins_and_unknown_name_falls_back() {
-        assert_eq!(state(vec![binding("DP-1", false, (0.0, 0.0, 1.0, 1.0))]).resolve().unwrap().top, 0);
-        assert_eq!(state(vec![binding("HDMI-9", false, (0.0, 0.0, 1.0, 1.0))]).resolve().unwrap().top, 1080);
+    fn bound_output_wins_and_absent_output_disables() {
+        assert_eq!(mapping(state(vec![binding("DP-1", false, (0.0, 0.0, 1.0, 1.0))]).resolve(PEN)).top, 0);
+        let missing = with_policy(state(vec![binding("HDMI-9", false, (0.0, 0.0, 1.0, 1.0))]), Policy { ignore_missing_output: true, ignore_unbound: false });
+        assert_eq!(missing.resolve(PEN), PenTarget::Disabled);
+    }
+
+    #[test]
+    fn default_policy_sends_missing_output_and_unbound_pen_to_the_panel() {
+        // HEAD's single-pen behaviour: nothing is ignored.
+        let m = mapping(state(vec![binding("HDMI-9", false, (0.0, 0.0, 1.0, 1.0))]).resolve(PEN));
+        assert_eq!((m.left, m.top, m.width, m.height), (443, 1080, 2057, 1286));
+        let m = mapping(state(vec![binding("HDMI-9", false, (0.5, 0.0, 0.5, 0.5))]).resolve(PEN));
+        assert_eq!((m.left, m.top), (443 + 1029, 1080));
+        let m = mapping(state(Vec::new()).resolve(PEN));
+        assert_eq!((m.left, m.top, m.width, m.height), (443, 1080, 2057, 1286));
+    }
+
+    #[test]
+    fn ignoring_policy_disables_missing_output_and_unbound_pen() {
+        let missing = with_policy(state(vec![binding("HDMI-9", false, (0.0, 0.0, 1.0, 1.0))]), IGNORE_BOTH);
+        assert_eq!(missing.resolve(PEN), PenTarget::Disabled);
+        assert_eq!(with_policy(state(Vec::new()), IGNORE_BOTH).resolve(PEN), PenTarget::Disabled);
+        // A present binding is not affected by the policy.
+        let bound = with_policy(state(vec![binding("DP-1", false, (0.0, 0.0, 1.0, 1.0))]), IGNORE_BOTH);
+        assert_eq!(mapping(bound.resolve(PEN)).top, 0);
     }
 
     #[test]
     fn workspace_and_area() {
-        let m = state(vec![binding("", true, (0.0, 0.0, 1.0, 1.0))]).resolve().unwrap();
+        let m = mapping(state(vec![binding("", true, (0.0, 0.0, 1.0, 1.0))]).resolve(PEN));
         assert_eq!((m.left, m.top, m.width, m.height), (0, 0, 2500, 2366));
-        let m = state(vec![binding("DP-1", false, (0.5, 0.0, 0.5, 0.5))]).resolve().unwrap();
+        let m = mapping(state(vec![binding("DP-1", false, (0.5, 0.0, 0.5, 0.5))]).resolve(PEN));
         assert_eq!((m.left, m.top, m.width, m.height), (960, 0, 960, 540));
+    }
+
+    #[test]
+    fn two_pens_map_to_their_own_outputs() {
+        let s = state(vec![bound(MAIN, "eDP-1"), bound(LOWER, "DP-1")]);
+        assert_eq!(mapping(s.resolve(MAIN)).top, 1080);
+        assert_eq!(mapping(s.resolve(LOWER)).top, 0);
+    }
+
+    #[test]
+    fn pen_on_disabled_output_is_ignored_and_returns_on_enable() {
+        // `resolve`, not `refresh`: `refresh` writes PEN-MAP lines into the app's real log.
+        let mut s = with_policy(state(vec![bound(MAIN, "eDP-1"), bound(LOWER, "DP-1")]), IGNORE_BOTH);
+        s.outputs = vec![output("eDP-1", 443, 1080, 2057, 1286)];
+        assert_eq!(s.resolve(LOWER), PenTarget::Disabled);
+        assert_eq!(mapping(s.resolve(MAIN)).top, 1080);
+        s.outputs = vec![output("DP-1", 0, 0, 1920, 1080), output("eDP-1", 443, 1080, 2057, 1286)];
+        assert_eq!(mapping(s.resolve(LOWER)).top, 0);
+        assert_eq!(mapping(s.resolve(MAIN)).top, 1080);
     }
 }

@@ -18,7 +18,6 @@ mod updates;
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -27,7 +26,7 @@ use i_slint_backend_winit::{EventResult, WinitWindowAccessor};
 use i_slint_backend_winit::winit::window::ResizeDirection;
 use slint::{CloseRequestResponse, Color, ComponentHandle, SharedString, TimerMode};
 use sky_feather_base::localization::{self, t};
-use sky_feather_base::{ActionKind, Config, PenSample, Point, log};
+use sky_feather_base::{ActionKind, Config, Point, log};
 use sky_feather_input::action_executor;
 use sky_feather_input::auto_start_manager;
 use sky_feather_input::button_gesture::{ButtonGestures, ButtonInput, Gesture, GestureEvent};
@@ -162,12 +161,14 @@ pub struct MainWindowLogic {
     /// `hovered + 1`; emptied when the bindings change.
     radial_editor_images: RefCell<Vec<Option<slint::Image>>>,
     /// The last capabilities line written to the log.
-    logged_capabilities: RefCell<String>,
+    logged_capabilities: RefCell<Vec<String>>,
     /// Writes the pressure curve to KWin (its owner) off the UI thread.
     pressure_writer: CurveWriter,
     /// Counts the user's pressure edits, so a KWin read that started before an edit
     /// cannot overwrite what the edit set (see `apply_kwin_pressure`).
     pressure_edits: Cell<u32>,
+    /// The digitizer topology the reader's arbiter was last set for; `None` before the first rescan.
+    pen_topology: Cell<Option<sky_feather_multipen::Topology>>,
 }
 
 impl MainWindowLogic {
@@ -238,12 +239,13 @@ impl MainWindowLogic {
             loaded: Cell::new(false),
             radial_hovered: Cell::new(-1),
             radial_editor_images: RefCell::new(Vec::new()),
-            logged_capabilities: RefCell::new(String::new()),
+            logged_capabilities: RefCell::new(Vec::new()),
             pressure_writer: CurveWriter::start(|err| {
                 let text = format!("{}{err}", t("PressureWriteFailed"));
                 post(move |logic| logic.set_device_status(text));
             }),
             pressure_edits: Cell::new(0),
+            pen_topology: Cell::new(None),
         });
         LOGIC.with(|cell| *cell.borrow_mut() = Rc::downgrade(&logic));
         logic.wire();
@@ -283,7 +285,6 @@ impl MainWindowLogic {
     /// The handlers of the original's `RawButtonReader` events. They run on the reader
     /// threads: nothing here touches a UI object except through `upgrade_in_event_loop`.
     fn reader_handlers(window: &MainWindow, config: &Arc<Mutex<Config>>, radial_menu: &Arc<RadialMenuHost>, buttons: &Arc<ButtonGestures>) -> Handlers {
-        let pen_in_range = Arc::new(AtomicBool::new(false));
         let last_ui: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
         // Fed straight from the HID thread; the host marshals onto its own thread, so the
@@ -301,7 +302,7 @@ impl MainWindowLogic {
             pen_data_changed: Box::new(move |data: PenData| {
                 Self::update_live_status(&data_window, &last_ui, data.x, data.y, data.pressure, data.max_pressure);
             }),
-            pen_changed: Box::new(move |sample: PenSample| Self::on_pen(&pen_in_range, &range_host, sample)),
+            pen_left_range: Box::new(move || range_host.close()),
             side_button_changed: Box::new(move |hardware_button: i32, down: bool, pen_point: Point| {
                 let Ok(button) = usize::try_from(hardware_button) else { return };
                 if button >= 2 { return; }
@@ -378,15 +379,6 @@ impl MainWindowLogic {
         });
     }
 
-    // Full pen state from the universal reader: dismisses the menu when the pen leaves
-    // range. The pressure curve is not applied here: KWin owns it (see `pressure_curve`).
-    fn on_pen(pen_in_range: &AtomicBool, radial_menu: &RadialMenuHost, sample: PenSample) {
-        let was_in_range = pen_in_range.swap(sample.in_range, Ordering::Relaxed);
-        if was_in_range && !sample.in_range {
-            radial_menu.close();
-        }
-    }
-
     fn update_live_status(
         window: &slint::Weak<MainWindow>,
         last_ui: &Mutex<Option<Instant>>,
@@ -437,7 +429,7 @@ impl MainWindowLogic {
                 if binding.kind == ActionKind::None {
                     // A disabled binding: nothing to do (a disabled hold leaves the pen's own action).
                 } else if binding.kind == ActionKind::RadialMenu {
-                    radial_menu.show(Some(event.point));
+                    radial_menu.show(event.point);
                 } else if event.gesture == Gesture::HoldStart && binding.kind == ActionKind::Keys {
                     held[event.button] = action_executor::hold_chord(&binding.value);
                 } else {
@@ -649,7 +641,7 @@ impl MainWindowLogic {
         self.apply_localization();
         self.refresh_binding_ui();
         let resolver = self.new_resolver();
-        self.refresh_pen_list(&resolver);
+        self.refresh_pen_list(&resolver, &resolver.resolve_active_inputs());
         self.update_sync_status();
         self.draw_pressure_curve(self.window.get_pressure_preset_value());
     }

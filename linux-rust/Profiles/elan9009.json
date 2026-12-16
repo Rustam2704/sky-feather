@@ -1,0 +1,19 @@
+{
+  "name": "ELAN9009 pen (lower screen DP-1)",
+  "pathKeyword": "ELAN9009",
+  "buttonCount": 2,
+  "maxX": 21248,
+  "maxY": 6144,
+  "maxPressure": 4096,
+  "report": {
+    "reportId": 7,
+    "statusByteOffset": 1,
+    "button0Mask": 24,
+    "button1Mask": 4,
+    "tipMask": 2,
+    "inRangeMask": 1,
+    "xOffset": 2,
+    "yOffset": 4,
+    "pressureOffset": 6
+  }
+}

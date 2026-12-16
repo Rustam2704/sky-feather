@@ -129,6 +129,8 @@ fn load_profiles() -> Vec<DeviceProfileDto> {
     // Keep the file-name order used by the former directory loader.
     const BUILTIN: &[(&str, &str)] = &[
         ("elan2513.json", include_str!("../../../Profiles/elan2513.json")),
+        ("elan9008.json", include_str!("../../../Profiles/elan9008.json")),
+        ("elan9009.json", include_str!("../../../Profiles/elan9009.json")),
         ("wacf2200.json", include_str!("../../../Profiles/wacf2200.json")),
     ];
     let mut all = Vec::new();
