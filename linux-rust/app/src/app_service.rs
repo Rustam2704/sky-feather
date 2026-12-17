@@ -2,12 +2,13 @@
 // running copy serves the standard `org.freedesktop.Application` interface on the session
 // bus, and a second launch asks it to show its settings window instead of doing nothing.
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use sky_feather_base::log;
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedValue, Value};
 
-use crate::main_window;
+use crate::{main_window, updater};
 
 pub(crate) const BUS_NAME: &str = "org.skyfeather.SkyFeather";
 pub(crate) const OBJECT_PATH: &str = "/org/skyfeather/SkyFeather";
@@ -44,31 +45,41 @@ fn activation_token(platform_data: &HashMap<String, OwnedValue>) -> Option<Strin
 }
 
 /// Owns the bus name and serves `Activate` for as long as the returned connection lives.
-pub fn serve() -> Option<Connection> {
-    let built = zbus::blocking::connection::Builder::session()
+/// Called once the window logic and its threads exist: "the name has an owner" is what the
+/// updater takes for "this copy is fully up". A second launch that finds the single-instance
+/// lock held before the name is owned waits for the name in [`activate_running`].
+pub fn serve() -> Result<Connection, zbus::Error> {
+    zbus::blocking::connection::Builder::session()
         .and_then(|builder| builder.name(BUS_NAME))
         .and_then(|builder| builder.serve_at(OBJECT_PATH, Application))
-        .and_then(|builder| builder.build());
-    match built {
-        Ok(connection) => Some(connection),
-        Err(err) => {
-            log::write_err("APP", "Activation service could not start", &err);
-            None
-        }
-    }
+        .and_then(|builder| builder.build())
 }
 
+/// Whether `serve` failed because another copy of the program owns the name.
+pub fn is_name_taken(err: &zbus::Error) -> bool {
+    matches!(err, zbus::Error::NameTaken)
+}
+
+/// How long a second launch waits for a copy that holds the lock but has not taken the name yet
+/// (the same limit the updater gives a new copy to come up).
+const NAME_WAIT: Duration = Duration::from_secs(20);
+
 /// Asks the running copy to show its settings window, handing over the launcher's
-/// activation token so the compositor lets that window come to the front.
+/// activation token so the compositor lets that window come to the front. A copy that holds
+/// the lock but is still starting has no name yet: this waits for it (the bus's
+/// `NameOwnerChanged` signal, not polling) for up to [`NAME_WAIT`].
 pub fn activate_running() {
     let mut platform_data: HashMap<&str, Value> = HashMap::new();
     if let Some(token) = std::env::var(ACTIVATION_TOKEN_VAR).ok().filter(|token| !token.is_empty()) {
         platform_data.insert(ACTIVATION_TOKEN_KEY, Value::from(token));
     }
-    let called = Connection::session().and_then(|connection| {
+    let called = Connection::session().map_err(|err| err.to_string()).and_then(|connection| {
+        let owner = updater::watch_owner(&connection, true)?;
+        updater::wait_owner(&connection, owner, true, Instant::now() + NAME_WAIT, "the running copy did not take the bus name")?;
         connection
             .call_method(Some(BUS_NAME), OBJECT_PATH, Some(INTERFACE), "Activate", &(platform_data,))
             .map(drop)
+            .map_err(|err| err.to_string())
     });
     if let Err(err) = called {
         log::write_err("APP", "The running instance could not be asked to show its window", &err);
@@ -84,6 +95,12 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), OwnedValue::try_from(value.clone()).unwrap()))
             .collect()
+    }
+
+    #[test]
+    fn only_a_taken_name_means_another_copy_runs() {
+        assert!(is_name_taken(&zbus::Error::NameTaken));
+        assert!(!is_name_taken(&zbus::Error::Unsupported));
     }
 
     #[test]

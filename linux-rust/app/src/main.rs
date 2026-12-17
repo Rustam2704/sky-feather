@@ -51,12 +51,26 @@ fn main() -> ExitCode {
     }));
     log::write("APP", "Started");
 
-    run(&args);
+    let code = run(&args, lock.is_some());
 
     // App.OnExit
     log::write("APP", "Stopped");
     drop(lock);
-    ExitCode::SUCCESS
+    code
+}
+
+/// What the user is told when the program cannot start (it has no window to say it in).
+fn startup_failure_text(reason: &str) -> String {
+    sky_feather_base::localization::t("StartFailed").replace("{0}", reason)
+}
+
+fn report_startup_failure(reason: &str) {
+    log::write("APP", &format!("Cannot start: {reason}"));
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Sky Feather")
+        .set_description(startup_failure_text(reason))
+        .show();
 }
 
 fn has_argument(args: &[String], name: &str) -> bool {
@@ -121,7 +135,7 @@ fn acquire_single_instance(args: &[String]) -> Instance {
     }
 }
 
-fn run(args: &[String]) {
+fn run(args: &[String], holds_lock: bool) -> ExitCode {
     // The Wayland application id: the compositor finds `sky-feather.desktop` by it and takes
     // the window icon from there (the `Icon=` attribute of the original windows).
     // The id belongs to the platform, so the platform is chosen first.
@@ -137,17 +151,36 @@ fn run(args: &[String]) {
     }
     // The output the compositor binds the pen to (KDE's tablet settings).
     if let Err(err) = kwin_tablet_binding::start() {
-        log::write("PEN-MAP", &format!("Compositor tablet settings not available ({err}); the built-in panel is used"));
+        log::write("PEN-MAP", &format!("Compositor tablet settings cannot be watched ({err}); the compositor binding is unavailable"));
     }
 
-    let Some(window) = MainWindowLogic::new() else { return };
+    let window = match MainWindowLogic::new() {
+        Ok(window) => window,
+        Err(reason) => {
+            report_startup_failure(&reason);
+            return ExitCode::FAILURE;
+        }
+    };
+    // The bus name is taken only now, with the window logic and its threads built: the updater
+    // takes "the name has an owner" for "this copy is fully up". A second launch that comes
+    // earlier waits for the name (see `activate_running`). Without the lock (its file could not
+    // be used) the name is what tells the copies apart.
+    let _service = match app_service::serve() {
+        Ok(connection) => Some(connection),
+        Err(err) if !holds_lock && app_service::is_name_taken(&err) => {
+            app_service::activate_running();
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            log::write_err("APP", "Activation service could not start", &err);
+            None
+        }
+    };
     if let Some(note) = args.windows(2).find(|pair| pair[0] == "--update-note").map(|pair| &pair[1]) {
         window.show_settings();
         let note = update_note_text(note);
         main_window::post(move |logic| logic.set_device_status(note));
     }
-    // Served once the window logic exists, so a second launch always has a window to show.
-    let _service = app_service::serve();
     // A hidden start is reachable only through the tray icon; without one the window is
     // the only way to the settings and to Exit, so it is shown.
     if !has_argument(args, auto_start_manager::AUTO_START_ARGUMENT) || !window.has_tray() {
@@ -158,11 +191,18 @@ fn run(args: &[String]) {
         log::write_err("UI", "Event loop failed", &err);
     }
     window.release_resources();
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
 mod update_note_tests {
     use super::*;
+
+    #[test]
+    fn the_failure_shown_names_the_reason() {
+        let text = startup_failure_text("the main window could not be created: no display");
+        assert!(text.contains("no display") && text.contains("could not start"));
+    }
 
     #[test]
     fn maps_restart_notes_and_preserves_unknown_values() {

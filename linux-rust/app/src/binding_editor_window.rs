@@ -8,6 +8,7 @@ use i_slint_backend_winit::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use sky_feather_base::localization::t;
 use sky_feather_base::{ActionKind, log};
+use sky_feather_input::action_executor::chord_is_valid;
 
 use crate::BindingEditorWindow;
 
@@ -21,6 +22,19 @@ thread_local! {
 struct Choice {
     label: String,
     kind: ActionKind,
+}
+
+/// Why `value` cannot be saved for an action of `kind`; `None` when it can. A key chord
+/// with a key the executor has no name for would be saved and then never fire.
+fn value_problem(kind: ActionKind, value: &str) -> Option<String> {
+    (kind == ActionKind::Keys && !chord_is_valid(value)).then(|| t("ChordInvalid"))
+}
+
+/// Shows the problem of the current action and parameter, if any (Save is disabled then).
+fn refresh_value_problem(window: &BindingEditorWindow, choices: &[Choice]) {
+    let kind = usize::try_from(window.get_action_type_index()).ok().and_then(|i| choices.get(i)).map(|c| c.kind);
+    let problem = kind.and_then(|kind| value_problem(kind, window.get_binding_value_text().trim()));
+    window.set_value_error_text(problem.unwrap_or_default().into());
 }
 
 /// Opens the editor. `on_saved(name, kind, value)` runs when the user presses Save
@@ -77,6 +91,7 @@ pub fn show(
     window.set_action_type_index(selected as i32);
     // Selecting the item raises SelectionChanged in WPF; do the same here.
     action_type_on_selection_changed(&window, &choices[selected]);
+    refresh_value_problem(&window, &choices);
 
     let weak = window.as_weak();
     {
@@ -86,6 +101,16 @@ pub fn show(
             let Some(window) = weak.upgrade() else { return };
             if let Some(choice) = usize::try_from(index).ok().and_then(|i| choices.get(i)) {
                 action_type_on_selection_changed(&window, choice);
+            }
+            refresh_value_problem(&window, &choices);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let choices = Rc::clone(&choices);
+        window.on_value_edited(move || {
+            if let Some(window) = weak.upgrade() {
+                refresh_value_problem(&window, &choices);
             }
         });
     }
@@ -299,5 +324,29 @@ fn save_on_click(window: &BindingEditorWindow, choices: &[Choice]) -> Option<(St
     let typed = window.get_binding_name_text();
     let name = if typed.trim().is_empty() { choice.label.clone() } else { typed.trim().to_string() };
     let value = window.get_binding_value_text().trim().to_string();
+    // Save is disabled while the value has a problem; Enter reaches this too.
+    if value_problem(choice.kind, &value).is_some() {
+        return None;
+    }
     Some((name, choice.kind, value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chord_with_an_unknown_key_cannot_be_saved() {
+        assert!(value_problem(ActionKind::Keys, "Ctrl+Hyper").is_some());
+        assert!(value_problem(ActionKind::Keys, "").is_some());
+        assert!(value_problem(ActionKind::Keys, "Ctrl+Z").is_none());
+        assert!(value_problem(ActionKind::Keys, "Alt+RMB").is_none());
+    }
+
+    #[test]
+    fn other_actions_have_no_chord_to_check() {
+        assert!(value_problem(ActionKind::ScreenClip, "not a chord").is_none());
+        assert!(value_problem(ActionKind::RightClick, "").is_none());
+        assert!(value_problem(ActionKind::None, "").is_none());
+    }
 }

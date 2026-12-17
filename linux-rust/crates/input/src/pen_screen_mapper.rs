@@ -21,6 +21,7 @@
 //! for it. With no output known at all [`map`] falls back to a plain stretch
 //! onto a 1920×1080 rectangle.
 
+use sky_feather_base::health::{self, Problem};
 use sky_feather_base::pens::TabletId;
 use sky_feather_base::Point;
 use std::sync::Mutex;
@@ -106,6 +107,8 @@ struct State {
     bindings: Vec<TabletBinding>,
     pens: Vec<TabletId>,
     policy: Policy,
+    /// The compositor's binding source ([`kwin_tablet_binding`](crate::kwin_tablet_binding)) delivered its last read.
+    binding_source: bool,
     resolved: Vec<(TabletId, PenTarget)>,
 }
 
@@ -117,6 +120,7 @@ static STATE: Mutex<State> =
         bindings: Vec::new(),
         pens: Vec::new(),
         policy: Policy { ignore_missing_output: false, ignore_unbound: false },
+        binding_source: false,
         resolved: Vec::new(),
     });
 
@@ -182,6 +186,32 @@ impl State {
         }
         self.resolved = resolved;
     }
+
+    /// Whether [`Problem::CompositorBinding`] is active for the current state.
+    fn problem(&self) -> bool {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        binding_missing(self.binding_source, self.policy, desktop.as_deref())
+    }
+}
+
+/// Reports or clears [`Problem::CompositorBinding`]. Called while the caller still holds the
+/// state lock, so two threads cannot publish out of order; the health listener only posts to
+/// the UI thread and never takes this lock.
+fn publish_problem(active: bool) {
+    if active {
+        health::report(Problem::CompositorBinding, "org.kde.KWin");
+    } else {
+        health::clear(Problem::CompositorBinding);
+    }
+}
+
+/// True when the compositor's pen binding cannot be read although it is needed: the
+/// policy ignores a pen without a binding (2+ digitizers), or the session is KDE's,
+/// where KWin owns the binding. On another compositor with one digitizer the mapper's
+/// own default is the whole design and nothing is missing.
+fn binding_missing(source_running: bool, policy: Policy, desktop: Option<&str>) -> bool {
+    let kde = desktop.is_some_and(|names| names.split(':').any(|name| name.eq_ignore_ascii_case("KDE")));
+    !source_running && (policy.ignore_unbound || kde)
 }
 
 /// The sub-rectangle `area` (fractions) of `m`. A full or invalid area leaves `m` as is.
@@ -205,6 +235,7 @@ pub fn set_outputs(outputs: Vec<Output>) {
     let mut state = state();
     state.outputs = outputs;
     state.refresh();
+    publish_problem(state.problem());
 }
 
 /// Called by the tablet-binding listener with the compositor's settings of every tablet.
@@ -212,6 +243,16 @@ pub fn set_tablet_bindings(bindings: Vec<TabletBinding>) {
     let mut state = state();
     state.bindings = bindings;
     state.refresh();
+    publish_problem(state.problem());
+}
+
+/// Called by the tablet-binding listener: whether the compositor's binding source is
+/// running (its last read of the tablet settings succeeded). While it is not, and a
+/// binding is needed, the pen reader's problem is reported to [`health`].
+pub fn set_binding_source(running: bool) {
+    let mut state = state();
+    state.binding_source = running;
+    publish_problem(state.problem());
 }
 
 /// Called by the app with the HID ids of every digitizer the reader is bound to.
@@ -219,6 +260,7 @@ pub fn set_active_pens(pens: Vec<TabletId>) {
     let mut state = state();
     state.pens = pens;
     state.refresh();
+    publish_problem(state.problem());
 }
 
 /// Called with the mapping policy for pens whose target is not known.
@@ -226,6 +268,7 @@ pub fn set_policy(policy: Policy) {
     let mut state = state();
     state.policy = policy;
     state.refresh();
+    publish_problem(state.problem());
 }
 
 /// The HID ids of every digitizer Sky Feather reads, as the app last set them.
@@ -252,9 +295,9 @@ mod tests {
         Output { name: Some(name.into()), mapping: PenMapping { left, top, width, height, orientation: 1 } }
     }
 
-    const PEN: TabletId = TabletId { vendor_id: 1267, product_id: 16939 };
-    const MAIN: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4063 };
-    const LOWER: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4068 };
+    const PEN: TabletId = TabletId::new(1267, 16939);
+    const MAIN: TabletId = TabletId::new(0x04F3, 0x4063);
+    const LOWER: TabletId = TabletId::new(0x04F3, 0x4068);
 
     fn state(bindings: Vec<TabletBinding>) -> State {
         State {
@@ -262,6 +305,7 @@ mod tests {
             bindings,
             pens: vec![PEN],
             policy: Policy::default(),
+            binding_source: true,
             resolved: Vec::new(),
         }
     }
@@ -339,6 +383,17 @@ mod tests {
     }
 
     #[test]
+    fn two_identical_pens_map_to_their_own_outputs() {
+        let twin = TabletId { instance: 1, ..MAIN };
+        let s = state(vec![bound(MAIN, "eDP-1"), bound(twin, "DP-1")]);
+        assert_eq!(mapping(s.resolve(MAIN)).top, 1080);
+        assert_eq!(mapping(s.resolve(twin)).top, 0);
+        // A twin KWin does not know is unbound, not the first device's output.
+        let alone = with_policy(state(vec![bound(MAIN, "eDP-1")]), IGNORE_BOTH);
+        assert_eq!(alone.resolve(twin), PenTarget::Disabled);
+    }
+
+    #[test]
     fn pen_on_disabled_output_is_ignored_and_returns_on_enable() {
         // `resolve`, not `refresh`: `refresh` writes PEN-MAP lines into the app's real log.
         let mut s = with_policy(state(vec![bound(MAIN, "eDP-1"), bound(LOWER, "DP-1")]), IGNORE_BOTH);
@@ -348,5 +403,43 @@ mod tests {
         s.outputs = vec![output("DP-1", 0, 0, 1920, 1080), output("eDP-1", 443, 1080, 2057, 1286)];
         assert_eq!(mapping(s.resolve(LOWER)).top, 0);
         assert_eq!(mapping(s.resolve(MAIN)).top, 1080);
+    }
+
+    #[test]
+    fn missing_binding_source_is_a_problem_only_where_it_is_needed() {
+        let ignore = Policy { ignore_missing_output: true, ignore_unbound: true };
+        // Running source: never a problem.
+        assert!(!binding_missing(true, ignore, Some("KDE")));
+        // 2+ digitizers (unbound pens ignored): a problem on any desktop.
+        assert!(binding_missing(false, ignore, Some("GNOME")));
+        assert!(binding_missing(false, ignore, None));
+        // One digitizer on KDE (KWin owns the binding): a problem.
+        assert!(binding_missing(false, Policy::default(), Some("KDE")));
+        assert!(binding_missing(false, Policy::default(), Some("ubuntu:KDE")));
+        // One digitizer elsewhere: the mapper's default is the design.
+        assert!(!binding_missing(false, Policy::default(), Some("GNOME")));
+        assert!(!binding_missing(false, Policy::default(), Some("sway")));
+        assert!(!binding_missing(false, Policy::default(), None));
+    }
+
+    // The only test that uses the process-global mapper state and registry.
+    #[test]
+    fn concurrent_changes_leave_the_registry_equal_to_the_state() {
+        set_policy(Policy { ignore_missing_output: true, ignore_unbound: true });
+        let threads: Vec<_> = (0..4)
+            .map(|n| {
+                std::thread::spawn(move || {
+                    for i in 0..500 {
+                        set_binding_source((i + n) % 2 == 0);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let wanted = !super::state().binding_source;
+        let shown = health::active().iter().any(|(problem, _)| *problem == Problem::CompositorBinding);
+        assert_eq!(shown, wanted);
     }
 }

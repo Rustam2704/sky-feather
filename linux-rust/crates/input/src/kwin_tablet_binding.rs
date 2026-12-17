@@ -10,10 +10,19 @@
 //! introspection says `emits-change` (measured: `busctl monitor` stays silent
 //! while `outputName` is set); it saves every change to that file at once.
 //!
-//! Without KWin on the bus `start` returns an error and the mapper keeps its
-//! own default (the built-in panel, else the first output).
+//! KWin may not be on the bus yet when the app starts (login) or may restart: `start`
+//! does not fail for that. It subscribes to `NameOwnerChanged` of `org.kde.KWin`, so
+//! the settings are read the moment KWin appears. Until a read succeeds the mapper is
+//! told that the binding source is not running ([`pen_screen_mapper::set_binding_source`]),
+//! which reports the problem where a binding is needed and otherwise leaves the mapper
+//! with its own default (the built-in panel, else the first output).
+//!
+//! Every trigger (device signals, KWin appearing, `kcminputrc` saved) only queues a
+//! request; one thread reads and publishes, one request at a time, so an older read can
+//! never overwrite a newer one.
 
 use crate::pen_screen_mapper::{self, TabletBinding};
+use sky_feather_base::pens::tablet_instance::{instances, physical_device_of_event_node};
 use sky_feather_base::pens::TabletId;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -21,7 +30,8 @@ use std::fs::File;
 use std::io::Read;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::zvariant::OwnedValue;
 use zbus::MatchRule;
@@ -32,50 +42,126 @@ const ROOT: &str = "/org/kde/KWin/InputDevice";
 const DEVICE: &str = "org.kde.KWin.InputDevice";
 const MANAGER: &str = "org.kde.KWin.InputDeviceManager";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const BUS: &str = "org.freedesktop.DBus";
+const BUS_PATH: &str = "/org/freedesktop/DBus";
 /// The file KWin saves the input device settings to.
 const CONFIG_FILE: &str = "kcminputrc";
 
-pub fn start() -> Result<(), String> {
-    let connection = Connection::session().map_err(|e| format!("session bus: {e}"))?;
-    pen_screen_mapper::set_tablet_bindings(read_bindings(&connection)?);
-
-    let rule = MatchRule::builder()
+/// The two signal subscriptions: KWin's `deviceAdded`/`deviceRemoved`, and KWin's bus name
+/// changing owner (appearing at login, restarting, going away).
+fn match_rules() -> Result<[MatchRule<'static>; 2], String> {
+    let devices = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender(KWIN)
         .and_then(|b| b.path(ROOT))
         .and_then(|b| b.interface(MANAGER))
         .map_err(|e| format!("match rule: {e}"))?
         .build();
-    let signals =
-        MessageIterator::for_match_rule(rule, &connection, Some(64)).map_err(|e| format!("subscribe: {e}"))?;
-    let on_signal = connection.clone();
-    std::thread::Builder::new()
-        .name("pen-tablet-devices".into())
-        .spawn(move || {
-            // Only deviceAdded / deviceRemoved arrive through this rule.
-            for _signal in signals.flatten() {
-                refresh(&on_signal);
-            }
-            sky_feather_base::log::write(SOURCE, "tablet device listener ended");
-        })
-        .map_err(|e| format!("thread: {e}"))?;
+    let owner = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(BUS)
+        .and_then(|b| b.path(BUS_PATH))
+        .and_then(|b| b.interface(BUS))
+        .and_then(|b| b.member("NameOwnerChanged"))
+        .and_then(|b| b.arg(0, KWIN))
+        .map_err(|e| format!("match rule: {e}"))?
+        .build();
+    Ok([devices, owner])
+}
 
+/// Starts the listeners. An error means there is no session bus (or no thread/inotify),
+/// so nothing can ever be read; KWin merely being absent is not an error: it is waited for.
+pub fn start() -> Result<(), String> {
+    pen_screen_mapper::set_binding_source(false);
+    let connection = Connection::session().map_err(|e| format!("session bus: {e}"))?;
+
+    // Subscribe before the first read, so a change in between is queued, not lost.
+    let [devices, owner] = match_rules()?;
+    let device_signals =
+        MessageIterator::for_match_rule(devices, &connection, Some(64)).map_err(|e| format!("subscribe: {e}"))?;
+    let owner_signals =
+        MessageIterator::for_match_rule(owner, &connection, Some(8)).map_err(|e| format!("subscribe: {e}"))?;
     let config = watch_config_directory()?;
+
+    // Nothing else refreshes yet, so this first read cannot race with another.
+    if let Err(err) = publish(&connection) {
+        sky_feather_base::log::write(
+            SOURCE,
+            &format!("compositor tablet settings not available yet ({err}); waiting for KWin"),
+        );
+    }
+
+    let (requests, queue) = mpsc::channel::<()>();
+    let spawn_listener = |name: &str, signals: MessageIterator| {
+        let requests = requests.clone();
+        let listener = name.to_owned();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                // Device added/removed, or KWin's bus name changed hands.
+                for _signal in signals.flatten() {
+                    let _ = requests.send(());
+                }
+                sky_feather_base::log::write(SOURCE, &format!("{listener} ended"));
+            })
+            .map(|_| ())
+            .map_err(|e| format!("thread: {e}"))
+    };
+    spawn_listener("pen-tablet-devices", device_signals)?;
+    spawn_listener("pen-tablet-kwin-owner", owner_signals)?;
+
+    let on_config = requests.clone();
     std::thread::Builder::new()
         .name("pen-tablet-settings".into())
         .spawn(move || {
-            read_config_events(config, || refresh(&connection));
+            read_config_events(config, || {
+                let _ = on_config.send(());
+            });
             sky_feather_base::log::write(SOURCE, "tablet settings listener ended");
         })
         .map_err(|e| format!("thread: {e}"))?;
+
+    std::thread::Builder::new()
+        .name("pen-tablet-refresh".into())
+        .spawn(move || {
+            serve_requests(&queue, || read_bindings(&connection), apply);
+            sky_feather_base::log::write(SOURCE, "tablet refresh ended");
+        })
+        .map_err(|e| format!("thread: {e}"))?;
+    drop(requests);
     Ok(())
 }
 
-fn refresh(connection: &Connection) {
-    match read_bindings(connection) {
-        Ok(bindings) => pen_screen_mapper::set_tablet_bindings(bindings),
-        Err(err) => sky_feather_base::log::write(SOURCE, &format!("tablet settings unreadable: {err}")),
+/// The one owner of read-and-publish: handles one request at a time, in order. Requests
+/// that piled up while it was busy are one request (the read that follows sees the newest
+/// state anyway), and a request that arrives during a read gets a read of its own after
+/// it, so the last thing published is always the last thing read.
+fn serve_requests<T>(queue: &Receiver<()>, mut read: impl FnMut() -> T, mut apply: impl FnMut(T)) {
+    while queue.recv().is_ok() {
+        while queue.try_recv().is_ok() {}
+        apply(read());
     }
+}
+
+/// Publishes the outcome of a read: the bindings and a running source, or a source that is not.
+fn apply(result: Result<Vec<TabletBinding>, String>) {
+    match result {
+        Ok(bindings) => {
+            pen_screen_mapper::set_tablet_bindings(bindings);
+            pen_screen_mapper::set_binding_source(true);
+        }
+        Err(err) => {
+            pen_screen_mapper::set_binding_source(false);
+            sky_feather_base::log::write(SOURCE, &format!("tablet settings unreadable: {err}"));
+        }
+    }
+}
+
+/// `read_bindings` and `apply` in one step, for the first read; its error is returned, not logged here.
+fn publish(connection: &Connection) -> Result<(), String> {
+    let bindings = read_bindings(connection)?;
+    apply(Ok(bindings));
+    Ok(())
 }
 
 /// `$XDG_CONFIG_HOME`, else `~/.config`.
@@ -140,7 +226,7 @@ fn read_bindings(connection: &Connection) -> Result<Vec<TabletBinding>, String> 
     let names: Vec<String> = get(connection, ROOT, MANAGER, "devicesSysNames")?
         .try_into()
         .map_err(|e| format!("devicesSysNames: {e}"))?;
-    let mut bindings = Vec::new();
+    let mut found: Vec<(TabletBinding, Option<PathBuf>)> = Vec::new();
     for name in names {
         let path = format!("{ROOT}/{name}");
         // A device removed between the list and this call is simply skipped.
@@ -152,16 +238,35 @@ fn read_bindings(connection: &Connection) -> Result<Vec<TabletBinding>, String> 
         }
         let id = |key: &str| value(key).and_then(|v| u32::try_from(v).ok()).and_then(|v| i32::try_from(v).ok());
         let (Some(vendor_id), Some(product_id)) = (id("vendor"), id("product")) else { continue };
-        bindings.push(TabletBinding {
-            id: TabletId { vendor_id, product_id },
+        let binding = TabletBinding {
+            id: TabletId::new(vendor_id, product_id),
             output_name: value("outputName").and_then(|v| String::try_from(v).ok()).unwrap_or_default(),
             map_to_workspace: value("mapToWorkspace").and_then(|v| bool::try_from(v).ok()).unwrap_or(false),
             output_area: value("outputArea")
                 .and_then(|v| <(f64, f64, f64, f64)>::try_from(v).ok())
                 .unwrap_or((0.0, 0.0, 1.0, 1.0)),
-        });
+        };
+        // KWin's device list holds the sysNames (`event5`): the physical device behind the node
+        // tells identical twins apart, by the rule the hidraw side numbers them with.
+        found.push((binding, physical_device_of_event_node(&name)));
     }
-    Ok(bindings)
+    Ok(number_twins(found))
+}
+
+/// Gives identical tablet tools (same vendor:product) their instance, by the path of the
+/// physical device; a machine without twins keeps instance 0 everywhere.
+fn number_twins(found: Vec<(TabletBinding, Option<PathBuf>)>) -> Vec<TabletBinding> {
+    let keys: Vec<(i32, i32, Option<&Path>)> =
+        found.iter().map(|(b, physical)| (b.id.vendor_id, b.id.product_id, physical.as_deref())).collect();
+    let numbered = instances(&keys);
+    found
+        .into_iter()
+        .zip(numbered)
+        .map(|((mut binding, _), instance)| {
+            binding.id.instance = instance;
+            binding
+        })
+        .collect()
 }
 
 fn get(connection: &Connection, path: &str, interface: &str, property: &str) -> Result<OwnedValue, String> {
@@ -176,4 +281,83 @@ fn get_all(connection: &Connection, path: &str) -> Result<HashMap<String, OwnedV
         .call_method(Some(KWIN), path, Some(PROPERTIES), "GetAll", &(DEVICE,))
         .and_then(|reply| reply.body().deserialize::<HashMap<String, OwnedValue>>())
         .map_err(|e| format!("{path}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_that_piled_up_are_one_read() {
+        let (requests, queue) = mpsc::channel();
+        for _ in 0..3 {
+            requests.send(()).unwrap();
+        }
+        drop(requests);
+        let mut reads = 0;
+        let mut applied = Vec::new();
+        serve_requests(&queue, || { reads += 1; reads }, |read| applied.push(read));
+        assert_eq!(applied, vec![1]);
+    }
+
+    #[test]
+    fn a_request_during_a_read_is_read_after_it_and_applied_last() {
+        let (requests, queue) = mpsc::channel();
+        requests.send(()).unwrap();
+        // The first read triggers a second request (a change while reading), then the sender is gone.
+        let mut during = Some(requests);
+        let mut reads = 0;
+        let mut applied = Vec::new();
+        serve_requests(
+            &queue,
+            || {
+                reads += 1;
+                if let Some(requests) = during.take() {
+                    requests.send(()).unwrap();
+                }
+                reads
+            },
+            |read| applied.push(read),
+        );
+        // Applied in read order: the newer read is the last one published.
+        assert_eq!(applied, vec![1, 2]);
+    }
+
+    fn tool(vendor_id: i32, product_id: i32, output: &str, physical: Option<&str>) -> (TabletBinding, Option<PathBuf>) {
+        let binding = TabletBinding {
+            id: TabletId::new(vendor_id, product_id),
+            output_name: output.into(),
+            map_to_workspace: false,
+            output_area: (0.0, 0.0, 1.0, 1.0),
+        };
+        (binding, physical.map(PathBuf::from))
+    }
+
+    #[test]
+    fn kwin_tools_with_different_ids_are_all_instance_zero() {
+        let numbered = number_twins(vec![
+            tool(0x04F3, 0x4063, "eDP-1", Some("/sys/devices/a/i2c-ELAN9008:00")),
+            tool(0x04F3, 0x4068, "eDP-2", Some("/sys/devices/b/i2c-ELAN9009:00")),
+            tool(0x056A, 0x0314, "", None),
+        ]);
+        assert!(numbered.iter().all(|b| b.id.instance == 0));
+        assert_eq!(numbered[1].output_name, "eDP-2");
+    }
+
+    #[test]
+    fn kwin_twins_are_numbered_by_path_not_by_kwins_order() {
+        let numbered = number_twins(vec![
+            tool(0x04F3, 0x4063, "DP-1", Some("/sys/devices/b/i2c-ELAN9008:00")),
+            tool(0x04F3, 0x4063, "eDP-1", Some("/sys/devices/a/i2c-ELAN9008:00")),
+        ]);
+        assert_eq!((numbered[0].id.instance, numbered[0].output_name.as_str()), (1, "DP-1"));
+        assert_eq!((numbered[1].id.instance, numbered[1].output_name.as_str()), (0, "eDP-1"));
+    }
+
+    #[test]
+    fn both_subscriptions_build() {
+        let [devices, owner] = match_rules().unwrap();
+        assert_eq!(devices.interface().map(|i| i.as_str()), Some(MANAGER));
+        assert_eq!(owner.member().map(|m| m.as_str()), Some("NameOwnerChanged"));
+    }
 }

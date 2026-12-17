@@ -38,12 +38,16 @@ export component MainWindow inherits Window {
     in property <string> language-menu-item-text: "Language";
     in property <string> system-title-bar-menu-item-text: "System title bar";
     in property <string> sync-menu-item-text: "Sync with OTD…";
+    in property <string> exit-menu-item-text: "Exit";
     in property <bool> sync-menu-item-enabled: true;
     in property <string> sync-status-item-text: "Not synchronized";
     in property <string> updates-button-text: "Check for updates";
     in property <bool> updates-button-enabled: true;
     in property <string> back-button-text: "Previous version";
     in property <bool> back-button-visible: false;
+    /// Only without a tray icon: the tray's "Exit" is then missing, and closing the window only hides it.
+    in property <bool> exit-menu-item-visible: false;
+    callback exit-clicked();
     callback sync-clicked();
     callback check-updates-clicked();
     callback back-clicked();
@@ -745,6 +749,15 @@ export component MainWindow inherits Window {
             text: "RU";
             clicked => {
                 root.language-selected("RU");
+            }
+        }
+
+        if root.exit-menu-item-visible: SfMenuSeparator { }
+
+        if root.exit-menu-item-visible: SfMenuItem {
+            text: root.exit-menu-item-text;
+            clicked => {
+                root.exit-clicked();
             }
         }
     }

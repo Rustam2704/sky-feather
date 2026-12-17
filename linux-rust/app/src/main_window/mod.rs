@@ -18,6 +18,7 @@ mod updates;
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ use i_slint_backend_winit::{EventResult, WinitWindowAccessor};
 use i_slint_backend_winit::winit::window::ResizeDirection;
 use slint::{CloseRequestResponse, Color, ComponentHandle, SharedString, TimerMode};
 use sky_feather_base::localization::{self, t};
+use sky_feather_base::health::{self, Problem};
 use sky_feather_base::{ActionKind, Config, Point, log};
 use sky_feather_input::action_executor;
 use sky_feather_input::auto_start_manager;
@@ -146,6 +148,11 @@ pub struct MainWindowLogic {
     tray: RefCell<Option<AppTray>>,
     device_monitor: RefCell<Option<DeviceMonitor>>,
     otd_index: RefCell<Arc<OtdProfileIndex>>,
+    /// The last status message; the status line shows it with the active problems
+    /// (`compose_status`), so a later message cannot hide a problem.
+    status_message: RefCell<String>,
+    /// The active problems of `health`, as last reported to the UI thread.
+    problems: RefCell<Vec<(Problem, String)>>,
     /// `_syncing`
     syncing: Cell<bool>,
     /// `_updating`
@@ -172,12 +179,13 @@ pub struct MainWindowLogic {
 }
 
 impl MainWindowLogic {
-    pub fn new() -> Option<Rc<Self>> {
+    /// `Err` carries the reason the program cannot start, for the user.
+    pub fn new() -> Result<Rc<Self>, String> {
         let window = match MainWindow::new() {
             Ok(window) => window,
             Err(err) => {
                 log::write_err("UI", "Main window creation failed", &err);
-                return None;
+                return Err(format!("the main window could not be created: {err}"));
             }
         };
         let mut config = Config::load();
@@ -212,14 +220,17 @@ impl MainWindowLogic {
         let config = Arc::new(Mutex::new(config));
         let gesture_config = Arc::clone(&config);
         let gesture_host = Arc::clone(&radial_menu);
+        // The radial host's stamp of each side button's last press (see `RadialMenuHost::stamp`).
+        let press_stamps: Arc<[AtomicU64; 2]> = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let gesture_stamps = Arc::clone(&press_stamps);
         let mut held: [Option<action_executor::HeldChord>; 2] = [None, None];
         let buttons = match ButtonGestures::start(Box::new(move |event| {
-            Self::on_gesture(&gesture_config, &gesture_host, &mut held, event);
+            Self::on_gesture(&gesture_config, &gesture_host, &gesture_stamps, &mut held, event);
         })) {
             Ok(buttons) => Arc::new(buttons),
             Err(err) => {
                 log::write_err("BUTTON", "Could not start button gesture thread", &err);
-                return None;
+                return Err(format!("the button gesture thread could not be started: {err}"));
             }
         };
 
@@ -232,6 +243,8 @@ impl MainWindowLogic {
             tray: RefCell::new(None),
             device_monitor: RefCell::new(None),
             otd_index: RefCell::new(Arc::new(OtdProfileIndex::load())),
+            status_message: RefCell::new(String::new()),
+            problems: RefCell::new(Vec::new()),
             syncing: Cell::new(false),
             updating: Cell::new(false),
             rescan_timer: slint::Timer::default(),
@@ -248,6 +261,10 @@ impl MainWindowLogic {
             pen_topology: Cell::new(None),
         });
         LOGIC.with(|cell| *cell.borrow_mut() = Rc::downgrade(&logic));
+        *logic.status_message.borrow_mut() = logic.window.get_device_status_text().to_string();
+        // The one listener of the problem registry: it is called from whatever thread reports,
+        // so the problems are posted to the UI thread, where the status line is composed.
+        health::listen(|problems| post(move |logic| logic.set_problems(problems)));
         logic.wire();
         logic.apply_localization();
         logic.window.set_system_title_bar(system_title_bar);
@@ -263,9 +280,11 @@ impl MainWindowLogic {
         logic.refresh_binding_ui();
         logic.window.set_version_text_text(format!("v{}", update_service::current_version()).into());
 
-        *logic.reader.borrow_mut() = Some(RawButtonReader::new(Self::reader_handlers(&logic.window, &config, &radial_menu, &buttons)));
+        *logic.reader.borrow_mut() = Some(RawButtonReader::new(Self::reader_handlers(&logic.window, &config, &radial_menu, &buttons, &press_stamps)));
 
         *logic.tray.borrow_mut() = tray::create();
+        // Without a tray icon the settings menu is the way to Exit.
+        logic.window.set_exit_menu_item_visible(!logic.has_tray());
 
         logic.update_sync_status();
         logic.rescan_all();
@@ -279,12 +298,18 @@ impl MainWindowLogic {
             log::write_err("PRESSURE", "KWin device watcher failed to start", &err);
         }
         logic.settings_ready.set(true);
-        Some(logic)
+        Ok(logic)
     }
 
     /// The handlers of the original's `RawButtonReader` events. They run on the reader
     /// threads: nothing here touches a UI object except through `upgrade_in_event_loop`.
-    fn reader_handlers(window: &MainWindow, config: &Arc<Mutex<Config>>, radial_menu: &Arc<RadialMenuHost>, buttons: &Arc<ButtonGestures>) -> Handlers {
+    fn reader_handlers(
+        window: &MainWindow,
+        config: &Arc<Mutex<Config>>,
+        radial_menu: &Arc<RadialMenuHost>,
+        buttons: &Arc<ButtonGestures>,
+        press_stamps: &Arc<[AtomicU64; 2]>,
+    ) -> Handlers {
         let last_ui: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
         // Fed straight from the HID thread; the host marshals onto its own thread, so the
@@ -295,7 +320,8 @@ impl MainWindowLogic {
         let button_config = Arc::clone(config);
         let button_gestures = Arc::clone(buttons);
         let data_window = window.as_weak();
-        let status_window = window.as_weak();
+        let stamp_host = Arc::clone(radial_menu);
+        let stamps = Arc::clone(press_stamps);
         Handlers {
             pen_tapped: Box::new(move |point: Point| tapped_host.tap(point)),
             pen_moved: Box::new(move |point: Point| moved_host.hover(point)),
@@ -306,6 +332,10 @@ impl MainWindowLogic {
             side_button_changed: Box::new(move |hardware_button: i32, down: bool, pen_point: Point| {
                 let Ok(button) = usize::try_from(hardware_button) else { return };
                 if button >= 2 { return; }
+                if down {
+                    // Taken here, on the pen's thread, in the order the host sees `close`.
+                    stamps[button].store(stamp_host.stamp(), Ordering::SeqCst);
+                }
                 let hold_delay = {
                     let config = button_config.lock().unwrap_or_else(PoisonError::into_inner);
                     Duration::from_millis(u64::from(config.hold_delay_ms))
@@ -313,9 +343,7 @@ impl MainWindowLogic {
                 log::write("BUTTON", &format!("Side button {hardware_button} {} at {},{}", if down { "pressed" } else { "released" }, pen_point.x, pen_point.y));
                 button_gestures.send(ButtonInput { button, down, point: pen_point, hold_delay });
             }),
-            status_changed: Box::new(move |text: String| {
-                let _ = status_window.upgrade_in_event_loop(move |window| window.set_device_status_text(text.into()));
-            }),
+            status_changed: Box::new(|text: String| post(move |logic| logic.set_device_status(text))),
         }
     }
 
@@ -365,6 +393,8 @@ impl MainWindowLogic {
         bind!(on_hide_clicked, hide_on_click);
         // OnClosing: cancel and hide; the application keeps running in the tray.
         self.window.window().on_close_requested(|| CloseRequestResponse::HideWindow);
+        // The settings menu's Exit (shown only without a tray icon).
+        self.window.on_exit_clicked(|| post(|logic| logic.close_application()));
         // The compositor owns the maximized state (a double click on the title, a
         // keyboard shortcut, a drag to the screen edge): the glyph follows every resize
         // it reports, not only the window's own button.
@@ -403,6 +433,7 @@ impl MainWindowLogic {
     fn on_gesture(
         config: &Mutex<Config>,
         radial_menu: &RadialMenuHost,
+        press_stamps: &[AtomicU64; 2],
         held: &mut [Option<action_executor::HeldChord>; 2],
         event: GestureEvent,
     ) {
@@ -429,7 +460,7 @@ impl MainWindowLogic {
                 if binding.kind == ActionKind::None {
                     // A disabled binding: nothing to do (a disabled hold leaves the pen's own action).
                 } else if binding.kind == ActionKind::RadialMenu {
-                    radial_menu.show(event.point);
+                    radial_menu.show_from(press_stamps[event.button].load(Ordering::SeqCst), event.point);
                 } else if event.gesture == Gesture::HoldStart && binding.kind == ActionKind::Keys {
                     held[event.button] = action_executor::hold_chord(&binding.value);
                 } else {
@@ -444,7 +475,23 @@ impl MainWindowLogic {
         self.config.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A new status message. The status line is the message and the active problems.
     pub(crate) fn set_device_status(&self, text: impl Into<SharedString>) {
+        let text: SharedString = text.into();
+        *self.status_message.borrow_mut() = text.to_string();
+        self.show_status();
+    }
+
+    /// The active problems changed (`health`).
+    fn set_problems(&self, problems: Vec<(Problem, String)>) {
+        *self.problems.borrow_mut() = problems;
+        self.show_status();
+    }
+
+    /// The one place the status line's text is set. The line elides what does not fit and
+    /// shows the whole text in its tooltip.
+    fn show_status(&self) {
+        let text = compose_status(&self.status_message.borrow(), &self.problems.borrow());
         self.window.set_device_status_text(text.into());
     }
 
@@ -631,14 +678,21 @@ impl MainWindowLogic {
     }
 
     fn language_on_click(&self, language: SharedString) {
-        self.config().language = language.to_string();
+        // The lock is held for the change only: the pen threads read the configuration on
+        // every side-button press and must not wait for the disk.
+        let snapshot = {
+            let mut config = self.config();
+            config.language = language.to_string();
+            config.clone()
+        };
         localization::set_language(&language);
-        let saved = self.config().save();
-        if let Err(err) = saved {
+        if let Err(err) = snapshot.save() {
             log::write_err("CONFIG", "Settings save failed", &err);
             return;
         }
         self.apply_localization();
+        // The problem part of the status line is composed from the registry in the new language.
+        self.set_problems(health::active());
         self.refresh_binding_ui();
         let resolver = self.new_resolver();
         self.refresh_pen_list(&resolver, &resolver.resolve_active_inputs());
@@ -649,10 +703,12 @@ impl MainWindowLogic {
     // `no-frame` in the markup is bound to this property, so the window backend swaps the
     // frame (and the markup drops its own header and edge strips) without a restart.
     fn system_title_bar_on_click(&self) {
-        let enabled = !self.config().system_title_bar;
-        self.config().system_title_bar = enabled;
-        let saved = self.config().save();
-        if let Err(err) = saved {
+        let (enabled, snapshot) = {
+            let mut config = self.config();
+            config.system_title_bar = !config.system_title_bar;
+            (config.system_title_bar, config.clone())
+        };
+        if let Err(err) = snapshot.save() {
             self.config().system_title_bar = !enabled;
             log::write_err("CONFIG", "Settings save failed", &err);
             return;
@@ -667,6 +723,7 @@ impl MainWindowLogic {
         window.set_language_menu_item_text(t("Language").into());
         window.set_system_title_bar_menu_item_text(t("SystemTitleBar").into());
         window.set_sync_menu_item_text(t("Sync").into());
+        window.set_exit_menu_item_text(t("ExitApp").into());
         window.set_status_group_text(t("Status").into());
         window.set_detected_pens_group_text(t("DetectedPens").into());
         window.set_refresh_pens_button_text(t("Refresh").into());
@@ -736,5 +793,40 @@ impl MainWindowLogic {
     /// The shared radial host, if it has not been released yet.
     fn radial_menu(&self) -> Option<Arc<RadialMenuHost>> {
         self.radial_menu.borrow().clone()
+    }
+}
+
+/// The status line: the last message and, when problems are active, ` · ⚠ ` and their texts
+/// separated by `; `.
+fn compose_status(message: &str, problems: &[(Problem, String)]) -> String {
+    if problems.is_empty() {
+        return message.to_string();
+    }
+    let texts: Vec<String> = problems.iter().map(|(problem, detail)| problem.text(detail)).collect();
+    let texts = texts.join("; ");
+    if message.is_empty() { format!("⚠ {texts}") } else { format!("{message} · ⚠ {texts}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_is_the_message_alone_without_problems() {
+        assert_eq!(compose_status("Settings saved", &[]), "Settings saved");
+    }
+
+    #[test]
+    fn active_problems_follow_the_message() {
+        let problems = vec![
+            (Problem::PenReader, "ELAN".to_string()),
+            (Problem::RadialMenu, String::new()),
+        ];
+        let text = compose_status("Settings saved", &problems);
+        assert_eq!(
+            text,
+            format!("Settings saved · ⚠ {}; {}", Problem::PenReader.text("ELAN"), Problem::RadialMenu.text(""))
+        );
+        assert!(compose_status("", &problems).starts_with("⚠ "));
     }
 }

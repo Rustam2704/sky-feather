@@ -8,4 +8,5 @@ pub mod pen_screen_mapper;
 pub mod pointer_watch;
 pub mod pressure_curve;
 pub mod raw_button_reader;
+pub mod resume_watch;
 pub mod screenshot_service;

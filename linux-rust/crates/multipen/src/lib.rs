@@ -79,8 +79,8 @@ mod tests {
     use sky_feather_base::pens::{PenCapabilities, PenProfileSource, PenReportLayout};
     use std::path::PathBuf;
 
-    const A: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4063 };
-    const B: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4068 };
+    const A: TabletId = TabletId::new(0x04F3, 0x4063);
+    const B: TabletId = TabletId::new(0x04F3, 0x4068);
 
     fn binding(id: TabletId, node: &str) -> PenInputBinding {
         PenInputBinding {
@@ -112,6 +112,20 @@ mod tests {
         // Two interfaces of one digitizer are still one digitizer.
         assert_eq!(topology(&[binding(A, "/dev/hidraw0"), binding(A, "/dev/hidraw1")]), Topology::Single);
         assert_eq!(topology(&[binding(A, "/dev/hidraw0"), binding(B, "/dev/hidraw1")]), Topology::Multi(2));
+    }
+
+    #[test]
+    fn two_identical_digitizers_are_multi_and_arbitrated_as_two() {
+        let twin = TabletId { instance: 1, ..A };
+        assert_eq!(topology(&[binding(A, "/dev/hidraw0"), binding(twin, "/dev/hidraw1")]), Topology::Multi(2));
+        let mut arbiter = HingeArbiter::default();
+        assert!(arbiter.admit(A, Some(true)));
+        assert!(!arbiter.admit(twin, Some(true)));
+        assert_eq!(arbiter.owner, Some(A));
+        // The twin leaving while it does not own the pen changes nothing; the owner leaving frees it.
+        assert!(arbiter.admit(A, Some(false)));
+        assert!(arbiter.admit(twin, Some(true)));
+        assert_eq!(arbiter.owner, Some(twin));
     }
 
     #[test]

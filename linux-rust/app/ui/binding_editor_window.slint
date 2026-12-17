@@ -27,8 +27,11 @@ export component BindingEditorWindow inherits Window {
     in-out property <int> action-type-index: -1;
     /// While true the next key press becomes the shortcut (captured in Rust).
     in property <bool> capturing: false;
+    /// Why the parameter cannot be saved as it is; empty when it can.
+    in property <string> value-error-text;
 
     callback action-type-changed(int);
+    callback value-edited();
     callback browse-clicked();
     callback capture-clicked();
     callback cancel-clicked();
@@ -36,6 +39,11 @@ export component BindingEditorWindow inherits Window {
 
     public function focus-value() {
         value-scope.focus();
+    }
+
+    // The parameter was typed, captured or browsed: Rust checks it.
+    changed binding-value-text => {
+        root.value-edited();
     }
 
     VerticalLayout {
@@ -115,6 +123,14 @@ export component BindingEditorWindow inherits Window {
                         read-only: root.capturing;
                     }
                 }
+
+                if root.value-error-text != "" && !root.capturing: Text {
+                    text: root.value-error-text;
+                    font-family: Sf.mono;
+                    font-size: 12px;
+                    color: Sf.text;
+                    wrap: word-wrap;
+                }
             }
 
             if root.browse-button-visible: VerticalLayout {
@@ -159,6 +175,7 @@ export component BindingEditorWindow inherits Window {
             SfButton {
                 height: 28px;
                 text: root.save-button-text;
+                enabled: root.value-error-text == "" && !root.capturing;
                 primary: true;
                 pad-x: 20px;
                 clicked => {

@@ -11,7 +11,9 @@
 //! The device node (`eventN`) is not stable, so it is resolved on every call.
 
 use crate::pen_screen_mapper;
+use sky_feather_base::pens::tablet_instance::{instances, physical_device_of_event_node};
 use sky_feather_base::pens::TabletId;
+use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::mpsc::{self, Sender};
@@ -25,9 +27,6 @@ const DEVICE: &str = "org.kde.KWin.InputDevice";
 const MANAGER: &str = "org.kde.KWin.InputDeviceManager";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const PROPERTY: &str = "pressureCurve";
-/// The pen of the owner's laptop (ELAN2513:00 04F3:422B), preferred when several tablet tools exist.
-const PREFERRED_VENDOR: u32 = 0x04F3;
-const PREFERRED_PRODUCT: u32 = 0x422B;
 /// Two curves closer than this in every coordinate are the same curve (KWin keeps six significant digits).
 const SAME_CURVE_TOLERANCE: f64 = 1e-4;
 
@@ -117,7 +116,7 @@ impl Curve {
 pub enum PressureError {
     /// No session bus, KWin not on it, or a call failed.
     Bus(String),
-    /// KWin lists no tablet tool.
+    /// KWin lists no tablet tool that belongs to one of Sky Feather's bound pens.
     NoDevice,
     /// KWin sent a curve string that could not be parsed (or we tried to send one).
     BadCurve(String),
@@ -127,7 +126,7 @@ impl fmt::Display for PressureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PressureError::Bus(message) => write!(f, "KWin D-Bus: {message}"),
-            PressureError::NoDevice => write!(f, "KWin has no tablet tool device"),
+            PressureError::NoDevice => write!(f, "KWin has no tablet tool of a pen Sky Feather reads"),
             PressureError::BadCurve(text) => write!(f, "unreadable pressure curve {text:?}"),
         }
     }
@@ -142,26 +141,40 @@ struct Candidate {
     tablet_tool: bool,
     vendor: u32,
     product: u32,
+    /// Which of identical tablet tools this is (see `TabletId::instance`); 0 for any other device.
+    instance: u16,
 }
 
-/// The tablet tools of the digitizers in `pens`, in KWin's order. When none of
-/// them is known to KWin: the preferred pen if present, else the first tablet tool.
+/// The tablet tools of the digitizers in `pens`, in KWin's order. Empty when none of
+/// them is known to KWin: another tablet is never chosen in their place.
 fn choose_devices<'a>(candidates: &'a [Candidate], pens: &[TabletId]) -> Vec<&'a Candidate> {
     let tools = || candidates.iter().filter(|c| c.tablet_tool);
     let is_pen = |c: &Candidate| {
         pens.iter().any(|pen| {
-            u32::try_from(pen.vendor_id).is_ok_and(|v| v == c.vendor) && u32::try_from(pen.product_id).is_ok_and(|p| p == c.product)
+            u32::try_from(pen.vendor_id).is_ok_and(|v| v == c.vendor)
+                && u32::try_from(pen.product_id).is_ok_and(|p| p == c.product)
+                && pen.instance == c.instance
         })
     };
-    let bound: Vec<&Candidate> = tools().filter(|c| is_pen(c)).collect();
-    if !bound.is_empty() {
-        return bound;
+    tools().filter(|c| is_pen(c)).collect()
+}
+
+/// Gives the identical tablet tools (same vendor:product) their instance by the path of the
+/// physical device (`physical[i]` belongs to `candidates[i]`), the rule the hidraw side and
+/// the output binding number them with. Only tablet tools count, as in the binding reader.
+fn number_twins(candidates: &mut [Candidate], physical: &[Option<PathBuf>]) {
+    let tools: Vec<usize> = (0..candidates.len()).filter(|&i| candidates[i].tablet_tool).collect();
+    let keys: Vec<(i32, i32, Option<&Path>)> = tools
+        .iter()
+        .map(|&i| {
+            let id = |v: u32| i32::try_from(v).unwrap_or(0);
+            (id(candidates[i].vendor), id(candidates[i].product), physical.get(i).and_then(|p| p.as_deref()))
+        })
+        .collect();
+    let numbered = instances(&keys);
+    for (&i, instance) in tools.iter().zip(numbered) {
+        candidates[i].instance = instance;
     }
-    tools()
-        .find(|c| c.vendor == PREFERRED_VENDOR && c.product == PREFERRED_PRODUCT)
-        .or_else(|| tools().next())
-        .into_iter()
-        .collect()
 }
 
 fn bus<E: fmt::Display>(context: &str) -> impl FnOnce(E) -> PressureError + '_ {
@@ -175,6 +188,7 @@ fn find_devices(connection: &Connection) -> Result<Vec<String>, PressureError> {
         .map_err(bus("devicesSysNames"))
         .and_then(|value| Vec::<String>::try_from(value).map_err(bus("devicesSysNames")))?;
     let mut candidates = Vec::new();
+    let mut physical = Vec::new();
     for name in names {
         let path = format!("{ROOT}/{name}");
         // A device removed between the list and this call is simply skipped.
@@ -189,9 +203,12 @@ fn find_devices(connection: &Connection) -> Result<Vec<String>, PressureError> {
             tablet_tool: value("tabletTool").and_then(|v| bool::try_from(v).ok()).unwrap_or(false),
             vendor: value("vendor").and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
             product: value("product").and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+            instance: 0,
             path,
         });
+        physical.push(physical_device_of_event_node(&name));
     }
+    number_twins(&mut candidates, &physical);
     let paths: Vec<String> =
         choose_devices(&candidates, &pen_screen_mapper::active_pens()).into_iter().map(|c| c.path.clone()).collect();
     if paths.is_empty() {
@@ -428,21 +445,21 @@ mod tests {
     }
 
     fn tool(path: &str, tablet_tool: bool, vendor: u32, product: u32) -> Candidate {
-        Candidate { path: path.into(), tablet_tool, vendor, product }
+        Candidate { path: path.into(), tablet_tool, vendor, product, instance: 0 }
     }
 
     fn paths(chosen: Vec<&Candidate>) -> Vec<&str> {
         chosen.into_iter().map(|c| c.path.as_str()).collect()
     }
 
-    const MAIN: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4063 };
-    const LOWER: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4068 };
+    const MAIN: TabletId = TabletId::new(0x04F3, 0x4063);
+    const LOWER: TabletId = TabletId::new(0x04F3, 0x4068);
 
     #[test]
     fn devices_of_two_bound_pens_both_chosen_in_kwin_order() {
         let all = [
             tool("/lower", true, 0x04F3, 0x4068),
-            tool("/other", true, PREFERRED_VENDOR, PREFERRED_PRODUCT),
+            tool("/other", true, 0x04F3, 0x422B),
             tool("/main", true, 0x04F3, 0x4063),
         ];
         assert_eq!(paths(choose_devices(&all, &[MAIN, LOWER])), vec!["/lower", "/main"]);
@@ -450,28 +467,41 @@ mod tests {
     }
 
     #[test]
-    fn without_pens_the_preferred_or_first_tool_is_chosen() {
-        let all = [
-            tool("/a", false, PREFERRED_VENDOR, PREFERRED_PRODUCT),
-            tool("/b", true, 1, 2),
-            tool("/c", true, PREFERRED_VENDOR, PREFERRED_PRODUCT),
-        ];
-        assert_eq!(paths(choose_devices(&all, &[])), vec!["/c"]);
-        assert_eq!(paths(choose_devices(&all[..2], &[])), vec!["/b"]);
-        assert!(choose_devices(&all[..1], &[]).is_empty());
-        assert!(choose_devices(&[], &[]).is_empty());
+    fn a_tablet_that_is_none_of_the_bound_pens_is_never_chosen() {
+        let all = [tool("/a", false, 0x04F3, 0x422B), tool("/b", true, 1, 2), tool("/c", true, 0x04F3, 0x422B)];
+        // No bound pens: nothing, whatever tablets KWin has.
+        assert!(choose_devices(&all, &[]).is_empty());
+        // Bound pens unknown to KWin: nothing, not the first tool and not a preferred model.
+        assert!(choose_devices(&all, &[MAIN, LOWER]).is_empty());
+        assert!(choose_devices(&all[..2], &[MAIN]).is_empty());
+        assert!(choose_devices(&[], &[MAIN]).is_empty());
     }
 
     #[test]
-    fn pens_unknown_to_kwin_fall_back_to_the_preferred_or_first_tool() {
-        let all = [tool("/b", true, 1, 2), tool("/c", true, PREFERRED_VENDOR, PREFERRED_PRODUCT)];
-        assert_eq!(paths(choose_devices(&all, &[MAIN, LOWER])), vec!["/c"]);
-        assert_eq!(paths(choose_devices(&all[..1], &[MAIN])), vec!["/b"]);
+    fn identical_tablet_tools_are_told_apart_by_the_physical_device() {
+        let mut all = [
+            tool("/b", true, 0x04F3, 0x4063),
+            tool("/a", true, 0x04F3, 0x4063),
+            tool("/touch", false, 0x04F3, 0x4063),
+            tool("/lower", true, 0x04F3, 0x4068),
+        ];
+        let physical = [
+            Some(PathBuf::from("/sys/devices/b/i2c-ELAN9008:00")),
+            Some(PathBuf::from("/sys/devices/a/i2c-ELAN9008:00")),
+            Some(PathBuf::from("/sys/devices/c/i2c-ELAN9008:00")),
+            Some(PathBuf::from("/sys/devices/d/i2c-ELAN9009:00")),
+        ];
+        number_twins(&mut all, &physical);
+        assert_eq!(all.iter().map(|c| c.instance).collect::<Vec<_>>(), vec![1, 0, 0, 0]);
+        let second = TabletId { instance: 1, ..MAIN };
+        assert_eq!(paths(choose_devices(&all, &[second])), vec!["/b"]);
+        assert_eq!(paths(choose_devices(&all, &[MAIN])), vec!["/a"]);
+        assert_eq!(paths(choose_devices(&all, &[MAIN, second, LOWER])), vec!["/b", "/a", "/lower"]);
     }
 
     #[test]
     fn non_tablet_devices_are_never_chosen() {
-        let all = [tool("/kbd", false, 0x04F3, 0x4063), tool("/touch", false, PREFERRED_VENDOR, PREFERRED_PRODUCT)];
+        let all = [tool("/kbd", false, 0x04F3, 0x4063), tool("/touch", false, 0x04F3, 0x4068)];
         assert!(choose_devices(&all, &[MAIN]).is_empty());
         assert!(choose_devices(&all, &[]).is_empty());
         let mixed = [tool("/kbd", false, 0x04F3, 0x4063), tool("/pen", true, 0x04F3, 0x4063)];

@@ -14,6 +14,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use evdev::{AbsoluteAxisCode, AttributeSet, Device, EventType, InputEvent, KeyCode, RelativeAxisCode};
+use sky_feather_base::health::{self, Problem};
 use sky_feather_base::log;
 
 use crate::action_executor::VIRTUAL_DEVICE_NAME;
@@ -111,6 +112,7 @@ pub fn is_watched(caps: &Capabilities) -> bool {
 /// none at all could be opened one line is logged.
 pub fn open_pointer_devices() -> Vec<Device> {
     let mut devices = Vec::new();
+    let mut unreadable = 0;
     if let Ok(entries) = fs::read_dir("/sys/class/input") {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
@@ -118,15 +120,27 @@ pub fn open_pointer_devices() -> Vec<Device> {
             if !event.starts_with("event") || !Capabilities::from_sysfs(&event).is_some_and(|c| is_watched(&c)) {
                 continue;
             }
-            if let Some(device) = open_read_only(&Path::new("/dev/input").join(&*event)) {
-                devices.push(device);
+            match open_read_only(&Path::new("/dev/input").join(&*event)) {
+                Some(device) => devices.push(device),
+                None => unreadable += 1,
             }
         }
     }
-    if devices.is_empty() {
-        log::write("RADIAL", "outside-click dismiss unavailable: no readable pointing device");
-    }
+    report_access(devices.len(), unreadable);
     devices
+}
+
+/// A problem only when pointing devices exist and none of them can be read (no access);
+/// a machine with no mouse or touchpad has nothing to dismiss with. Logged once per change.
+fn report_access(readable: usize, unreadable: usize) {
+    if readable == 0 && unreadable > 0 {
+        if !health::active().iter().any(|(problem, _)| *problem == Problem::OutsideClick) {
+            log::write("RADIAL", "outside-click dismiss unavailable: no readable mouse or touchpad");
+        }
+        health::report(Problem::OutsideClick, "");
+    } else {
+        health::clear(Problem::OutsideClick);
+    }
 }
 
 /// `Device::open` tries read-write first, so the node is opened here with read access

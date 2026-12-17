@@ -15,7 +15,7 @@ use sky_feather_base::{log, Config, Point};
 use sky_feather_input::action_executor;
 use sky_feather_input::pointer_watch::{self, PressDetector};
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState, FrameCallbackData},
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
     delegate_registry,
     output::{OutputHandler, OutputInfo, OutputState},
     reexports::client::{
@@ -179,6 +179,34 @@ fn output_rect(info: &OutputInfo) -> Option<OutputRect> {
     Some((x, y, mode.dimensions.0 / scale, mode.dimensions.1 / scale))
 }
 
+/// The corner of the output the menu was shown on, as the compositor placed it (global
+/// logical coordinates).
+type OutputCorner = (i32, i32);
+
+/// Where `origin` goes when the output the menu is shown on has moved to `now`: it moves
+/// with the output (the layer margin is relative to the output, `origin` is global).
+/// `None` when the output is gone or has no usable geometry any more.
+fn origin_after_output_change(
+    origin: (i32, i32), was: OutputCorner, now: Option<OutputRect>,
+) -> Option<(i32, i32)> {
+    let (left, top, _, _) = now?;
+    Some((origin.0 + (left - was.0), origin.1 + (top - was.1)))
+}
+
+/// The rectangles of a disc of `radius` around `(cx, cy)`, one per pixel row, as
+/// `(x, y, width, height)`: the shape the menu's surface takes input in. Everything
+/// outside it is transparent and must let clicks through to the application below.
+fn disc_rows(cx: i32, cy: i32, radius: i32) -> Vec<(i32, i32, i32, i32)> {
+    let r = f64::from(radius);
+    (-radius..radius)
+        .filter_map(|row| {
+            let dy = f64::from(row) + 0.5;
+            let half = (r * r - dy * dy).max(0.0).sqrt().ceil() as i32;
+            (half > 0).then_some((cx - half, cy + row, 2 * half, 1))
+        })
+        .collect()
+}
+
 pub struct RadialWindow {
     config: Config,
     qh: QueueHandle<RadialWindow>,
@@ -197,6 +225,9 @@ pub struct RadialWindow {
     configured: bool,
     /// The window's top-left corner in global logical coordinates.
     origin: (i32, i32),
+    /// The output the surface is on and that output's corner when `origin` was derived;
+    /// `None` while the menu is hidden.
+    shown_on: Option<(wl_output::WlOutput, OutputCorner)>,
     /// Integer buffer scale of the current surface.
     scale: i32,
     /// Something changed since the last frame that was drawn.
@@ -258,6 +289,7 @@ impl RadialWindow {
             layer: None,
             configured: false,
             origin: (0, 0),
+            shown_on: None,
             scale: 1,
             dirty: false,
             frame: None,
@@ -333,6 +365,7 @@ impl RadialWindow {
         let y = center_y - half;
 
         self.origin = (x, y);
+        self.shown_on = Some((output.clone(), (left, top)));
         self.scale = *output_scale;
         self.configured = false;
 
@@ -352,6 +385,17 @@ impl RadialWindow {
         // reach THAT app, not this window.
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_exclusive_zone(-1);
+        // Input only on the visible disc: a click on the transparent corners of the square
+        // belongs to the application below, not to the menu.
+        match Region::new(&self.compositor) {
+            Ok(region) => {
+                for (rx, ry, rw, rh) in disc_rows(CX as i32, CY as i32, OUTER.ceil() as i32) {
+                    region.add(rx, ry, rw, rh);
+                }
+                layer.set_input_region(Some(region.wl_region()));
+            }
+            Err(e) => log::write("RADIAL", &format!("input region unavailable: {e}")),
+        }
         if layer.set_buffer_scale(self.scale as u32).is_err() {
             log::write("RADIAL", "wl_surface buffer scale unsupported");
         }
@@ -411,6 +455,27 @@ impl RadialWindow {
         }
     }
 
+    /// The layout of the output the menu is shown on changed: `origin` (global) follows it,
+    /// so the sector under the pen is still the sector that is drawn there. An output that
+    /// is gone, or has no geometry, takes the menu down.
+    fn output_changed(&mut self, output: &wl_output::WlOutput) {
+        let Some((shown, corner)) = &self.shown_on else { return };
+        if shown != output {
+            return;
+        }
+        let corner = *corner;
+        let now = self.output_state.info(output).and_then(|info| output_rect(&info));
+        match origin_after_output_change(self.origin, corner, now) {
+            Some(origin) => {
+                self.origin = origin;
+                if let Some((_, shown_corner)) = &mut self.shown_on {
+                    *shown_corner = now.map_or(corner, |(left, top, _, _)| (left, top));
+                }
+            }
+            None => self.hide_menu(),
+        }
+    }
+
     /// A mouse or touchpad press: the menu's own surface handles its clicks through
     /// `wl_pointer`; anywhere else dismisses the menu.
     fn on_outside_press(&mut self) {
@@ -429,6 +494,7 @@ impl RadialWindow {
         // Dropping the layer surface unmaps it; a new one is created on the next show.
         self.layer = None;
         self.pointer_over_menu = false;
+        self.shown_on = None;
         self.configured = false;
         // The frame callbacks stop with the surface: the hover rendering ends with it.
         self.hover_rendering = false;
@@ -766,9 +832,13 @@ impl OutputHandler for RadialWindow {
 
     fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
 
-    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
+    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.output_changed(&output);
+    }
 
-    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.output_changed(&output);
+    }
 }
 
 impl LayerShellHandler for RadialWindow {
@@ -877,6 +947,29 @@ smithay_client_toolkit::delegate_dispatch2!(RadialWindow);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_follows_a_moved_output_and_a_vanished_one_hides_the_menu() {
+        assert_eq!(origin_after_output_change((100, 50), (0, 0), Some((1920, 0, 1920, 1080))), Some((2020, 50)));
+        assert_eq!(origin_after_output_change((100, 50), (10, 20), Some((10, 20, 800, 600))), Some((100, 50)));
+        assert_eq!(origin_after_output_change((100, 50), (0, 0), None), None);
+    }
+
+    #[test]
+    fn input_region_is_the_disc_not_the_square() {
+        let rows = disc_rows(189, 189, 180);
+        let hit = |x: i32, y: i32| rows.iter().any(|&(rx, ry, rw, rh)| x >= rx && x < rx + rw && y >= ry && y < ry + rh);
+        assert!(hit(189, 189));
+        assert!(hit(189 + 179, 189));
+        assert!(hit(189, 189 - 179));
+        // the transparent corners of the 378 px square pass clicks through
+        assert!(!hit(5, 5) && !hit(372, 5) && !hit(5, 372) && !hit(372, 372));
+        // nothing outside the disc by more than a couple of pixels
+        for &(rx, ry, rw, _) in &rows {
+            let (dx, dy) = (f64::from(rx - 189).abs().max(f64::from(rx + rw - 189).abs()), f64::from(ry - 189).abs().max(f64::from(ry + 1 - 189).abs()));
+            assert!((dx * dx + dy * dy).sqrt() <= 182.0, "row {ry}");
+        }
+    }
 
     #[test]
     fn point_in_a_gap_opens_on_the_nearer_output() {

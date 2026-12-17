@@ -6,6 +6,7 @@
 use crate::screenshot_service;
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode};
+use sky_feather_base::health::{self, Problem};
 use sky_feather_base::{log, ActionKind};
 use std::path::Path;
 use std::process::Command;
@@ -45,6 +46,23 @@ const KEYPAD_DIGITS: [KeyCode; 10] = [
     KeyCode::KEY_KP5, KeyCode::KEY_KP6, KeyCode::KEY_KP7, KeyCode::KEY_KP8, KeyCode::KEY_KP9,
 ];
 
+/// Single-character tokens for the punctuation keys (US positions; `+` is the separator,
+/// so the plus key is written `PLUS` or `OEM_PLUS`). Not in the original, which only knew
+/// the `OEM_*` names and dropped anything else.
+const PUNCTUATION: &[(u8, KeyCode)] = &[
+    (b'-', KeyCode::KEY_MINUS),
+    (b'=', KeyCode::KEY_EQUAL),
+    (b';', KeyCode::KEY_SEMICOLON),
+    (b'\'', KeyCode::KEY_APOSTROPHE),
+    (b'[', KeyCode::KEY_LEFTBRACE),
+    (b']', KeyCode::KEY_RIGHTBRACE),
+    (b'\\', KeyCode::KEY_BACKSLASH),
+    (b',', KeyCode::KEY_COMMA),
+    (b'.', KeyCode::KEY_DOT),
+    (b'/', KeyCode::KEY_SLASH),
+    (b'`', KeyCode::KEY_GRAVE),
+];
+
 /// The named tokens of the chord table (upper case).
 const NAMED_KEYS: &[(&str, KeyCode)] = &[
     ("CTRL", KeyCode::KEY_LEFTCTRL),
@@ -69,6 +87,7 @@ const NAMED_KEYS: &[(&str, KeyCode)] = &[
     ("RIGHT", KeyCode::KEY_RIGHT),
     ("DOWN", KeyCode::KEY_DOWN),
     ("OEM_PLUS", KeyCode::KEY_EQUAL),
+    ("PLUS", KeyCode::KEY_EQUAL),
     ("OEM_MINUS", KeyCode::KEY_MINUS),
     ("OEM_COMMA", KeyCode::KEY_COMMA),
     ("OEM_PERIOD", KeyCode::KEY_DOT),
@@ -96,13 +115,19 @@ fn ensure_device(slot: &mut Option<VirtualDevice>) -> bool {
     if slot.is_some() {
         return true;
     }
+    // Retried on every action (the user's next press is the event); reported and logged
+    // once per failure, cleared by the first success.
     match create_device() {
         Ok(created) => {
             *slot = Some(created);
+            health::clear(Problem::VirtualInput);
             true
         }
         Err(err) => {
-            log::write_err("ACTION", "Could not create the uinput virtual device", &err);
+            if !health::active().iter().any(|(problem, _)| *problem == Problem::VirtualInput) {
+                log::write_err("ACTION", "Could not create the uinput virtual device", &err);
+            }
+            health::report(Problem::VirtualInput, err.to_string());
             false
         }
     }
@@ -193,12 +218,30 @@ fn send_chord(chord: &str) {
     emit_press_release(&presses, &releases);
 }
 
+/// The keys of `chord`, or none when any token is not a known key: a chord with an unknown
+/// token is rejected whole (logged), never shortened to the keys that are known — `Ctrl+=`
+/// cut to a lone `Ctrl`, or `Win+;` to `Win`, would fire a different action.
 fn parse_chord(chord: &str) -> Vec<KeyCode> {
+    match try_parse_chord(chord) {
+        Ok(keys) => keys,
+        Err(token) => {
+            log::write("ACTION", &format!("Chord \"{chord}\" not sent: unknown key \"{token}\""));
+            Vec::new()
+        }
+    }
+}
+
+/// Whether every token of `chord` is a known key (for validating a binding as it is typed).
+pub fn chord_is_valid(chord: &str) -> bool {
+    try_parse_chord(chord).is_ok_and(|keys| !keys.is_empty())
+}
+
+fn try_parse_chord(chord: &str) -> Result<Vec<KeyCode>, String> {
     chord
         .split('+')
         .map(str::trim)
         .filter(|token| !token.is_empty())
-        .filter_map(to_key_code)
+        .map(|token| to_key_code(token).ok_or_else(|| token.to_string()))
         .collect()
 }
 
@@ -246,7 +289,11 @@ fn to_key_code(value: &str) -> Option<KeyCode> {
         match bytes[0] {
             letter @ b'A'..=b'Z' => return Some(LETTERS[usize::from(letter - b'A')]),
             digit @ b'0'..=b'9' => return Some(DIGITS[usize::from(digit - b'0')]),
-            _ => {}
+            _ => {
+                if let Some((_, key)) = PUNCTUATION.iter().find(|(c, _)| *c == bytes[0]) {
+                    return Some(*key);
+                }
+            }
         }
     }
     if let Some(rest) = value.strip_prefix('F') {
@@ -276,5 +323,18 @@ mod tests {
     fn parses_mouse_and_keyboard_chords() {
         assert_eq!(parse_chord("ALT+RMB"), vec![KeyCode::KEY_LEFTALT, KeyCode::BTN_RIGHT]);
         assert_eq!(parse_chord("ctrl + z"), vec![KeyCode::KEY_LEFTCTRL, KeyCode::KEY_Z]);
+    }
+
+    #[test]
+    fn punctuation_keys_and_unknown_tokens() {
+        assert_eq!(parse_chord("Ctrl+="), vec![KeyCode::KEY_LEFTCTRL, KeyCode::KEY_EQUAL]);
+        assert_eq!(parse_chord("Ctrl+-"), vec![KeyCode::KEY_LEFTCTRL, KeyCode::KEY_MINUS]);
+        assert_eq!(parse_chord("Win+;"), vec![KeyCode::KEY_LEFTMETA, KeyCode::KEY_SEMICOLON]);
+        assert_eq!(parse_chord("Ctrl+Plus"), vec![KeyCode::KEY_LEFTCTRL, KeyCode::KEY_EQUAL]);
+        // One unknown token rejects the whole chord instead of sending a lone modifier.
+        assert_eq!(parse_chord("Ctrl+Hyper"), Vec::<KeyCode>::new());
+        assert!(!chord_is_valid("Ctrl+Hyper"));
+        assert!(!chord_is_valid(""));
+        assert!(chord_is_valid("Alt+RMB"));
     }
 }

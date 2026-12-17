@@ -13,6 +13,7 @@
 //! offsets and masks the layout describes.
 
 use crate::pen_screen_mapper;
+use sky_feather_base::health::{self, Problem};
 use sky_feather_base::localization::t;
 use sky_feather_base::pens::{PenInputBinding, PenReportLayout, TabletId};
 use sky_feather_base::{log, Point};
@@ -273,25 +274,53 @@ struct Shared {
 
 impl Shared {
     /// Records the state of one node (`None` removes it) and, when that changed
-    /// anything, reports the status of all of them: OK only when every node reads.
+    /// anything, reports the status of all of them.
     fn set_node_status(&self, node: &Path, keyword: &str, ok: Option<bool>) {
-        let aggregate = {
+        self.update_status(|status| match ok {
+            Some(ok) => status.insert(node.to_path_buf(), (keyword.to_owned(), ok)) != Some((keyword.to_owned(), ok)),
+            None => status.remove(node).is_some(),
+        });
+    }
+
+    /// Forgets the status of every node that is not in `wanted` (its digitizer is gone).
+    fn prune_status(&self, wanted: &HashSet<PathBuf>) {
+        self.update_status(|status| {
+            let before = status.len();
+            status.retain(|node, _| wanted.contains(node));
+            status.len() != before
+        });
+    }
+
+    /// Applies `change` (true when it changed anything) and then reports the aggregate: a
+    /// lasting failure goes to the problem registry, naming the pens that do not read, and
+    /// is cleared when every known node reads (or none is known); the one-off "raw input OK"
+    /// message goes to the status line.
+    fn update_status(&self, change: impl FnOnce(&mut NodeStatus) -> bool) {
+        // The registry is told while the status lock is still held: two threads that change
+        // the status cannot publish their aggregates out of order. The registry's listener only
+        // posts to the UI thread and never takes this lock.
+        let all_read = {
             let mut status = self.status.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let changed = match ok {
-                Some(ok) => status.insert(node.to_path_buf(), (keyword.to_owned(), ok)) != Some((keyword.to_owned(), ok)),
-                None => status.remove(node).is_some(),
-            };
-            if !changed {
+            if !change(&mut status) {
                 return;
             }
-            failed_keywords(&status)
-        };
-        match aggregate {
-            Some(Ok(())) => (self.handlers.status_changed)(t("ButtonsRawInput")),
-            Some(Err(failed)) => {
-                (self.handlers.status_changed)(format!("{} ({})", t("ButtonsRegisterFailed"), failed.join(", ")));
+            match failed_keywords(&status) {
+                None => {
+                    health::clear(Problem::PenReader);
+                    false
+                }
+                Some(Ok(())) => {
+                    health::clear(Problem::PenReader);
+                    true
+                }
+                Some(Err(failed)) => {
+                    health::report(Problem::PenReader, failed.join(", "));
+                    false
+                }
             }
-            None => {}
+        };
+        if all_read {
+            (self.handlers.status_changed)(t("ButtonsRawInput"));
         }
     }
 
@@ -310,8 +339,30 @@ impl Shared {
 
     /// Tells the arbiter, if one is set, that `id` stopped.
     fn forget(&self, id: TabletId) {
+        self.forget_all(&[id]);
+    }
+
+    /// Tells the arbiter, if one is set, that every digitizer of `ids` stopped reporting.
+    fn forget_all(&self, ids: &[TabletId]) {
         if let Some(arbiter) = self.arbiter.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
-            arbiter.forget(id);
+            for &id in ids {
+                arbiter.forget(id);
+            }
+        }
+    }
+
+    /// No digitizer sees the pen any more (the machine woke from suspend: a digitizer that went
+    /// quiet in range never reports out of range). Clears the set and, if the pen was in range,
+    /// reports that it left, so what the pen opened (the radial menu) closes.
+    fn reset_range(&self) {
+        let was_in_range = {
+            let mut set = self.in_range.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let was = !set.is_empty();
+            set.clear();
+            was
+        };
+        if was_in_range {
+            (self.handlers.pen_left_range)();
         }
     }
 
@@ -337,13 +388,29 @@ impl Shared {
     }
 }
 
-/// The running reader threads of one digitizer. Dropping the write end of the
-/// stop pipe wakes every thread's `poll`; the threads are then joined.
+/// The running reader threads of one digitizer, one per node. Dropping the write end of
+/// the stop pipe wakes every thread's `poll`; the threads are then joined. A node whose
+/// thread ended on its own (it could not be opened, or its device hung up) is started again
+/// in place by [`Digitizer::revive`], without touching the other nodes.
 struct Digitizer {
     binding: PenInputBinding,
     state: Arc<Mutex<DigitizerState>>,
     stop: Option<PipeWriter>,
-    threads: Vec<JoinHandle<()>>,
+    /// The read end of the stop pipe, cloned for every thread that is (re)started.
+    stop_reader: PipeReader,
+    readers: Vec<(PathBuf, JoinHandle<()>)>,
+}
+
+/// Whether a node's reader thread has to be started: none runs and the node exists (a
+/// node that is gone is removed by udev's event, not read).
+fn needs_reader(running: bool, node_exists: bool) -> bool {
+    !running && node_exists
+}
+
+/// What a reader that ended on its own leaves in the node status: a node that still exists
+/// cannot be read (reported, and started again on the next event); one that is gone is removed.
+fn status_after_exit(node_exists: bool) -> Option<bool> {
+    node_exists.then_some(false)
 }
 
 impl Digitizer {
@@ -353,41 +420,53 @@ impl Digitizer {
             Ok(pair) => pair,
             Err(err) => {
                 log::write_err("RAW-PEN", "Could not create the stop pipe", &err);
-                (shared.handlers.status_changed)(t("ButtonsRegisterFailed"));
+                for node in &binding.nodes {
+                    shared.set_node_status(node, &binding.device_keyword, Some(false));
+                }
                 return None;
             }
         };
         let state = Arc::new(Mutex::new(DigitizerState::new(binding.id, binding.layout)));
-        let mut threads = Vec::new();
-        for node in &binding.nodes {
-            let node = node.clone();
-            let stop = match stop_reader.try_clone() {
+        let mut digitizer = Self { binding, state, stop: Some(stop_writer), stop_reader, readers: Vec::new() };
+        digitizer.revive(shared);
+        if digitizer.readers.is_empty() {
+            log::write("RAW-PEN", &format!("no hidraw node of {} could be read", digitizer.binding.device_keyword));
+            return None;
+        }
+        Some(digitizer)
+    }
+
+    /// Starts the reader of every node that has none running. A node that failed to open is
+    /// tried again; the readers that run are left alone.
+    fn revive(&mut self, shared: &Arc<Shared>) {
+        for node in self.binding.nodes.clone() {
+            let position = self.readers.iter().position(|(path, _)| *path == node);
+            let running = position.is_some_and(|i| !self.readers[i].1.is_finished());
+            if !needs_reader(running, node.exists()) {
+                continue;
+            }
+            let stop = match self.stop_reader.try_clone() {
                 Ok(stop) => stop,
                 Err(err) => {
                     log::write_err("RAW-PEN", "Could not clone the stop pipe", &err);
                     continue;
                 }
             };
-            let shared = Arc::clone(shared);
-            let state = Arc::clone(&state);
-            let keyword = binding.device_keyword.clone();
-            threads.push(std::thread::spawn(move || read_node(&shared, &state, &node, &keyword, stop)));
+            if let Some(i) = position {
+                let _ = self.readers.remove(i).1.join();
+            }
+            let (shared, state) = (Arc::clone(shared), Arc::clone(&self.state));
+            let keyword = self.binding.device_keyword.clone();
+            let path = node.clone();
+            let thread = std::thread::spawn(move || read_node(&shared, &state, &path, &keyword, stop));
+            self.readers.push((node, thread));
         }
-        let Some(threads) = any_started(threads) else {
-            log::write("RAW-PEN", &format!("no hidraw node of {} could be read", binding.device_keyword));
-            return None;
-        };
-        Some(Self { binding, state, stop: Some(stop_writer), threads })
-    }
-
-    fn is_alive(&self) -> bool {
-        self.threads.iter().all(|thread| !thread.is_finished())
     }
 
     /// Stops the threads, then releases what this digitizer held.
     fn stop(mut self, shared: &Shared) {
         drop(self.stop.take());
-        for thread in self.threads.drain(..) {
+        for (_, thread) in self.readers.drain(..) {
             let _ = thread.join();
         }
         // A node that could not be opened keeps its failed entry until its digitizer stops.
@@ -401,31 +480,44 @@ impl Digitizer {
     }
 }
 
-/// The reader threads of a digitizer, or `None` when not one was started.
-fn any_started<T>(threads: Vec<T>) -> Option<Vec<T>> {
-    if threads.is_empty() { None } else { Some(threads) }
-}
-
 /// Which running digitizers to stop (indexes into `current`) and which wanted
-/// bindings to start (indexes into `wanted`). A running digitizer is kept only
-/// when it is alive and its binding is wanted unchanged.
-fn reconcile(current: &[(&PenInputBinding, bool)], wanted: &[PenInputBinding]) -> (Vec<usize>, Vec<usize>) {
-    let keep = |&(binding, alive): &(&PenInputBinding, bool)| alive && wanted.contains(binding);
-    let stop = (0..current.len()).filter(|&i| !keep(&current[i])).collect();
-    let start = (0..wanted.len())
-        .filter(|&j| !current.iter().any(|entry| keep(entry) && *entry.0 == wanted[j]))
-        .collect();
+/// bindings to start (indexes into `wanted`). A running digitizer is kept whenever its
+/// binding is wanted unchanged: whether its readers run is [`Digitizer::revive`]'s business,
+/// so one node that cannot be read never tears down a healthy one.
+fn reconcile(current: &[&PenInputBinding], wanted: &[PenInputBinding]) -> (Vec<usize>, Vec<usize>) {
+    let stop = (0..current.len()).filter(|&i| !wanted.contains(current[i])).collect();
+    let start = (0..wanted.len()).filter(|&j| !current.iter().any(|&binding| *binding == wanted[j])).collect();
     (stop, start)
 }
 
-pub struct RawButtonReader {
+/// The running digitizers and the state they share; also reached by the resume watcher.
+struct Inner {
     shared: Arc<Shared>,
     running: Mutex<Vec<Digitizer>>,
 }
 
+impl Inner {
+    /// The machine woke from suspend. No digitizer owns the pen or sees it any more (one that
+    /// went quiet without an out-of-range report would keep both for good), and a reader whose
+    /// device hung up or errored while its node stayed starts again.
+    fn resumed(&self) {
+        self.shared.reset_range();
+        let mut running = self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ids: Vec<TabletId> = running.iter().map(|digitizer| digitizer.binding.id).collect();
+        self.shared.forget_all(&ids);
+        for digitizer in running.iter_mut() {
+            digitizer.revive(&self.shared);
+        }
+    }
+}
+
+pub struct RawButtonReader {
+    inner: Arc<Inner>,
+}
+
 impl RawButtonReader {
     pub fn new(handlers: Handlers) -> Self {
-        Self {
+        let inner = Arc::new(Inner {
             shared: Arc::new(Shared {
                 handlers,
                 in_range: Mutex::new(HashSet::new()),
@@ -433,46 +525,60 @@ impl RawButtonReader {
                 arbiter: Mutex::new(None),
             }),
             running: Mutex::new(Vec::new()),
+        });
+        let weak = Arc::downgrade(&inner);
+        let watching = crate::resume_watch::watch(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.resumed();
+            }
+        });
+        if let Err(err) = watching {
+            log::write("RAW-PEN", &format!("resume from suspend is not watched ({err}); readers restart on the next device event"));
         }
+        Self { inner }
     }
 
     /// Sets (or with `None` removes) the arbiter that decides which digitizer's
     /// input counts when several see the pen. Without one every event passes.
     pub fn set_arbiter(&self, arbiter: Option<Box<dyn DigitizerArbiter>>) {
-        *self.shared.arbiter.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = arbiter;
+        *self.inner.shared.arbiter.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = arbiter;
     }
 
-    /// Binds the reader to the given digitizers. A digitizer that is unchanged
-    /// and still alive keeps running (a hot-plug of some other HID device must
-    /// not lose the state of a pen that is touching the screen); a removed,
-    /// changed or dead one is stopped and released; a new one starts on a fresh
-    /// state. An empty list stops everything. Safe to call at any time (e.g. on
-    /// hotplug).
+    /// Binds the reader to the given digitizers. A digitizer whose binding is unchanged
+    /// keeps running (a hot-plug of some other HID device must not lose the state of a pen
+    /// that is touching the screen); only its nodes that are not being read are started
+    /// again. A removed or changed one is stopped and released; a new one starts on a fresh
+    /// state. An empty list stops everything. Safe to call at any time (e.g. on hotplug).
     pub fn configure(&self, bindings: Vec<PenInputBinding>) {
-        let mut running = self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let shared = &self.inner.shared;
+        let mut running = self.inner.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (stop, start) = {
-            let current: Vec<(&PenInputBinding, bool)> =
-                running.iter().map(|digitizer| (&digitizer.binding, digitizer.is_alive())).collect();
+            let current: Vec<&PenInputBinding> = running.iter().map(|digitizer| &digitizer.binding).collect();
             reconcile(&current, &bindings)
         };
         for index in stop.into_iter().rev() {
-            running.remove(index).stop(&self.shared);
+            running.remove(index).stop(shared);
         }
+        for digitizer in running.iter_mut() {
+            digitizer.revive(shared);
+        }
+        let wanted: HashSet<PathBuf> = bindings.iter().flat_map(|binding| binding.nodes.iter().cloned()).collect();
         for (index, binding) in bindings.into_iter().enumerate() {
             if start.contains(&index) {
-                if let Some(digitizer) = Digitizer::start(&self.shared, binding) {
+                if let Some(digitizer) = Digitizer::start(shared, binding) {
                     running.push(digitizer);
                 }
             }
         }
+        shared.prune_status(&wanted);
     }
 }
 
 impl Drop for RawButtonReader {
     fn drop(&mut self) {
-        let running = self.running.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut running = self.inner.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for digitizer in running.drain(..) {
-            digitizer.stop(&self.shared);
+            digitizer.stop(&self.inner.shared);
         }
     }
 }
@@ -562,7 +668,7 @@ fn read_node(shared: &Shared, state: &Mutex<DigitizerState>, node: &Path, keywor
             }
         }
     }
-    shared.set_node_status(node, keyword, None);
+    shared.set_node_status(node, keyword, status_after_exit(node.exists()));
     let id = {
         let mut state = lock(state);
         state.release(&mut events);
@@ -577,9 +683,10 @@ mod tests {
     use super::*;
     use sky_feather_base::pens::{PenCapabilities, PenProfileSource};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const A: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4063 };
-    const B: TabletId = TabletId { vendor_id: 0x04F3, product_id: 0x4068 };
+    const A: TabletId = TabletId::new(0x04F3, 0x4063);
+    const B: TabletId = TabletId::new(0x04F3, 0x4068);
 
     fn layout(max_y: f64) -> PenReportLayout {
         PenReportLayout {
@@ -601,7 +708,7 @@ mod tests {
     fn binding(product_id: i32, node: &str, max_y: f64) -> PenInputBinding {
         PenInputBinding {
             device_keyword: format!("kw{product_id}"),
-            id: TabletId { vendor_id: 0x04F3, product_id },
+            id: TabletId::new(0x04F3, product_id),
             capabilities: PenCapabilities::new("pen", 2, 0, 0, 0, PenProfileSource::Builtin),
             layout: layout(max_y),
             nodes: vec![PathBuf::from(node)],
@@ -609,18 +716,19 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_keeps_live_unchanged_and_restarts_dead_or_changed() {
+    fn reconcile_keeps_unchanged_digitizers_whatever_their_readers_do() {
         let live = binding(1, "/dev/hidraw0", 100.0);
         let dead = binding(2, "/dev/hidraw1", 100.0);
         let changed_old = binding(3, "/dev/hidraw2", 100.0);
         let changed_new = binding(3, "/dev/hidraw2", 200.0);
         let removed = binding(4, "/dev/hidraw3", 100.0);
         let added = binding(5, "/dev/hidraw4", 100.0);
-        let current = [(&live, true), (&dead, false), (&changed_old, true), (&removed, true)];
+        let current = [&live, &dead, &changed_old, &removed];
         let wanted = vec![live.clone(), dead.clone(), changed_new, added];
         let (stop, start) = reconcile(&current, &wanted);
-        assert_eq!(stop, vec![1, 2, 3]);
-        assert_eq!(start, vec![1, 2, 3]);
+        // Only the changed and the removed one are stopped; a digitizer is never stopped for its readers' state.
+        assert_eq!(stop, vec![2, 3]);
+        assert_eq!(start, vec![2, 3]);
         let (stop, start) = reconcile(&current, &[]);
         assert_eq!(stop, vec![0, 1, 2, 3]);
         assert!(start.is_empty());
@@ -667,9 +775,141 @@ mod tests {
     }
 
     #[test]
-    fn digitizer_without_a_reader_thread_is_not_created() {
-        assert_eq!(any_started(Vec::<u8>::new()), None);
-        assert_eq!(any_started(vec![1u8]), Some(vec![1u8]));
+    fn a_reader_is_started_only_for_an_existing_node_without_a_running_reader() {
+        assert!(needs_reader(false, true));
+        // Running: left alone, so a healthy node of the digitizer keeps reading.
+        assert!(!needs_reader(true, true));
+        // Gone: udev's event removes the digitizer; nothing to open.
+        assert!(!needs_reader(false, false));
+    }
+
+    #[test]
+    fn a_reader_that_ended_with_its_node_still_there_is_a_failure() {
+        assert_eq!(status_after_exit(true), Some(false));
+        assert_eq!(status_after_exit(false), None);
+    }
+
+    struct Forgets(Arc<Mutex<Vec<TabletId>>>);
+
+    impl DigitizerArbiter for Forgets {
+        fn admit(&mut self, _id: TabletId, _in_range: Option<bool>) -> bool {
+            true
+        }
+        fn forget(&mut self, id: TabletId) {
+            self.0.lock().unwrap().push(id);
+        }
+    }
+
+    fn shared(statuses: Arc<Mutex<Vec<String>>>) -> Shared {
+        Shared {
+            handlers: Handlers {
+                pen_tapped: Box::new(|_| {}),
+                pen_moved: Box::new(|_| {}),
+                pen_data_changed: Box::new(|_| {}),
+                pen_left_range: Box::new(|| {}),
+                side_button_changed: Box::new(|_, _, _| {}),
+                status_changed: Box::new(move |text| statuses.lock().unwrap().push(text)),
+            },
+            in_range: Mutex::new(HashSet::new()),
+            status: Mutex::new(HashMap::new()),
+            arbiter: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn resume_clears_the_in_range_set_and_reports_the_pen_gone_once() {
+        let left = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&left);
+        let mut shared = shared(Arc::default());
+        shared.handlers.pen_left_range = Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        // Nothing in range: nothing to report.
+        shared.reset_range();
+        assert_eq!(left.load(Ordering::SeqCst), 0);
+        // Two digitizers that saw the pen when the machine went to sleep: one report, set empty.
+        {
+            let mut set = shared.in_range.lock().unwrap();
+            set.insert(A);
+            set.insert(B);
+        }
+        shared.reset_range();
+        assert_eq!(left.load(Ordering::SeqCst), 1);
+        assert!(shared.in_range.lock().unwrap().is_empty());
+        shared.reset_range();
+        assert_eq!(left.load(Ordering::SeqCst), 1);
+        // A digitizer that reports the pen after waking starts from an empty set, so leaving closes again.
+        let mut events = vec![Event::InRange(A, true), Event::InRange(A, false)];
+        shared.dispatch(&mut events);
+        assert_eq!(left.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_pen_that_hovers_through_a_resume_still_closes_the_menu_when_it_leaves() {
+        let left = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&left);
+        let mut shared = shared(Arc::default());
+        shared.handlers.pen_left_range = Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let map = |x: i32, y: i32| Some(Point::new(x, y));
+        // One digitizer with the real decode state; every report is fed the way a reader does.
+        let mut state = DigitizerState::new(A, layout(6144.0));
+        let mut feed = |bits: u8| {
+            let mut events = Vec::new();
+            state.process_report(&report(bits), &map, &mut events);
+            shared.dispatch(&mut events);
+        };
+        feed(0x20); // hovering in range
+        assert!(shared.in_range.lock().unwrap().contains(&A));
+        shared.reset_range(); // the machine resumed; the pen still hovers
+        assert_eq!(left.load(Ordering::SeqCst), 1);
+        feed(0x22); // the side button goes down: the report announces the pen in range again
+        assert!(shared.in_range.lock().unwrap().contains(&A));
+        feed(0x00); // the pen leaves
+        assert_eq!(left.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn twins_are_two_digitizers_for_range_and_arbiter() {
+        let twin = TabletId { instance: 1, ..A };
+        let mut set = HashSet::new();
+        assert!(!range_left(&mut set, A, true));
+        assert!(!range_left(&mut set, twin, true));
+        // The first twin leaving does not close the menu while the other still sees the pen.
+        assert!(!range_left(&mut set, A, false));
+        assert!(range_left(&mut set, twin, false));
+    }
+
+    #[test]
+    fn resume_frees_every_digitizer_in_the_arbiter() {
+        let forgotten = Arc::new(Mutex::new(Vec::new()));
+        let shared = shared(Arc::default());
+        *shared.arbiter.lock().unwrap() = Some(Box::new(Forgets(Arc::clone(&forgotten))));
+        shared.forget_all(&[A, B]);
+        assert_eq!(*forgotten.lock().unwrap(), vec![A, B]);
+    }
+
+    // One test only: the problem registry is process-global.
+    #[test]
+    fn a_lasting_reader_failure_is_a_problem_and_the_ok_message_is_one_off() {
+        let statuses = Arc::new(Mutex::new(Vec::new()));
+        let shared = shared(Arc::clone(&statuses));
+        let (main, lower) = (Path::new("/dev/hidraw0"), Path::new("/dev/hidraw1"));
+        shared.set_node_status(main, "main", Some(true));
+        assert!(health::active().iter().all(|(problem, _)| *problem != Problem::PenReader));
+        // The second node cannot be read: the problem names its pen; the status text is not used for it.
+        shared.set_node_status(lower, "lower", Some(false));
+        assert!(health::active().contains(&(Problem::PenReader, "lower".to_owned())));
+        assert_eq!(statuses.lock().unwrap().len(), 1);
+        // It reads again: the problem is cleared by the same owner and the OK message follows.
+        shared.set_node_status(lower, "lower", Some(true));
+        assert!(health::active().iter().all(|(problem, _)| *problem != Problem::PenReader));
+        assert_eq!(statuses.lock().unwrap().len(), 2);
+        // A failed node of a digitizer that is gone is pruned.
+        shared.set_node_status(lower, "lower", Some(false));
+        shared.prune_status(&HashSet::from([main.to_path_buf()]));
+        assert!(health::active().iter().all(|(problem, _)| *problem != Problem::PenReader));
     }
 
     #[test]

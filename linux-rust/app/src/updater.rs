@@ -102,9 +102,22 @@ fn label(dirs: &Dirs, id: &str) -> String {
 }
 
 pub trait Manager {
-    fn is_running(&mut self) -> bool;
+    /// `Err` when the session bus cannot say: "unknown" is not "not running".
+    fn is_running(&mut self) -> Result<bool, String>;
     fn stop(&mut self) -> Result<(), String>;
-    fn start(&mut self, note: &str) -> Result<(), String>;
+    fn start(&mut self, note: &str) -> Result<(), StartError>;
+}
+
+/// A start that did not bring a copy up.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StartError {
+    pub why: String,
+    /// The copy this start created could not be stopped either: it may still be running.
+    pub left_running: bool,
+}
+
+impl From<String> for StartError {
+    fn from(why: String) -> Self { Self { why, left_running: false } }
 }
 
 pub struct Session {
@@ -130,7 +143,7 @@ fn has_owner(connection: &Connection) -> Result<bool, String> {
         .map_err(|error| format!("NameHasOwner: {error}"))
 }
 
-fn watch_owner(connection: &Connection, wanted: bool) -> Result<Receiver<Result<(), String>>, String> {
+pub(crate) fn watch_owner(connection: &Connection, wanted: bool) -> Result<Receiver<Result<(), String>>, String> {
     let rule = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender("org.freedesktop.DBus")
@@ -168,7 +181,7 @@ fn watch_owner(connection: &Connection, wanted: bool) -> Result<Receiver<Result<
     Ok(receiver)
 }
 
-fn wait_owner(connection: &Connection, receiver: Receiver<Result<(), String>>, wanted: bool, until: Instant, timeout: &str) -> Result<(), String> {
+pub(crate) fn wait_owner(connection: &Connection, receiver: Receiver<Result<(), String>>, wanted: bool, until: Instant, timeout: &str) -> Result<(), String> {
     // A single state read closes the gap between subscribing and waiting for a signal.
     if has_owner(connection)? == wanted { return Ok(()) }
     let left = until.saturating_duration_since(Instant::now());
@@ -179,22 +192,70 @@ fn wait_owner(connection: &Connection, receiver: Receiver<Result<(), String>>, w
     }
 }
 
+/// The session's display and bus variables a started copy needs. A unit of the systemd user manager gets the manager's
+/// environment, which a compositor may never have filled, so they are handed over from the caller explicitly.
+const SESSION_ENV: [&str; 6] = ["WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS"];
+
+/// The `systemd-run` arguments that start `program` as the user unit `unit` with the session variables of `env` that are set.
+fn run_args(unit: &str, program: &Path, args: &[&str], env: &dyn Fn(&str) -> Option<OsString>) -> Vec<OsString> {
+    let mut all: Vec<OsString> = ["--user", "--collect", "--quiet"].map(OsString::from).into();
+    all.push(format!("--unit={unit}").into());
+    for name in SESSION_ENV {
+        if let Some(value) = env(name) {
+            let mut setting = OsString::from(format!("--setenv={name}="));
+            setting.push(value);
+            all.push(setting);
+        }
+    }
+    all.push(program.into());
+    all.extend(args.iter().map(OsString::from));
+    all
+}
+
+/// The last 300 bytes of a program's error output, trimmed.
+fn error_tail(stderr: &[u8]) -> String {
+    let start = stderr.len().saturating_sub(300);
+    String::from_utf8_lossy(&stderr[start..]).trim().to_owned()
+}
+
 fn systemd_run(unit: &str, program: &Path, args: &[&str]) -> Result<(), String> {
     let output = Command::new("systemd-run")
-        .args(["--user", "--collect", "--quiet"]).arg(format!("--unit={unit}"))
-        .arg(program).args(args)
+        .args(run_args(unit, program, args, &|name| std::env::var_os(name)))
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
         .output().map_err(|error| format!("systemd-run: {error}"))?;
     if output.status.success() { return Ok(()) }
-    let start = output.stderr.len().saturating_sub(300);
-    let detail = String::from_utf8_lossy(&output.stderr[start..]);
-    let detail = detail.trim();
+    let detail = error_tail(&output.stderr);
     Err(if detail.is_empty() { format!("systemd-run: {}", output.status) } else { format!("systemd-run: {detail}") })
 }
 
+/// What a `systemctl --user stop` exit says: success, or "the unit is not loaded" (it already ended and was collected).
+fn stop_outcome(code: Option<i32>, detail: &str) -> Result<(), String> {
+    match code {
+        Some(0 | 5) => Ok(()),
+        Some(code) if detail.is_empty() => Err(format!("systemctl stop: exit status {code}")),
+        None if detail.is_empty() => Err("systemctl stop: ended by a signal".into()),
+        _ => Err(format!("systemctl stop: {detail}")),
+    }
+}
+
+fn stop_unit(unit: &str) -> Result<(), String> {
+    let output = Command::new("systemctl").args(["--user", "stop"]).arg(format!("{unit}.service"))
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
+        .output().map_err(|error| format!("systemctl: {error}"))?;
+    stop_outcome(output.status.code(), &error_tail(&output.stderr))
+}
+
+/// The error of a start that did not come up, with what became of the unit that start created.
+fn failed_start(why: String, stopped: Result<(), String>) -> StartError {
+    match stopped {
+        Ok(()) => StartError { why, left_running: false },
+        Err(stop) => StartError { why: format!("{why}; the new copy could not be stopped: {stop}"), left_running: true },
+    }
+}
+
 impl Manager for Session {
-    fn is_running(&mut self) -> bool {
-        self.connection().and_then(has_owner).unwrap_or(false)
+    fn is_running(&mut self) -> Result<bool, String> {
+        self.connection().and_then(has_owner)
     }
 
     fn stop(&mut self) -> Result<(), String> {
@@ -208,14 +269,16 @@ impl Manager for Session {
         wait_owner(connection, receiver, false, until, "did not quit within 15 s")
     }
 
-    fn start(&mut self, note: &str) -> Result<(), String> {
+    fn start(&mut self, note: &str) -> Result<(), StartError> {
         let program = self.program.clone();
         let connection = self.connection()?;
         let receiver = watch_owner(connection, true)?;
         let until = Instant::now() + Duration::from_secs(20);
         let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_millis();
-        systemd_run(&format!("app-sky-feather-{millis}"), &program, &["--post-update", "--update-note", note])?;
-        wait_owner(connection, receiver, true, until, "did not come up within 20 s")
+        let unit = format!("app-sky-feather-{millis}");
+        systemd_run(&unit, &program, &["--post-update", "--update-note", note])?;
+        // The unit is this start's own: one that did not come up is stopped here, before anything else is started.
+        wait_owner(connection, receiver, true, until, "did not come up within 20 s").map_err(|why| failed_start(why, stop_unit(&unit)))
     }
 }
 
@@ -228,21 +291,47 @@ pub fn install(dirs: &Dirs, dir: &Path, manager: Option<&mut dyn Manager>, tell:
     for step in &current.steps {
         tell(Event::File { path: step.path.clone(), changed: step.changed });
     }
-    if manager.is_some_and(Manager::is_running) {
-        tell(Event::Note("the running sky-feather copy stays on the old build until it restarts".into()));
+    match manager.map(Manager::is_running) {
+        Some(Ok(true)) => tell(Event::Note("the running sky-feather copy stays on the old build until it restarts".into())),
+        Some(Err(why)) => tell(Event::Note(format!("could not tell whether sky-feather is running: {why}"))),
+        Some(Ok(false)) | None => {}
     }
     Ok(())
 }
 
-/// Makes `id` current and running; a build that does not come up is taken back.
+/// The update stopped the running copy and then failed: starts whatever `current` points to, so the app is not left
+/// down, and returns the error of the update, with the failure of this start if there is one.
+fn bring_back(dirs: &Dirs, manager: &mut dyn Manager, tell: &mut dyn FnMut(Event), why: &str) -> String {
+    let note = result_note(Mode::Update, &[], &Err(why.to_owned()));
+    match manager.start(&note) {
+        Ok(()) => {
+            let now = layout::current(dirs).map_or_else(|| "unknown".into(), |id| label(dirs, &id));
+            tell(Event::Restarted { label: now });
+            why.to_owned()
+        }
+        Err(second) => {
+            tell(Event::StillDown { why: second.why.clone() });
+            format!("{why}; restart failed: {}", second.why)
+        }
+    }
+}
+
+/// Makes `id` current and running; a build that does not come up is taken back. Once the running copy is stopped,
+/// every way out of here ends with a copy started from the build `current` points to.
 pub fn go_to(dirs: &Dirs, id: &str, manager: &mut dyn Manager, note_ok: &str, tell: &mut dyn FnMut(Event)) -> Result<(), String> {
     let lock = Lock::take(dirs).map_err(|error| error.to_string())?;
     let was = layout::current(dirs);
-    let running = manager.is_running();
+    let running = manager.is_running()?;
     if running {
         manager.stop()?;
     }
-    let current = command::make_current(dirs, &lock, id).map_err(|error| error.to_string())?;
+    let current = match command::make_current(dirs, &lock, id) {
+        Ok(current) => current,
+        Err(error) => {
+            let why = error.to_string();
+            return Err(if running { bring_back(dirs, manager, tell, &why) } else { why });
+        }
+    };
     let new_label = label(dirs, id);
     tell(Event::Current { label: new_label.clone(), changed: current.changed });
     for step in &current.steps {
@@ -260,23 +349,44 @@ pub fn go_to(dirs: &Dirs, id: &str, manager: &mut dyn Manager, note_ok: &str, te
             tell(Event::Restarted { label: new_label });
             Ok(())
         }
-        Err(why) => {
-            let _undone = layout::undo_switch(dirs, &lock, id).map_err(|error| error.to_string())?;
-            layout::mark_failed(dirs, &lock, id).map_err(|error| error.to_string())?;
-            let _steps = layout::make_true(dirs, &lock).map_err(|error| error.to_string())?;
+        Err(failure) => {
+            let StartError { why, left_running } = failure;
+            // A step that fails here does not keep the previous build from being started.
+            let restored = (|| -> Result<(), String> {
+                layout::undo_switch(dirs, &lock, id).map_err(|error| error.to_string())?;
+                layout::mark_failed(dirs, &lock, id).map_err(|error| error.to_string())?;
+                layout::make_true(dirs, &lock).map_err(|error| error.to_string())?;
+                Ok(())
+            })();
+            if left_running {
+                // The new copy could not be stopped, so it may still run: a second start would only find the
+                // single-instance lock held and activate that copy, and "back on the previous build" would be false.
+                let mut report = format!("sky-feather {new_label} did not come up: {why}; the previous build was not started");
+                if let Err(broken) = restored {
+                    report.push_str(&format!("; going back to the previous build failed: {broken}"));
+                }
+                tell(Event::Note(report.clone()));
+                return Err(report);
+            }
             let back_version = was.as_deref().and_then(|old| layout::build_of(dirs, old)).map_or_else(|| "unknown".to_string(), |build| build.version);
             let back_note = format!("came-back {back_version}");
-            match manager.start(&back_note) {
-                Ok(()) => {
-                    let old_label = was.as_deref().map_or_else(|| "unknown".into(), |old| label(dirs, old));
-                    tell(Event::CameBack { label: old_label, why: why.clone() });
-                    Err(format!("sky-feather {new_label} did not come up: {why}"))
-                }
-                Err(second) => {
-                    tell(Event::StillDown { why: second.clone() });
-                    Err(format!("sky-feather {new_label} did not come up: {why}; restart of previous build failed: {second}"))
-                }
+            let started = manager.start(&back_note);
+            if let Err(second) = &started {
+                tell(Event::StillDown { why: second.why.clone() });
             }
+            let mut report = format!("sky-feather {new_label} did not come up: {why}");
+            if let Err(second) = &started {
+                report.push_str(&format!("; restart of previous build failed: {}", second.why));
+            }
+            match restored {
+                Ok(()) if started.is_ok() => {
+                    let old_label = was.as_deref().map_or_else(|| "unknown".into(), |old| label(dirs, old));
+                    tell(Event::CameBack { label: old_label, why });
+                }
+                Ok(()) => {}
+                Err(broken) => report.push_str(&format!("; going back to the previous build failed: {broken}")),
+            }
+            Err(report)
         }
     }
 }
@@ -466,17 +576,29 @@ mod tests {
     struct Fake {
         calls: Vec<String>,
         running: bool,
+        running_error: Option<String>,
         stops: VecDeque<Result<(), String>>,
         starts: VecDeque<Result<(), String>>,
+        /// A failed start leaves its copy running (its unit could not be stopped).
+        failed_start_stays: bool,
         notes: Vec<String>,
+        /// Replaced by a directory when the first start is made: the next `make_true` of the engine then fails.
+        sabotage_on_first_start: Option<PathBuf>,
     }
     impl Manager for Fake {
-        fn is_running(&mut self) -> bool { self.calls.push("is_running".into()); self.running }
+        fn is_running(&mut self) -> Result<bool, String> {
+            self.calls.push("is_running".into());
+            self.running_error.clone().map_or(Ok(self.running), Err)
+        }
         fn stop(&mut self) -> Result<(), String> { self.calls.push("stop".into()); self.stops.pop_front().unwrap_or(Ok(())) }
-        fn start(&mut self, note: &str) -> Result<(), String> {
+        fn start(&mut self, note: &str) -> Result<(), StartError> {
             self.calls.push("start".into());
             self.notes.push(note.into());
-            self.starts.pop_front().unwrap_or(Ok(()))
+            if let Some(path) = self.sabotage_on_first_start.take() {
+                fs::remove_file(&path).unwrap();
+                fs::create_dir(&path).unwrap();
+            }
+            self.starts.pop_front().unwrap_or(Ok(())).map_err(|why| StartError { why, left_running: self.failed_start_stays })
         }
     }
 
@@ -546,6 +668,27 @@ mod tests {
     }
 
     #[test]
+    fn a_new_copy_that_cannot_be_stopped_is_not_followed_by_a_second_start_or_a_came_back_report() {
+        let temp = Temp::new("rollback-new-copy-stays");
+        let (dirs, old, new) = setup(&temp);
+        let mut fake = Fake {
+            running: true,
+            starts: VecDeque::from([Err("did not come up within 20 s; the new copy could not be stopped: busy".into())]),
+            failed_start_stays: true,
+            ..Fake::default()
+        };
+        let mut events = Vec::new();
+        let error = go_to(&dirs, &new.id, &mut fake, "Updated to 2.0", &mut |event| events.push(event)).unwrap_err();
+        assert!(error.contains("could not be stopped") && error.contains("previous build was not started"), "{error}");
+        // One start only; the links still go back, so the next launch is the previous build.
+        assert_eq!(fake.calls, ["is_running", "stop", "start"]);
+        assert_eq!(layout::current(&dirs).as_deref(), Some(old.id.as_str()));
+        assert_eq!(layout::failed(&dirs).map(|failed| failed.id), Some(new.id));
+        assert!(!events.iter().any(|event| matches!(event, Event::CameBack { .. } | Event::Restarted { .. })));
+        assert!(events.iter().any(|event| matches!(event, Event::Note(text) if text.contains("previous build was not started"))));
+    }
+
+    #[test]
     fn failed_stop_changes_nothing() {
         let temp = Temp::new("stop-fails");
         let (dirs, old, new) = setup(&temp);
@@ -555,6 +698,134 @@ mod tests {
         assert_eq!(layout::current(&dirs).as_deref(), Some(old.id.as_str()));
         assert!(layout::failed(&dirs).is_none());
         assert_eq!(fake.calls, ["is_running", "stop"]);
+    }
+
+    fn block_bin_link(dirs: &Dirs) {
+        let link = dirs.bin.join("sky-feather");
+        fs::remove_file(&link).unwrap();
+        fs::create_dir(&link).unwrap();
+    }
+
+    #[test]
+    fn failed_make_current_after_stop_still_starts_a_copy() {
+        let temp = Temp::new("make-current-fails");
+        let (dirs, _old, new) = setup(&temp);
+        block_bin_link(&dirs);
+        let mut fake = Fake { running: true, ..Fake::default() };
+        let mut events = Vec::new();
+        let result = go_to(&dirs, &new.id, &mut fake, "Updated", &mut |event| events.push(event));
+        let error = result.unwrap_err();
+        assert!(error.contains("found a directory"), "{error}");
+        assert_eq!(fake.calls, ["is_running", "stop", "start"]);
+        assert!(fake.notes[0].starts_with("Update failed: "), "{:?}", fake.notes);
+        assert!(events.iter().any(|event| matches!(event, Event::Restarted { .. })));
+    }
+
+    #[test]
+    fn failed_make_current_and_failed_start_report_both() {
+        let temp = Temp::new("make-current-and-start-fail");
+        let (dirs, _old, new) = setup(&temp);
+        block_bin_link(&dirs);
+        let mut fake = Fake { running: true, starts: VecDeque::from([Err("no display".into())]), ..Fake::default() };
+        let mut events = Vec::new();
+        let error = go_to(&dirs, &new.id, &mut fake, "Updated", &mut |event| events.push(event)).unwrap_err();
+        assert!(error.contains("found a directory") && error.ends_with("restart failed: no display"), "{error}");
+        assert!(events.contains(&Event::StillDown { why: "no display".into() }));
+    }
+
+    #[test]
+    fn failed_make_current_of_a_stopped_copy_starts_nothing() {
+        let temp = Temp::new("make-current-fails-stopped");
+        let (dirs, _old, new) = setup(&temp);
+        block_bin_link(&dirs);
+        let mut fake = Fake::default();
+        assert!(go_to(&dirs, &new.id, &mut fake, "Updated", &mut |_| {}).is_err());
+        assert_eq!(fake.calls, ["is_running"]);
+    }
+
+    #[test]
+    fn failed_rollback_step_still_starts_a_copy() {
+        let temp = Temp::new("rollback-fails");
+        let (dirs, _old, new) = setup(&temp);
+        let sabotage = Some(dirs.bin.join("sky-feather"));
+        let mut fake = Fake { running: true, starts: VecDeque::from([Err("not READY".into()), Ok(())]), sabotage_on_first_start: sabotage, ..Fake::default() };
+        let mut events = Vec::new();
+        let error = go_to(&dirs, &new.id, &mut fake, "Updated", &mut |event| events.push(event)).unwrap_err();
+        assert!(error.contains("not READY") && error.contains("going back to the previous build failed"), "{error}");
+        assert_eq!(fake.calls, ["is_running", "stop", "start", "start"]);
+        assert!(!events.iter().any(|event| matches!(event, Event::CameBack { .. })));
+    }
+
+    #[test]
+    fn failed_rollback_and_failed_second_start_report_all() {
+        let temp = Temp::new("rollback-and-start-fail");
+        let (dirs, _old, new) = setup(&temp);
+        let sabotage = Some(dirs.bin.join("sky-feather"));
+        let mut fake = Fake { running: true, starts: VecDeque::from([Err("first".into()), Err("second".into())]), sabotage_on_first_start: sabotage, ..Fake::default() };
+        let error = go_to(&dirs, &new.id, &mut fake, "Updated", &mut |_| {}).unwrap_err();
+        assert!(error.contains("first") && error.contains("restart of previous build failed: second") && error.contains("going back"), "{error}");
+        assert_eq!(fake.calls, ["is_running", "stop", "start", "start"]);
+    }
+
+    #[test]
+    fn unknown_running_state_is_an_error_and_changes_nothing() {
+        let temp = Temp::new("bus-fails");
+        let (dirs, old, new) = setup(&temp);
+        let mut fake = Fake { running_error: Some("session bus: gone".into()), ..Fake::default() };
+        assert_eq!(go_to(&dirs, &new.id, &mut fake, "Updated", &mut |_| {}), Err("session bus: gone".into()));
+        assert_eq!(layout::current(&dirs).as_deref(), Some(old.id.as_str()));
+        assert_eq!(fake.calls, ["is_running"]);
+    }
+
+    #[test]
+    fn install_tells_when_the_running_state_is_unknown() {
+        let temp = Temp::new("install-bus-fails");
+        let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
+        let package = sealed(temp.path(), "one", "1.0");
+        let mut fake = Fake { running_error: Some("session bus: gone".into()), ..Fake::default() };
+        let mut events = Vec::new();
+        install(&dirs, &package.dir, Some(&mut fake), &mut |event| events.push(event)).unwrap();
+        assert!(events.contains(&Event::Note("could not tell whether sky-feather is running: session bus: gone".into())));
+    }
+
+    #[test]
+    fn started_copy_gets_the_session_environment_explicitly() {
+        let set = |name: &str| match name {
+            "WAYLAND_DISPLAY" => Some(OsString::from("wayland-1")),
+            "XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+            "DBUS_SESSION_BUS_ADDRESS" => Some(OsString::from("unix:path=/run/user/1000/bus")),
+            _ => None,
+        };
+        let args = run_args("app-sky-feather-1", Path::new("/bin/sky-feather"), &["--post-update"], &set);
+        let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(args, [
+            "--user", "--collect", "--quiet", "--unit=app-sky-feather-1",
+            "--setenv=WAYLAND_DISPLAY=wayland-1", "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
+            "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+            "/bin/sky-feather", "--post-update",
+        ]);
+        let none = run_args("u", Path::new("/p"), &[], &|_| None);
+        assert_eq!(none.len(), 5);
+    }
+
+    #[test]
+    fn a_unit_that_is_already_gone_needs_no_stop() {
+        assert_eq!(stop_outcome(Some(0), ""), Ok(()));
+        assert_eq!(stop_outcome(Some(5), "Unit app-sky-feather-1.service not loaded."), Ok(()));
+        assert_eq!(stop_outcome(Some(1), "Failed to connect to bus"), Err("systemctl stop: Failed to connect to bus".into()));
+        assert_eq!(stop_outcome(Some(1), ""), Err("systemctl stop: exit status 1".into()));
+    }
+
+    #[test]
+    fn failed_start_names_a_unit_that_could_not_be_stopped() {
+        assert_eq!(failed_start("did not come up within 20 s".into(), Ok(())), StartError { why: "did not come up within 20 s".into(), left_running: false });
+        assert_eq!(
+            failed_start("did not come up within 20 s".into(), Err("systemctl stop: busy".into())),
+            StartError {
+                why: "did not come up within 20 s; the new copy could not be stopped: systemctl stop: busy".into(),
+                left_running: true,
+            }
+        );
     }
 
     #[test]
