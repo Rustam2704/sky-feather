@@ -207,6 +207,32 @@ fn disc_rows(cx: i32, cy: i32, radius: i32) -> Vec<(i32, i32, i32, i32)> {
         .collect()
 }
 
+/// What a pen tap does, given the window's state. WPF's `Show()` is synchronous, so in the
+/// original the menu is armed the moment it is shown; here the surface is mapped by its
+/// first `configure`, so a tap that lands in between is kept (`Defer`) and applied when the
+/// surface arms, instead of being lost with the menu left open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TapDecision {
+    /// Not a menu in use (hidden, or being disposed of): the tap is not for it.
+    Ignore,
+    /// Shown but not yet configured: remember the tap, apply it on arming.
+    Defer,
+    /// Armed: handle it now.
+    Handle,
+}
+
+fn tap_decision(closing: bool, armed: bool, shown: bool) -> TapDecision {
+    if closing {
+        TapDecision::Ignore
+    } else if armed {
+        TapDecision::Handle
+    } else if shown {
+        TapDecision::Defer
+    } else {
+        TapDecision::Ignore
+    }
+}
+
 pub struct RadialWindow {
     config: Config,
     qh: QueueHandle<RadialWindow>,
@@ -240,6 +266,9 @@ pub struct RadialWindow {
     active: ActiveOverlay,
     selected: i32,
     armed: bool,
+    /// A pen tap that arrived after `show_at_cursor` but before the first `configure`;
+    /// applied when the surface arms, dropped when the menu hides.
+    pending_tap: Option<Point>,
     closing: bool,
 
     /// The host's `_latestHover`, shared with the host's `hover`.
@@ -298,6 +327,7 @@ impl RadialWindow {
             active: fresh_overlay(),
             selected: -1,
             armed: false,
+            pending_tap: None,
             closing: false,
             latest_hover,
             rendered_hover: hover_now,
@@ -489,6 +519,7 @@ impl RadialWindow {
             return;
         }
         self.armed = false;
+        self.pending_tap = None;
         self.stop_pointer_watch();
         self.reset_visual_state();
         // Dropping the layer surface unmaps it; a new one is created on the next show.
@@ -626,8 +657,13 @@ impl RadialWindow {
     /// stream, not by pointer events, so it does not depend on the window being
     /// active or foreground.
     pub fn handle_pen_tap(&mut self, screen: Point) {
-        if self.closing || !self.armed {
-            return;
+        match tap_decision(self.closing, self.armed, self.layer.is_some()) {
+            TapDecision::Ignore => return,
+            TapDecision::Defer => {
+                self.pending_tap = Some(screen);
+                return;
+            }
+            TapDecision::Handle => {}
         }
 
         // Tap outside the window: dismiss.
@@ -863,6 +899,12 @@ impl LayerShellHandler for RadialWindow {
             // menu is not on screen (WPF's `Show()` is synchronous, so the original
             // has no such gap).
             self.armed = true;
+            // A tap that came in before the surface was configured counts now, as if
+            // the menu had been armed when it was shown.
+            if let Some(tap) = self.pending_tap.take() {
+                self.handle_pen_tap(tap);
+                return;
+            }
             self.dirty = false;
             self.present(true, true);
         } else {
@@ -953,6 +995,19 @@ mod tests {
         assert_eq!(origin_after_output_change((100, 50), (0, 0), Some((1920, 0, 1920, 1080))), Some((2020, 50)));
         assert_eq!(origin_after_output_change((100, 50), (10, 20), Some((10, 20, 800, 600))), Some((100, 50)));
         assert_eq!(origin_after_output_change((100, 50), (0, 0), None), None);
+    }
+
+    #[test]
+    fn a_tap_before_the_first_configure_is_deferred_not_lost() {
+        // hidden: not for the menu
+        assert_eq!(tap_decision(false, false, false), TapDecision::Ignore);
+        // shown, waiting for the first configure: kept
+        assert_eq!(tap_decision(false, false, true), TapDecision::Defer);
+        // armed: handled at once
+        assert_eq!(tap_decision(false, true, true), TapDecision::Handle);
+        // being disposed of: never
+        assert_eq!(tap_decision(true, false, true), TapDecision::Ignore);
+        assert_eq!(tap_decision(true, true, true), TapDecision::Ignore);
     }
 
     #[test]

@@ -470,6 +470,8 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                     SfButton {
+                                        // A hold needs the same physical button as the press.
+                                        enabled: root.lower-binding-button-enabled;
                                         text: root.lower-hold-button-text;
                                         text-align: left;
                                         pad-x: 10px;
@@ -495,6 +497,8 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                     SfButton {
+                                        // A hold needs the same physical button as the press.
+                                        enabled: root.upper-binding-button-enabled;
                                         text: root.upper-hold-button-text;
                                         text-align: left;
                                         pad-x: 10px;

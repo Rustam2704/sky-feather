@@ -368,7 +368,12 @@ pub fn go_to(dirs: &Dirs, id: &str, manager: &mut dyn Manager, note_ok: &str, te
                 tell(Event::Note(report.clone()));
                 return Err(report);
             }
-            let back_version = was.as_deref().and_then(|old| layout::build_of(dirs, old)).map_or_else(|| "unknown".to_string(), |build| build.version);
+            // When the link could not be put back, `current` still names the build that just failed, and that is
+            // what a start brings up: it is said so, not announced as the previous build (RV L3).
+            let back_version = match &restored {
+                Ok(()) => was.as_deref().and_then(|old| layout::build_of(dirs, old)).map_or_else(|| "unknown".to_string(), |build| build.version),
+                Err(_) => layout::build_of(dirs, id).map_or_else(|| "unknown".to_string(), |build| build.version),
+            };
             let back_note = format!("came-back {back_version}");
             let started = manager.start(&back_note);
             if let Err(second) = &started {
@@ -384,7 +389,12 @@ pub fn go_to(dirs: &Dirs, id: &str, manager: &mut dyn Manager, note_ok: &str, te
                     tell(Event::CameBack { label: old_label, why });
                 }
                 Ok(()) => {}
-                Err(broken) => report.push_str(&format!("; going back to the previous build failed: {broken}")),
+                Err(broken) => {
+                    report.push_str(&format!("; going back to the previous build failed: {broken}"));
+                    if started.is_ok() {
+                        report.push_str(&format!("; {new_label} was started again instead"));
+                    }
+                }
             }
             Err(report)
         }

@@ -133,16 +133,23 @@ fn ensure_device(slot: &mut Option<VirtualDevice>) -> bool {
     }
 }
 
-fn create_device() -> std::io::Result<VirtualDevice> {
-    let mut keys = AttributeSet::<KeyCode>::new();
-    for key in LETTERS
+/// Every key a chord can name: the virtual device must declare each one, or the kernel
+/// drops its events.
+fn chord_keys() -> impl Iterator<Item = KeyCode> {
+    LETTERS
         .iter()
         .chain(&DIGITS)
         .chain(&FUNCTION_KEYS)
         .chain(&KEYPAD_DIGITS)
+        .chain(PUNCTUATION.iter().map(|(_, key)| key))
         .chain(NAMED_KEYS.iter().map(|(_, key)| key))
-    {
-        keys.insert(*key);
+        .copied()
+}
+
+fn create_device() -> std::io::Result<VirtualDevice> {
+    let mut keys = AttributeSet::<KeyCode>::new();
+    for key in chord_keys() {
+        keys.insert(key);
     }
     let mut axes = AttributeSet::<RelativeAxisCode>::new();
     axes.insert(RelativeAxisCode::REL_X);
@@ -164,7 +171,16 @@ pub fn execute(kind: ActionKind, value: &str) {
             // of a bare name.
             let program = Some(value).filter(|v| !v.trim().is_empty()).and_then(|v| Path::new(v).canonicalize().ok());
             if let Some(program) = program.filter(|path| path.is_file()) {
-                if let Err(err) = spawn_detached(Command::new(program)) {
+                // The original's `UseShellExecute`: an executable runs, any other file opens
+                // with the desktop's handler for its type.
+                let command = if is_executable(&program) {
+                    Command::new(program)
+                } else {
+                    let mut open = Command::new("xdg-open");
+                    open.arg(program);
+                    open
+                };
+                if let Err(err) = spawn_detached(command) {
                     log::write_err("ACTION", &format!("Could not start {value}"), &err);
                 }
             } else {
@@ -178,6 +194,11 @@ pub fn execute(kind: ActionKind, value: &str) {
 
 /// Starts a program without waiting for it. The child is owned by a thread
 /// that reaps it when it exits, so no zombie is left behind.
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata().is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+}
+
 pub(crate) fn spawn_detached(mut command: Command) -> std::io::Result<()> {
     let mut child = command.spawn()?;
     std::thread::spawn(move || {
@@ -323,6 +344,18 @@ mod tests {
     fn parses_mouse_and_keyboard_chords() {
         assert_eq!(parse_chord("ALT+RMB"), vec![KeyCode::KEY_LEFTALT, KeyCode::BTN_RIGHT]);
         assert_eq!(parse_chord("ctrl + z"), vec![KeyCode::KEY_LEFTCTRL, KeyCode::KEY_Z]);
+    }
+
+    #[test]
+    fn every_parsable_key_is_declared_by_the_device() {
+        let declared: Vec<KeyCode> = chord_keys().collect();
+        let tokens = PUNCTUATION.iter().map(|(c, _)| (*c as char).to_string())
+            .chain(NAMED_KEYS.iter().map(|(name, _)| (*name).to_string()))
+            .chain(["A", "Z", "0", "9", "F1", "F24", "NUM0", "NUM9"].map(String::from));
+        for token in tokens {
+            let key = to_key_code(&token).expect("token parses");
+            assert!(declared.contains(&key), "{token} is parsed but not declared by the virtual device");
+        }
     }
 
     #[test]
