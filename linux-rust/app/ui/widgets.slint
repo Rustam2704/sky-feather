@@ -108,7 +108,7 @@ export component SfToggle inherits Rectangle {
     height: 24px;
     background: #171717;
     border-width: 1px;
-    border-color: root.checked ? Sf.accent : #555555;
+    border-color: !root.enabled ? #26343D : root.checked ? Sf.accent : #555555;
     border-radius: 12px;
 
     Rectangle {
@@ -117,7 +117,7 @@ export component SfToggle inherits Rectangle {
         width: 18px;
         height: 18px;
         border-radius: 9px;
-        background: root.checked ? Sf.accent : #777777;
+        background: !root.enabled ? #3A5261 : root.checked ? Sf.accent : #777777;
     }
 
     TouchArea {
@@ -248,6 +248,16 @@ export component SfScrollArea inherits Rectangle {
     property <length> scroll-range: max(1px, flick.content-height - root.height);
     clip: true;
 
+    // The wheel scrolls the (non-interactive) flickable; no touch-drag scrolling. It lies under
+    // the flickable, so the content's own buttons and fields still get their clicks.
+    TouchArea {
+        width: root.width - 9px;
+        scroll-event(e) => {
+            flick.content-y = max(-max(0px, flick.content-height - root.height), min(0px, flick.content-y + e.delta-y));
+            accept
+        }
+    }
+
     flick := Flickable {
         x: 0px;
         y: 0px;
@@ -289,14 +299,6 @@ export component SfScrollArea inherits Rectangle {
         }
     }
 
-    // The wheel scrolls the (non-interactive) flickable; no touch-drag scrolling.
-    TouchArea {
-        width: root.width - 9px;
-        scroll-event(e) => {
-            flick.content-y = max(-max(0px, flick.content-height - root.height), min(0px, flick.content-y + e.delta-y));
-            accept
-        }
-    }
 }
 
 /// Single-line text field in the dark palette (ground #0C0C0C, border #333333, accent border on focus).

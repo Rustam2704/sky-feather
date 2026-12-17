@@ -9,6 +9,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -37,17 +38,30 @@ fn log(sink: &SharedSink, line: &str) {
     }
 }
 
+/// Whether a top-level collection of the device is on the Digitizers usage page.
+fn is_digitizer(application_usages: &[u32]) -> bool {
+    application_usages.iter().any(|usage| usage >> 16 == 0x0D)
+}
+
 fn main() {
     let log_path: PathBuf = app_paths::log_directory().join("buttonprobe.log");
     let file = log_path
         .parent()
         .and_then(|dir| std::fs::create_dir_all(dir).ok())
-        .and_then(|()| OpenOptions::new().create(true).write(true).truncate(true).open(&log_path).ok());
+        // The log holds raw input reports: readable by the user only, also when it already existed.
+        .and_then(|()| OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&log_path).ok())
+        .inspect(|file| {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        });
     let sink: SharedSink = Arc::new(Mutex::new(Sink { stdout: io::stdout(), file }));
 
     // Which device to watch: a keyword of its path/name, as in a profile's
     // `pathKeyword`. The original is fixed to the WACF2200; that stays the default.
     let keyword = std::env::args().nth(1).unwrap_or_else(|| "wacf2200".to_string()).to_lowercase();
+    if keyword.trim().is_empty() {
+        eprintln!("usage: button_probe [path keyword], e.g. wacf2200");
+        std::process::exit(2);
+    }
 
     log(&sink, "=== HID device inventory ===");
     let mut targets: Vec<HidDevice> = Vec::new();
@@ -55,7 +69,13 @@ fn main() {
         if !device.device_path.to_lowercase().contains(&keyword) {
             continue;
         }
-        let usages = match device.get_report_descriptor() {
+        let descriptor = device.get_report_descriptor();
+        // Only digitizers (HID usage page 0x0D) are read: a keyword that also matches a
+        // keyboard or a mouse must not log keystrokes.
+        if !descriptor.as_ref().is_ok_and(|descriptor| is_digitizer(&descriptor.application_usages)) {
+            continue;
+        }
+        let usages = match descriptor {
             Ok(descriptor) => descriptor
                 .application_usages
                 .iter()
@@ -145,4 +165,16 @@ fn changes(previous: &[u8], current: &[u8]) -> String {
         .map(|(index, (now, before))| format!("[{index}] {before:02X}->{now:02X} bits=0x{:02X}", now ^ before))
         .collect();
     if parts.is_empty() { String::new() } else { format!("   changed: {}", parts.join(", ")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_digitizer;
+
+    #[test]
+    fn only_digitizer_collections_are_read() {
+        assert!(is_digitizer(&[0x0001_0002, 0x000D_0002]));
+        assert!(!is_digitizer(&[0x0001_0006, 0x0001_0002, 0x000C_0001]));
+        assert!(!is_digitizer(&[]));
+    }
 }

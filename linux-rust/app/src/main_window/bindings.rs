@@ -16,8 +16,7 @@ impl MainWindowLogic {
         let this = Rc::downgrade(self);
         binding_editor_window::show(&t("LowerTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
-            logic.config().lower_button = ButtonBinding::new(&name, kind, &value);
-            logic.persist_bindings();
+            logic.persist_bindings(|config| config.lower_button = ButtonBinding::new(&name, kind, &value));
         });
     }
 
@@ -26,8 +25,7 @@ impl MainWindowLogic {
         let this = Rc::downgrade(self);
         binding_editor_window::show(&t("UpperTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
-            logic.config().upper_button = ButtonBinding::new(&name, kind, &value);
-            logic.persist_bindings();
+            logic.persist_bindings(|config| config.upper_button = ButtonBinding::new(&name, kind, &value));
         });
     }
 
@@ -36,8 +34,7 @@ impl MainWindowLogic {
         let this = Rc::downgrade(self);
         binding_editor_window::show(&format!("{} — {}", t("LowerHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
-            logic.config().lower_button_hold = ButtonBinding::new(&name, kind, &value);
-            logic.persist_bindings();
+            logic.persist_bindings(|config| config.lower_button_hold = ButtonBinding::new(&name, kind, &value));
         });
     }
 
@@ -46,43 +43,56 @@ impl MainWindowLogic {
         let this = Rc::downgrade(self);
         binding_editor_window::show(&format!("{} — {}", t("UpperHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
-            logic.config().upper_button_hold = ButtonBinding::new(&name, kind, &value);
-            logic.persist_bindings();
+            logic.persist_bindings(|config| config.upper_button_hold = ButtonBinding::new(&name, kind, &value));
         });
     }
 
     pub(super) fn save_on_click(&self) {
         let enabled = self.window.get_auto_start_toggle_checked();
-        // The lock is held for the change only: the pen threads read the same
-        // configuration on every side-button press and must not wait for the disk.
-        let snapshot = {
-            let mut config = self.config();
-            config.pressure_preset = self.window.get_pressure_preset_value();
-            config.pressure_custom = self.window.get_pressure_mode_toggle_checked();
-            config.auto_start_enabled = enabled;
-            config.clone()
-        };
-        if let Err(err) = crate::updater::launcher_program().and_then(|program| auto_start_manager::set_enabled(enabled, &program)) {
-            log::write_err("AUTOSTART", "Failed to apply autostart on save", &err);
+        // The shared configuration changes only after the file is written: the pen threads
+        // and the radial menu read it, and must not act on settings the disk does not hold.
+        let mut snapshot = self.config().clone();
+        snapshot.pressure_preset = self.window.get_pressure_preset_value();
+        snapshot.pressure_custom = self.window.get_pressure_mode_toggle_checked();
+        snapshot.auto_start_enabled = enabled;
+        // An autostart that could not be applied is saved, and shown, as it really is.
+        let autostart_failed = crate::updater::launcher_program()
+            .and_then(|program| auto_start_manager::set_enabled(enabled, &program))
+            .err();
+        if let Some(err) = &autostart_failed {
+            log::write_err("AUTOSTART", "Failed to apply autostart on save", err);
+            snapshot.auto_start_enabled = auto_start_manager::is_enabled();
+            self.window.set_auto_start_toggle_checked(snapshot.auto_start_enabled);
+            self.update_auto_start_ui();
         }
         if let Err(err) = snapshot.save() {
             log::write_err("CONFIG", "Settings save failed", &err);
+            self.set_device_status(format!("{}{err}", t("SettingsSaveFailed")));
             return;
         }
+        *self.config() = snapshot.clone();
         if let Some(radial_menu) = self.radial_menu() {
             radial_menu.refresh(snapshot);
         }
         self.window.set_save_button_enabled(false);
-        let path = sky_feather_base::Config::config_path();
-        self.set_device_status(format!("{}{}", t("SettingsSaved"), path.display()));
+        match autostart_failed {
+            Some(err) => self.set_device_status(format!("{}{err}", t("AutostartFailed"))),
+            None => {
+                let path = sky_feather_base::Config::config_path();
+                self.set_device_status(format!("{}{}", t("SettingsSaved"), path.display()));
+            }
+        }
     }
 
-    fn persist_bindings(&self) {
-        let snapshot = self.config().clone();
+    fn persist_bindings(&self, change: impl FnOnce(&mut sky_feather_base::Config)) {
+        let mut snapshot = self.config().clone();
+        change(&mut snapshot);
         if let Err(err) = snapshot.save() {
             log::write_err("CONFIG", "Settings save failed", &err);
+            self.set_device_status(format!("{}{err}", t("SettingsSaveFailed")));
             return;
         }
+        *self.config() = snapshot.clone();
         self.refresh_binding_ui();
         if let Some(radial_menu) = self.radial_menu() {
             radial_menu.refresh(snapshot);
@@ -183,16 +193,17 @@ impl MainWindowLogic {
         let this = Rc::downgrade(self);
         let position = current.position.clone();
         binding_editor_window::show(
-            &format!("Radial Menu — {}", current.position),
+            &format!("{} — {}", t("RadialMenu"), current.position),
             &current.name,
             current.kind,
             &current.value,
             move |name, kind, value| {
                 let Some(logic) = this.upgrade() else { return };
-                if let Some(slot) = logic.config().radial.get_mut(index) {
-                    *slot = RadialBinding::new(&position, &name, kind, &value);
-                }
-                logic.persist_bindings();
+                logic.persist_bindings(|config| {
+                    if let Some(slot) = config.radial.get_mut(index) {
+                        *slot = RadialBinding::new(&position, &name, kind, &value);
+                    }
+                });
             },
         );
     }
@@ -201,14 +212,13 @@ impl MainWindowLogic {
         let current = self.config().radial_center.clone();
         let this = Rc::downgrade(self);
         binding_editor_window::show(
-            &format!("Radial Menu — {}", t("Center")),
+            &format!("{} — {}", t("RadialMenu"), t("Center")),
             &current.name,
             current.kind,
             &current.value,
             move |name, kind, value| {
                 let Some(logic) = this.upgrade() else { return };
-                logic.config().radial_center = ButtonBinding::new(&name, kind, &value);
-                logic.persist_bindings();
+                logic.persist_bindings(|config| config.radial_center = ButtonBinding::new(&name, kind, &value));
             },
         );
     }

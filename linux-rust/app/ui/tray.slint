@@ -5,6 +5,10 @@ export component AppTray inherits SystemTrayIcon {
     tooltip: "Sky Feather";
     title: "Sky Feather";
 
+    // Set from the localization (tray.rs); English until then.
+    in property <string> settings-text: "Settings";
+    in property <string> exit-text: "Exit";
+
     callback settings-clicked();
     callback exit-clicked();
 
@@ -15,14 +19,14 @@ export component AppTray inherits SystemTrayIcon {
 
     Menu {
         MenuItem {
-            title: "Settings";
+            title: root.settings-text;
             activated => {
                 root.settings-clicked();
             }
         }
 
         MenuItem {
-            title: "Exit";
+            title: root.exit-text;
             activated => {
                 root.exit-clicked();
             }

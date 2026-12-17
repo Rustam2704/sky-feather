@@ -3,8 +3,77 @@ use std::rc::Rc;
 
 use sky_feather_base::localization::t;
 
+use std::collections::HashMap;
+
+use zbus::MatchRule;
+use zbus::blocking::{Connection, MessageIterator};
+use zbus::zvariant::OwnedValue;
+
 use super::{MainWindowLogic, confirm, run_worker};
 use crate::update_service::{self, UpdateCheck};
+
+/// The transient user unit `updater::start_detached` runs the update in (with `--collect`,
+/// so it is unloaded when it ends, whatever its result).
+const UPDATE_UNIT: &str = "sky-feather-update.service";
+const UPDATE_UNIT_PATH: &str = "/org/freedesktop/systemd1/unit/sky_2dfeather_2dupdate_2eservice";
+const SYSTEMD: &str = "org.freedesktop.systemd1";
+
+/// How an update's unit ended while this copy kept running.
+#[derive(Debug, PartialEq, Eq)]
+enum UpdateEnd {
+    Failed,
+    Done,
+}
+
+/// Whether a `PropertiesChanged` of the update unit says that it failed: the unit's
+/// `ActiveState` became `failed`, or the service's `Result` is not `success`.
+fn reports_failure(interface: &str, changed: &HashMap<String, String>) -> bool {
+    match interface {
+        "org.freedesktop.systemd1.Unit" => changed.get("ActiveState").is_some_and(|state| state == "failed"),
+        "org.freedesktop.systemd1.Service" => changed.get("Result").is_some_and(|result| result != "success"),
+        _ => false,
+    }
+}
+
+/// Starts the update (or the step back) and waits, on systemd's signals, for its unit to be
+/// removed. Subscribing comes first, so even an update that fails at once is seen.
+fn run_update(back: bool) -> Result<UpdateEnd, String> {
+    let connection = Connection::session().map_err(|error| format!("session bus: {error}"))?;
+    // The service manager sends unit signals only to subscribed clients.
+    connection
+        .call_method(Some(SYSTEMD), "/org/freedesktop/systemd1", Some("org.freedesktop.systemd1.Manager"), "Subscribe", &())
+        .map_err(|error| format!("systemd Subscribe: {error}"))?;
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(SYSTEMD)
+        .map_err(|error| format!("match rule: {error}"))?
+        .build();
+    let signals = MessageIterator::for_match_rule(rule, &connection, Some(256)).map_err(|error| format!("subscribe: {error}"))?;
+    if back { update_service::start_back() } else { update_service::start_update() }?;
+    let mut failed = false;
+    for signal in signals {
+        let signal = signal.map_err(|error| format!("systemd signal: {error}"))?;
+        let header = signal.header();
+        match header.member().map(|member| member.as_str()) {
+            Some("UnitRemoved") => {
+                if signal.body().deserialize::<(String, zbus::zvariant::OwnedObjectPath)>().is_ok_and(|(name, _)| name == UPDATE_UNIT) {
+                    return Ok(if failed { UpdateEnd::Failed } else { UpdateEnd::Done });
+                }
+            }
+            Some("PropertiesChanged") if header.path().is_some_and(|path| path.as_str() == UPDATE_UNIT_PATH) => {
+                if let Ok((interface, changed, _)) = signal.body().deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>() {
+                    let strings: HashMap<String, String> = changed
+                        .into_iter()
+                        .filter_map(|(name, value)| String::try_from(value).ok().map(|value| (name, value)))
+                        .collect();
+                    failed |= reports_failure(&interface, &strings);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("systemd signal listener ended".into())
+}
 
 impl MainWindowLogic {
     pub(super) fn refresh_previous_button(&self) {
@@ -82,14 +151,19 @@ impl MainWindowLogic {
 
     fn start_selected_update(self: &Rc<Self>, version: String, back: bool) {
         self.set_device_status(t("UpdateStarting").replace("{0}", &version));
+        // A finished update stops this copy; the worker returns only when the update's
+        // unit ended and this copy is still running, so `updating` ends on every path.
         run_worker(
-            move || if back { update_service::start_back() } else { update_service::start_update() },
+            move || run_update(back),
             Err,
             |logic, result| {
-                if let Err(error) = result {
-                    logic.set_device_status(format!("{}{}", t("UpdateFailed"), error));
-                    logic.updates_done();
+                match result {
+                    Ok(UpdateEnd::Failed) => logic.set_device_status(t("UpdateEndedFailed")),
+                    Ok(UpdateEnd::Done) => logic.set_device_status(t("UpdateEndedRunning")),
+                    Err(error) => logic.set_device_status(format!("{}{}", t("UpdateFailed"), error)),
                 }
+                logic.refresh_previous_button();
+                logic.updates_done();
             },
         );
     }
@@ -102,5 +176,28 @@ impl MainWindowLogic {
     fn updates_done(&self) {
         self.updating.set(false);
         self.window.set_updates_button_enabled(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn changed(name: &str, value: &str) -> HashMap<String, String> {
+        HashMap::from([(name.to_string(), value.to_string())])
+    }
+
+    #[test]
+    fn a_failed_unit_or_service_result_is_a_failed_update() {
+        assert!(reports_failure("org.freedesktop.systemd1.Unit", &changed("ActiveState", "failed")));
+        assert!(reports_failure("org.freedesktop.systemd1.Service", &changed("Result", "exit-code")));
+    }
+
+    #[test]
+    fn other_states_are_not_a_failure() {
+        assert!(!reports_failure("org.freedesktop.systemd1.Unit", &changed("ActiveState", "inactive")));
+        assert!(!reports_failure("org.freedesktop.systemd1.Unit", &changed("ActiveState", "active")));
+        assert!(!reports_failure("org.freedesktop.systemd1.Service", &changed("Result", "success")));
+        assert!(!reports_failure("org.freedesktop.DBus.Properties", &changed("Result", "exit-code")));
     }
 }

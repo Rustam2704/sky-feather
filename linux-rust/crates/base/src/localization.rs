@@ -95,6 +95,13 @@ static TEXT: &[(&str, [&str; 3])] = &[
     ("StartFailed", ["Sky Feather could not start: {0}.\nThe log has the details.", "Sky Feather не вдалося запустити: {0}.\nПодробиці в журналі.", "Sky Feather не удалось запустить: {0}.\nПодробности в журнале."]),
     ("ExitApp", ["Exit", "Вийти", "Выход"]),
     ("ChordInvalid", ["Unknown or missing key. Use names like CTRL+Z, ALT+RMB or F5, joined with +.", "Невідома або пропущена клавіша. Пишіть, наприклад, CTRL+Z, ALT+RMB або F5 через +.", "Неизвестная или пропущенная клавиша. Пишите, например, CTRL+Z, ALT+RMB или F5 через +."]),
+    ("RadialMenu", ["Radial Menu", "Радіальне меню", "Радиальное меню"]),
+    ("SettingsSaveFailed", ["Could not save settings: ", "Не вдалося зберегти налаштування: ", "Не удалось сохранить настройки: "]),
+    ("AutostartFailed", ["Could not apply autostart: ", "Не вдалося застосувати автозапуск: ", "Не удалось применить автозапуск: "]),
+    ("CaptureAbortHint", ["Press Esc to cancel capture", "Натисніть Esc, щоб скасувати запис", "Нажмите Esc, чтобы отменить запись"]),
+    ("CaptureUnsupported", ["This key cannot be used in a shortcut", "Цю клавішу не можна використати у сполученні", "Эту клавишу нельзя использовать в сочетании"]),
+    ("UpdateEndedFailed", ["The update failed; the log has the details.", "Оновлення не вдалося; подробиці в журналі.", "Обновление не удалось; подробности в журнале."]),
+    ("UpdateEndedRunning", ["The update ended and this copy kept running; the log has the details.", "Оновлення завершилося, а ця копія продовжує працювати; подробиці в журналі.", "Обновление завершилось, а эта копия продолжает работать; подробности в журнале."]),
     // Lasting problems (health.rs), shown next to the status message.
     ("HealthRadialMenu", ["Radial menu unavailable: no Wayland layer-shell", "Радіальне меню недоступне: немає Wayland layer-shell", "Радиальное меню недоступно: нет Wayland layer-shell"]),
     ("HealthVirtualInput", ["Cannot send keys: /dev/uinput is not writable", "Не можу надсилати клавіші: /dev/uinput недоступний", "Не могу отправлять клавиши: /dev/uinput недоступен"]),

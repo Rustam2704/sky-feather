@@ -29,6 +29,8 @@ sky-feather update
 sky-feather update --back
 ```
 
+Processes cargo starts (tests, `cargo run`) log into `target/logs`: `.cargo/config.toml` sets `SKY_FEATHER_LOG_DIR`. The installed app logs into `~/.local/share/SkyFeather/logs`.
+
 The install command builds and packages the app under `~/.local/share/sky-feather/versions/<id>`,
 links `~/.local/bin/sky-feather`, and installs the launcher entry and icons. The launcher entry
 also gives the windows their icon on Wayland. Built-in pen profiles are compiled into the app;

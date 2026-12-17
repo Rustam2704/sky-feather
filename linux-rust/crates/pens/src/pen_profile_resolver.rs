@@ -373,4 +373,44 @@ mod tests {
         assert_eq!(bindings[0].id, TabletId::new(0x04F3, 0x4063));
         assert_eq!(bindings[1].id, TabletId::new(0x04F3, 0x4068));
     }
+
+    /// RB-3 measurement on the real machine (sysfs and files only, no /dev node is opened):
+    /// `cargo test -p sky-feather-pens --release -- --ignored --nocapture rescan_timing`.
+    #[test]
+    #[ignore = "reads this machine's sysfs and OTD index; prints timings"]
+    fn rescan_timing() {
+        use std::time::Instant;
+        for round in 0..5 {
+            let start = Instant::now();
+            let index = Arc::new(OtdProfileIndex::load());
+            let load = start.elapsed();
+            let resolver = PenProfileResolver::new(index);
+            let start = Instant::now();
+            let bindings = resolver.resolve_active_inputs();
+            let active = start.elapsed();
+            let start = Instant::now();
+            let pens = resolver.scan_connected();
+            let scan = start.elapsed();
+            let start = Instant::now();
+            let connected = resolver.resolve_connected();
+            let one = start.elapsed();
+            println!(
+                "round {round}: OtdProfileIndex::load {load:?} ({} profiles) | resolve_active_inputs {active:?} ({} bindings, {} hid devices) | scan_connected {scan:?} ({} pens) | resolve_connected {one:?} ({})",
+                resolver.otd.profiles.len(), bindings.len(), resolver.devices().len(), pens.len(), connected.name
+            );
+        }
+        // The owner's index is not synced (0 profiles); a synced one holds ~350 OTD configurations.
+        // `load` is a read plus this parse, so time the parse of a synthetic index of 500.
+        let mut synced = OtdProfileIndex::default();
+        for i in 0..500 {
+            synced.profiles.push(crate::otd_profile_index::OtdPenProfile {
+                vendor_id: 0x056A, product_id: i, name: format!("Synthetic Tablet Model {i}"),
+                button_count: 2, max_x: 31_920, max_y: 19_950, max_pressure: 8191,
+            });
+        }
+        let text = serde_json::to_string_pretty(&synced).unwrap();
+        let start = Instant::now();
+        let parsed: OtdProfileIndex = serde_json::from_str(&text).unwrap();
+        println!("synthetic index: {} bytes, {} profiles parsed in {:?}", text.len(), parsed.profiles.len(), start.elapsed());
+    }
 }

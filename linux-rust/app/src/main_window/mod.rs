@@ -17,6 +17,7 @@ mod pens;
 mod updates;
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -45,6 +46,7 @@ thread_local! {
     static LOGIC: RefCell<Weak<MainWindowLogic>> = const { RefCell::new(Weak::new()) };
     // The open yes/no dialog with its pending answer (see `confirm`).
     static CONFIRM: RefCell<Option<(ConfirmDialog, Answer)>> = const { RefCell::new(None) };
+    static CONFIRM_QUEUE: RefCell<VecDeque<Box<dyn FnOnce()>>> = RefCell::new(VecDeque::new());
 }
 
 /// Dispatcher.BeginInvoke: runs `action` on the UI thread with the logic object. Safe to
@@ -92,16 +94,22 @@ fn give_answer(answer: &Answer, yes: bool) {
 }
 
 /// `MessageBox.Show(.., YesNo)`: shows the question and calls `on_answer(true)` for Yes,
-/// `on_answer(false)` for No, when the dialog is closed, when it could not be shown and
-/// when another question takes its place — every question gets exactly one answer, so a
-/// caller's "busy" state always ends.
+/// `on_answer(false)` for No, when the dialog is closed and when it could not be shown.
+/// Questions arriving while one is open wait their turn: none is answered for the user.
 fn confirm(title: &str, body: &str, on_answer: impl FnOnce(bool) + 'static) {
+    if CONFIRM.with(|slot| slot.borrow().is_some()) {
+        let title = title.to_string();
+        let body = body.to_string();
+        CONFIRM_QUEUE.with(|queue| queue.borrow_mut().push_back(Box::new(move || confirm(&title, &body, on_answer))));
+        return;
+    }
     let answer: Answer = Rc::new(RefCell::new(Some(Box::new(on_answer))));
     let dialog = match ConfirmDialog::new() {
         Ok(dialog) => dialog,
         Err(err) => {
             log::write_err("UI", "Confirm dialog creation failed", &err);
             give_answer(&answer, false);
+            show_next_confirm();
             return;
         }
     };
@@ -116,25 +124,40 @@ fn confirm(title: &str, body: &str, on_answer: impl FnOnce(bool) + 'static) {
             if let Some(dialog) = weak.upgrade() {
                 let _ = dialog.hide();
             }
-            give_answer(&answer, yes);
+            finish_confirm(&answer, yes);
         });
     }
     {
         let answer = Rc::clone(&answer);
         dialog.window().on_close_requested(move || {
-            give_answer(&answer, false);
+            finish_confirm(&answer, false);
             CloseRequestResponse::HideWindow
         });
     }
     if let Err(err) = dialog.show() {
         log::write_err("UI", "Confirm dialog could not be shown", &err);
         give_answer(&answer, false);
+        show_next_confirm();
         return;
     }
-    let previous = CONFIRM.with(|slot| slot.borrow_mut().replace((dialog, answer)));
-    if let Some((previous, unanswered)) = previous {
-        let _ = previous.hide();
-        give_answer(&unanswered, false);
+    CONFIRM.with(|slot| *slot.borrow_mut() = Some((dialog, answer)));
+}
+
+fn finish_confirm(answer: &Answer, yes: bool) {
+    CONFIRM.with(|slot| {
+        if slot.borrow().as_ref().is_some_and(|(_, active)| Rc::ptr_eq(active, answer)) {
+            slot.borrow_mut().take();
+        }
+    });
+    give_answer(answer, yes);
+    show_next_confirm();
+}
+
+fn show_next_confirm() {
+    if !CONFIRM.with(|slot| slot.borrow().is_some()) {
+        if let Some(next) = CONFIRM_QUEUE.with(|queue| queue.borrow_mut().pop_front()) {
+            next();
+        }
     }
 }
 
@@ -282,9 +305,7 @@ impl MainWindowLogic {
 
         *logic.reader.borrow_mut() = Some(RawButtonReader::new(Self::reader_handlers(&logic.window, &config, &radial_menu, &buttons, &press_stamps)));
 
-        *logic.tray.borrow_mut() = tray::create();
-        // Without a tray icon the settings menu is the way to Exit.
-        logic.window.set_exit_menu_item_visible(!logic.has_tray());
+        logic.create_tray(true);
 
         logic.update_sync_status();
         logic.rescan_all();
@@ -496,6 +517,25 @@ impl MainWindowLogic {
     }
 
     /// `window.Show()`; the `Loaded` event (the first-run offer) follows the first show.
+    /// Creates the tray icon. Without a StatusNotifier watcher on the session bus there is
+    /// none: the icon is created when a watcher appears (`tray::wait_for_watcher`).
+    /// `check_now` (the first attempt) also tries again at once when a watcher is already
+    /// there; after an attempt made on a watcher's appearance failed, only its next
+    /// appearance tries again.
+    fn create_tray(&self, check_now: bool) {
+        if self.has_tray() {
+            return;
+        }
+        let created = tray::create();
+        let missing = created.is_none();
+        *self.tray.borrow_mut() = created;
+        // Without a tray icon the settings menu is the way to Exit.
+        self.window.set_exit_menu_item_visible(missing);
+        if missing {
+            tray::wait_for_watcher(check_now, || post(|logic| logic.create_tray(false)));
+        }
+    }
+
     pub fn has_tray(&self) -> bool {
         self.tray.borrow().is_some()
     }
@@ -680,16 +720,16 @@ impl MainWindowLogic {
     fn language_on_click(&self, language: SharedString) {
         // The lock is held for the change only: the pen threads read the configuration on
         // every side-button press and must not wait for the disk.
-        let snapshot = {
-            let mut config = self.config();
-            config.language = language.to_string();
-            config.clone()
-        };
-        localization::set_language(&language);
+        // The shared configuration changes only after the file is written.
+        let mut snapshot = self.config().clone();
+        snapshot.language = language.to_string();
         if let Err(err) = snapshot.save() {
             log::write_err("CONFIG", "Settings save failed", &err);
+            self.set_device_status(format!("{}{err}", t("SettingsSaveFailed")));
             return;
         }
+        self.config().language = snapshot.language;
+        localization::set_language(&language);
         self.apply_localization();
         // The problem part of the status line is composed from the registry in the new language.
         self.set_problems(health::active());
@@ -711,12 +751,16 @@ impl MainWindowLogic {
         if let Err(err) = snapshot.save() {
             self.config().system_title_bar = !enabled;
             log::write_err("CONFIG", "Settings save failed", &err);
+            self.set_device_status(format!("{}{err}", t("SettingsSaveFailed")));
             return;
         }
         self.window.set_system_title_bar(enabled);
     }
 
     fn apply_localization(&self) {
+        if let Some(tray) = self.tray.borrow().as_ref() {
+            tray::localize(tray);
+        }
         let window = &self.window;
         window.set_pen_database_menu_item_text(t("PenDatabase").into());
         window.set_settings_button_tooltip(t("Settings").into());

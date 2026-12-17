@@ -80,7 +80,7 @@ pub fn show(
         Choice { label: t("Disabled"), kind: ActionKind::None },
         Choice { label: t("Keys"), kind: ActionKind::Keys },
         Choice { label: t("Program"), kind: ActionKind::ScreenClip },
-        Choice { label: "Radial Menu".to_string(), kind: ActionKind::RadialMenu },
+        Choice { label: t("RadialMenu"), kind: ActionKind::RadialMenu },
         Choice { label: t("RightClick"), kind: ActionKind::RightClick },
     ]);
     let labels: Vec<SharedString> = choices.iter().map(|c| c.label.as_str().into()).collect();
@@ -92,14 +92,22 @@ pub fn show(
     // Selecting the item raises SelectionChanged in WPF; do the same here.
     action_type_on_selection_changed(&window, &choices[selected]);
     refresh_value_problem(&window, &choices);
+    let capture_previous = Rc::new(RefCell::new(None::<String>));
+    let selected_kind = Rc::new(Cell::new(choices[selected].kind));
 
     let weak = window.as_weak();
     {
         let weak = weak.clone();
         let choices = Rc::clone(&choices);
+        let capture_previous = Rc::clone(&capture_previous);
+        let selected_kind = Rc::clone(&selected_kind);
         window.on_action_type_changed(move |index| {
             let Some(window) = weak.upgrade() else { return };
             if let Some(choice) = usize::try_from(index).ok().and_then(|i| choices.get(i)) {
+                abort_capture(&window, &capture_previous);
+                if selected_kind.replace(choice.kind) != choice.kind {
+                    window.set_binding_value_text("".into());
+                }
                 action_type_on_selection_changed(&window, choice);
             }
             refresh_value_problem(&window, &choices);
@@ -123,16 +131,19 @@ pub fn show(
     }
     {
         let weak = weak.clone();
+        let capture_previous = Rc::clone(&capture_previous);
         window.on_capture_clicked(move || {
             let Some(window) = weak.upgrade() else { return };
-            capture_on_click(&window);
+            capture_on_click(&window, &capture_previous);
         });
     }
     {
         let weak = weak.clone();
+        let capture_previous = Rc::clone(&capture_previous);
         let modifiers = Cell::new(ModifiersState::empty());
+        let ended_by = Cell::new(None);
         window.window().on_winit_window_event(move |_, event| match weak.upgrade() {
-            Some(window) => on_window_event(&window, &modifiers, event),
+            Some(window) => on_window_event(&window, &modifiers, &capture_previous, &ended_by, event),
             None => EventResult::Propagate,
         });
     }
@@ -195,26 +206,112 @@ fn browse_on_click(window: &BindingEditorWindow) {
     }
 }
 
-fn capture_on_click(window: &BindingEditorWindow) {
+fn capture_on_click(window: &BindingEditorWindow, previous: &RefCell<Option<String>>) {
+    *previous.borrow_mut() = Some(window.get_binding_value_text().to_string());
     window.set_capturing(true);
     window.set_binding_value_text(t("PressShortcut").into());
+    window.set_value_error_text(t("CaptureAbortHint").into());
     window.invoke_focus_value();
+}
+
+/// Ends capture with `value` in the field; the field's problem, if any, is shown again.
+/// Capture exists for the Keys action only.
+fn end_capture(window: &BindingEditorWindow, value: &str) {
+    window.set_capturing(false);
+    window.set_binding_value_text(value.into());
+    window.set_value_error_text(value_problem(ActionKind::Keys, value.trim()).unwrap_or_default().into());
+}
+
+/// Leaves capture without a new chord: the value from before the capture comes back.
+fn abort_capture(window: &BindingEditorWindow, previous: &RefCell<Option<String>>) {
+    if window.get_capturing() {
+        let value = previous.borrow_mut().take().unwrap_or_default();
+        end_capture(window, &value);
+    }
+}
+
+/// What a key press during capture does.
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureKey {
+    /// Plain Escape: leave capture and keep the old value.
+    Abort,
+    /// A modifier: wait for the key that follows.
+    Wait,
+    /// A key the chord table has no name for: the action could not send it.
+    Unsupported,
+    /// The chord is complete.
+    Chord(String),
+}
+
+fn capture_key(code: KeyCode, held: ModifiersState) -> CaptureKey {
+    if code == KeyCode::Escape && held.is_empty() {
+        return CaptureKey::Abort;
+    }
+    if matches!(
+        code,
+        KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::ControlLeft | KeyCode::ControlRight
+            | KeyCode::AltLeft | KeyCode::AltRight | KeyCode::SuperLeft | KeyCode::SuperRight
+    ) {
+        return CaptureKey::Wait;
+    }
+    let Some(token) = key_token(code) else { return CaptureKey::Unsupported };
+    let mut parts: Vec<&str> = Vec::new();
+    if held.control_key() {
+        parts.push("CTRL");
+    }
+    if held.shift_key() {
+        parts.push("SHIFT");
+    }
+    if held.alt_key() {
+        parts.push("ALT");
+    }
+    if held.super_key() {
+        parts.push("WIN");
+    }
+    parts.push(&token);
+    CaptureKey::Chord(parts.join("+"))
 }
 
 /// The `PreviewKeyDown` of the window, taken from winit's raw key events so that the
 /// key is identified by its position on the keyboard — as the original's `Key` enum does —
 /// and not by the character the current layout produces: the same physical Z gives
 /// `CTRL+Z` on a Latin and on a Cyrillic layout, and the numpad keys stay distinct.
-fn on_window_event(window: &BindingEditorWindow, modifiers: &Cell<ModifiersState>, event: &WindowEvent) -> EventResult {
-    let key = match event {
+/// `ended_by` is the key that completed a capture until it is released: its auto-repeat
+/// must neither type into the field nor act as the window's Enter/Escape.
+fn on_window_event(
+    window: &BindingEditorWindow,
+    modifiers: &Cell<ModifiersState>,
+    previous: &RefCell<Option<String>>,
+    ended_by: &Cell<Option<KeyCode>>,
+    event: &WindowEvent,
+) -> EventResult {
+    let code = match event {
+        // A click anywhere or leaving the window ends capture, as Escape does.
+        WindowEvent::Focused(false) | WindowEvent::MouseInput { .. } => {
+            abort_capture(window, previous);
+            return EventResult::Propagate;
+        }
         WindowEvent::ModifiersChanged(changed) => {
             modifiers.set(changed.state());
             return EventResult::Propagate;
         }
-        WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => event.physical_key,
+        WindowEvent::KeyboardInput { event, .. } => {
+            let PhysicalKey::Code(code) = event.physical_key else { return EventResult::Propagate };
+            let from_capture = ended_by.get() == Some(code);
+            if event.state == ElementState::Released {
+                if from_capture {
+                    ended_by.set(None);
+                    return EventResult::PreventDefault;
+                }
+                return EventResult::Propagate;
+            }
+            if event.repeat {
+                return if window.get_capturing() || from_capture { EventResult::PreventDefault } else { EventResult::Propagate };
+            }
+            code
+        }
         _ => return EventResult::Propagate,
     };
-    let PhysicalKey::Code(code) = key else { return EventResult::Propagate };
     if !window.get_capturing() {
         // `IsCancel` / `IsDefault` of the original's buttons.
         return match code {
@@ -229,26 +326,18 @@ fn on_window_event(window: &BindingEditorWindow, modifiers: &Cell<ModifiersState
             _ => EventResult::Propagate,
         };
     }
-    // A pure modifier press waits for the key that follows; so does a key that has no
-    // name in the chord table (the action could not send it).
-    if let Some(token) = key_token(code) {
-        let held = modifiers.get();
-        let mut parts: Vec<&str> = Vec::new();
-        if held.control_key() {
-            parts.push("CTRL");
+    match capture_key(code, modifiers.get()) {
+        CaptureKey::Abort => {
+            abort_capture(window, previous);
+            ended_by.set(Some(code));
         }
-        if held.shift_key() {
-            parts.push("SHIFT");
+        CaptureKey::Wait => {}
+        CaptureKey::Unsupported => window.set_value_error_text(t("CaptureUnsupported").into()),
+        CaptureKey::Chord(chord) => {
+            previous.borrow_mut().take();
+            end_capture(window, &chord);
+            ended_by.set(Some(code));
         }
-        if held.alt_key() {
-            parts.push("ALT");
-        }
-        if held.super_key() {
-            parts.push("WIN");
-        }
-        parts.push(&token);
-        window.set_binding_value_text(parts.join("+").into());
-        window.set_capturing(false);
     }
     EventResult::PreventDefault
 }
@@ -341,6 +430,16 @@ mod tests {
         assert!(value_problem(ActionKind::Keys, "").is_some());
         assert!(value_problem(ActionKind::Keys, "Ctrl+Z").is_none());
         assert!(value_problem(ActionKind::Keys, "Alt+RMB").is_none());
+    }
+
+    #[test]
+    fn capture_keys_build_a_chord_or_say_why_not() {
+        assert_eq!(capture_key(KeyCode::Escape, ModifiersState::empty()), CaptureKey::Abort);
+        assert_eq!(capture_key(KeyCode::Escape, ModifiersState::CONTROL), CaptureKey::Chord("CTRL+ESC".into()));
+        assert_eq!(capture_key(KeyCode::ShiftLeft, ModifiersState::SHIFT), CaptureKey::Wait);
+        assert_eq!(capture_key(KeyCode::Semicolon, ModifiersState::empty()), CaptureKey::Unsupported);
+        assert_eq!(capture_key(KeyCode::KeyZ, ModifiersState::CONTROL | ModifiersState::SHIFT), CaptureKey::Chord("CTRL+SHIFT+Z".into()));
+        assert_eq!(capture_key(KeyCode::F5, ModifiersState::empty()), CaptureKey::Chord("F5".into()));
     }
 
     #[test]

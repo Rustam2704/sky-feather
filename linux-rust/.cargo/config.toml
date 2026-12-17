@@ -5,3 +5,9 @@ jobs = 6
 # Match the x86_64-v3 release platform used by Sky Feather's update packages.
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+# Every process cargo starts (tests, `cargo run`) logs into target/logs, not into the installed app's
+# ~/.local/share/SkyFeather/logs (see `app_paths::LOG_DIR_VARIABLE`). The installed app does not get it:
+# `xtask install` only builds, packages and installs, and an app started by systemd-run gets only the session variables.
+[env]
+SKY_FEATHER_LOG_DIR = { value = "target/logs", relative = true }

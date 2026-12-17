@@ -200,7 +200,11 @@ export component MainWindow inherits Window {
         }
 
         // ---- content (Grid Margin=24) ----
-        VerticalLayout {
+        // Scrolls when the window is smaller than the content (small or scaled screens);
+        // the inner layout keeps its original indentation.
+        SfScrollArea {
+            vertical-stretch: 1;
+            VerticalLayout {
             padding: 24px;
             spacing: 0px;
 
@@ -468,6 +472,9 @@ export component MainWindow inherits Window {
                                         clicked => {
                                             root.lower-binding-clicked();
                                         }
+                                        Tooltip {
+                                            text: @markdown("\{root.lower-binding-button-text}");
+                                        }
                                     }
                                     SfButton {
                                         // A hold needs the same physical button as the press.
@@ -479,6 +486,9 @@ export component MainWindow inherits Window {
                                         horizontal-stretch: 1;
                                         clicked => {
                                             root.lower-hold-clicked();
+                                        }
+                                        Tooltip {
+                                            text: @markdown("\{root.lower-hold-button-text}");
                                         }
                                     }
                                 }
@@ -495,6 +505,9 @@ export component MainWindow inherits Window {
                                         clicked => {
                                             root.upper-binding-clicked();
                                         }
+                                        Tooltip {
+                                            text: @markdown("\{root.upper-binding-button-text}");
+                                        }
                                     }
                                     SfButton {
                                         // A hold needs the same physical button as the press.
@@ -506,6 +519,9 @@ export component MainWindow inherits Window {
                                         horizontal-stretch: 1;
                                         clicked => {
                                             root.upper-hold-clicked();
+                                        }
+                                        Tooltip {
+                                            text: @markdown("\{root.upper-hold-button-text}");
                                         }
                                     }
                                 }
@@ -668,6 +684,7 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+            }
             }
         }
     }

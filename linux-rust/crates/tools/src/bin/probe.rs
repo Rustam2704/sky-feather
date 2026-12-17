@@ -1,10 +1,13 @@
 //! Translation of `SkyFeather.Probe/Program.cs`: dumps the HID description of the
 //! WACF2200 pen (identifiers, open check, raw report descriptor, decoded items,
 //! top-level collections and input data items) into a text file.
-//! Usage: `probe [output-file]` (default: `wacf2200-hid.txt` next to the executable).
+//! Usage: `probe [output-file] [path keyword]` (defaults: `<keyword>-hid.txt` in the current
+//! folder, keyword `wacf2200`). Only digitizers (HID usage page 0x0D) are described; an
+//! existing output file is never overwritten.
 
 use std::fs;
 use std::fs::File;
+use std::io::Write;
 use std::path::PathBuf;
 
 use sky_feather_pens::hid::{get_hid_devices, HidDevice};
@@ -12,25 +15,35 @@ use sky_feather_pens::hid::{get_hid_devices, HidDevice};
 const WACOM_VENDOR_ID: i32 = 0x056A;
 
 fn main() {
+    let keyword = std::env::args().nth(2).unwrap_or_else(|| "wacf2200".to_string()).to_lowercase();
+    if keyword.trim().is_empty() {
+        eprintln!("usage: probe [output-file] [path keyword]");
+        std::process::exit(2);
+    }
     let output: PathBuf = match std::env::args().nth(1) {
         Some(path) => PathBuf::from(path),
-        None => std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("wacf2200-hid.txt")))
-            .unwrap_or_else(|| PathBuf::from("wacf2200-hid.txt")),
+        None => PathBuf::from(format!("{keyword}-hid.txt")),
     };
     let mut lines: Vec<String> = Vec::new();
 
     for device in get_hid_devices() {
-        if device.vendor_id != WACOM_VENDOR_ID {
+        // The default keyword is the Wacom WACF2200 of the original; another keyword
+        // selects any vendor's digitizer.
+        if keyword == "wacf2200" && device.vendor_id != WACOM_VENDOR_ID {
             continue;
         }
-        let path = &device.device_path;
-        if !path.to_lowercase().contains("wacf2200") {
+        if !device.device_path.to_lowercase().contains(&keyword) {
+            continue;
+        }
+        if !device.get_report_descriptor().is_ok_and(|descriptor| descriptor.application_usages.iter().any(|usage| usage >> 16 == 0x0D)) {
             continue;
         }
         describe(&device, &mut lines);
         lines.push(String::new());
+    }
+    if lines.is_empty() {
+        eprintln!("No digitizer matches \"{keyword}\"; nothing written.");
+        std::process::exit(1);
     }
 
     let full = std::path::absolute(&output).unwrap_or_else(|_| output.clone());
@@ -42,7 +55,8 @@ fn main() {
     }
     let mut text = lines.join("\n");
     text.push('\n');
-    if let Err(err) = fs::write(&full, text) {
+    let written = fs::OpenOptions::new().write(true).create_new(true).open(&full).and_then(|mut file| file.write_all(text.as_bytes()));
+    if let Err(err) = written {
         eprintln!("Cannot write {}: {err}", full.display());
         std::process::exit(1);
     }
