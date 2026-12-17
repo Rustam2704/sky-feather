@@ -30,11 +30,21 @@ fn value_problem(kind: ActionKind, value: &str) -> Option<String> {
     (kind == ActionKind::Keys && !chord_is_valid(value)).then(|| t("ChordInvalid"))
 }
 
+/// The line under the parameter. During capture the field holds the "press a shortcut"
+/// placeholder, which is not judged: the line tells how to leave capture. Otherwise it is
+/// the problem of `value` for an action of `kind`, or empty.
+fn value_message(kind: Option<ActionKind>, value: &str, capturing: bool) -> String {
+    if capturing {
+        return t("CaptureAbortHint");
+    }
+    kind.and_then(|kind| value_problem(kind, value)).unwrap_or_default()
+}
+
 /// Shows the problem of the current action and parameter, if any (Save is disabled then).
 fn refresh_value_problem(window: &BindingEditorWindow, choices: &[Choice]) {
     let kind = usize::try_from(window.get_action_type_index()).ok().and_then(|i| choices.get(i)).map(|c| c.kind);
-    let problem = kind.and_then(|kind| value_problem(kind, window.get_binding_value_text().trim()));
-    window.set_value_error_text(problem.unwrap_or_default().into());
+    let message = value_message(kind, window.get_binding_value_text().trim(), window.get_capturing());
+    window.set_value_error_text(message.into());
 }
 
 /// Opens the editor. `on_saved(name, kind, value)` runs when the user presses Save
@@ -313,18 +323,11 @@ fn on_window_event(
         _ => return EventResult::Propagate,
     };
     if !window.get_capturing() {
-        // `IsCancel` / `IsDefault` of the original's buttons.
-        return match code {
-            KeyCode::Escape => {
-                window.invoke_cancel_clicked();
-                EventResult::PreventDefault
-            }
-            KeyCode::Enter | KeyCode::NumpadEnter => {
-                window.invoke_save_clicked();
-                EventResult::PreventDefault
-            }
-            _ => EventResult::Propagate,
-        };
+        // Outside capture the keys belong to the focused control: the open action list takes
+        // Enter / Escape, a focused button its Enter. `IsDefault` / `IsCancel` of the original
+        // are the window's own key scope (binding_editor_window.slint), reached by what no
+        // control took.
+        return EventResult::Propagate;
     }
     match capture_key(code, modifiers.get()) {
         CaptureKey::Abort => {
@@ -440,6 +443,15 @@ mod tests {
         assert_eq!(capture_key(KeyCode::Semicolon, ModifiersState::empty()), CaptureKey::Unsupported);
         assert_eq!(capture_key(KeyCode::KeyZ, ModifiersState::CONTROL | ModifiersState::SHIFT), CaptureKey::Chord("CTRL+SHIFT+Z".into()));
         assert_eq!(capture_key(KeyCode::F5, ModifiersState::empty()), CaptureKey::Chord("F5".into()));
+    }
+
+    #[test]
+    fn capture_shows_the_abort_hint_not_a_verdict_on_the_placeholder() {
+        let placeholder = t("PressShortcut");
+        assert_eq!(value_message(Some(ActionKind::Keys), &placeholder, true), t("CaptureAbortHint"));
+        assert_eq!(value_message(Some(ActionKind::Keys), &placeholder, false), t("ChordInvalid"));
+        assert_eq!(value_message(Some(ActionKind::Keys), "Ctrl+Z", false), "");
+        assert_eq!(value_message(None, "", false), "");
     }
 
     #[test]

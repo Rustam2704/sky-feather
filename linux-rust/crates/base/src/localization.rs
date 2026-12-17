@@ -102,6 +102,7 @@ static TEXT: &[(&str, [&str; 3])] = &[
     ("CaptureUnsupported", ["This key cannot be used in a shortcut", "Цю клавішу не можна використати у сполученні", "Эту клавишу нельзя использовать в сочетании"]),
     ("UpdateEndedFailed", ["The update failed; the log has the details.", "Оновлення не вдалося; подробиці в журналі.", "Обновление не удалось; подробности в журнале."]),
     ("UpdateEndedRunning", ["The update ended and this copy kept running; the log has the details.", "Оновлення завершилося, а ця копія продовжує працювати; подробиці в журналі.", "Обновление завершилось, а эта копия продолжает работать; подробности в журнале."]),
+    ("UpdateUntracked", ["The update was started, but its outcome will not be reported: ", "Оновлення запущено, але про його результат не буде повідомлено: ", "Обновление запущено, но о его результате не будет сообщено: "]),
     // Lasting problems (health.rs), shown next to the status message.
     ("HealthRadialMenu", ["Radial menu unavailable: no Wayland layer-shell", "Радіальне меню недоступне: немає Wayland layer-shell", "Радиальное меню недоступно: нет Wayland layer-shell"]),
     ("HealthVirtualInput", ["Cannot send keys: /dev/uinput is not writable", "Не можу надсилати клавіші: /dev/uinput недоступний", "Не могу отправлять клавиши: /dev/uinput недоступен"]),

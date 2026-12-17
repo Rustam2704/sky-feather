@@ -16,6 +16,24 @@ export component ConfirmDialog inherits Window {
     // Rust cannot set the built-in `title`; this property carries the MessageBox caption.
     in property <string> window-title;
     title: root.window-title;
+    // MessageBox: the focus starts on the default button (Yes). Enter presses the focused button,
+    // Escape answers No (IsCancel) from anywhere in the dialog.
+    forward-focus: yes-button;
+
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.answered(false);
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                root.answered(true);
+                return accept;
+            }
+            reject
+        }
 
     VerticalLayout {
         padding: 24px;
@@ -33,7 +51,7 @@ export component ConfirmDialog inherits Window {
         HorizontalLayout {
             alignment: end;
             spacing: 8px;
-            SfButton {
+            yes-button := SfButton {
                 text: root.yes-text;
                 pad-x: 20px;
                 pad-y: 8px;
@@ -51,5 +69,6 @@ export component ConfirmDialog inherits Window {
                 }
             }
         }
+    }
     }
 }

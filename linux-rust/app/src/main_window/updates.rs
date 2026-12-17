@@ -23,6 +23,9 @@ const SYSTEMD: &str = "org.freedesktop.systemd1";
 enum UpdateEnd {
     Failed,
     Done,
+    /// The update was started, but its end cannot be followed (the reason): no session bus,
+    /// or systemd refused the signal subscription.
+    Untracked(String),
 }
 
 /// Whether a `PropertiesChanged` of the update unit says that it failed: the unit's
@@ -35,9 +38,8 @@ fn reports_failure(interface: &str, changed: &HashMap<String, String>) -> bool {
     }
 }
 
-/// Starts the update (or the step back) and waits, on systemd's signals, for its unit to be
-/// removed. Subscribing comes first, so even an update that fails at once is seen.
-fn run_update(back: bool) -> Result<UpdateEnd, String> {
+/// Subscribes to systemd's unit signals on the session bus, so the update's end can be seen.
+fn unit_signals() -> Result<MessageIterator, String> {
     let connection = Connection::session().map_err(|error| format!("session bus: {error}"))?;
     // The service manager sends unit signals only to subscribed clients.
     connection
@@ -48,8 +50,20 @@ fn run_update(back: bool) -> Result<UpdateEnd, String> {
         .sender(SYSTEMD)
         .map_err(|error| format!("match rule: {error}"))?
         .build();
-    let signals = MessageIterator::for_match_rule(rule, &connection, Some(256)).map_err(|error| format!("subscribe: {error}"))?;
+    MessageIterator::for_match_rule(rule, &connection, Some(256)).map_err(|error| format!("subscribe: {error}"))
+}
+
+/// Starts the update (or the step back) and waits, on systemd's signals, for its unit to be
+/// removed. Subscribing comes first, so even an update that fails at once is seen. The update
+/// needs only `systemd-run --user`, not the session bus: when the subscription fails it still
+/// starts, and only its end goes unreported.
+fn run_update(back: bool) -> Result<UpdateEnd, String> {
+    let signals = unit_signals();
     if back { update_service::start_back() } else { update_service::start_update() }?;
+    let signals = match signals {
+        Ok(signals) => signals,
+        Err(reason) => return Ok(UpdateEnd::Untracked(reason)),
+    };
     let mut failed = false;
     for signal in signals {
         let signal = signal.map_err(|error| format!("systemd signal: {error}"))?;
@@ -73,6 +87,16 @@ fn run_update(back: bool) -> Result<UpdateEnd, String> {
         }
     }
     Err("systemd signal listener ended".into())
+}
+
+/// The status line for how `run_update` came back.
+fn update_status(result: &Result<UpdateEnd, String>) -> String {
+    match result {
+        Ok(UpdateEnd::Failed) => t("UpdateEndedFailed"),
+        Ok(UpdateEnd::Done) => t("UpdateEndedRunning"),
+        Ok(UpdateEnd::Untracked(reason)) => format!("{}{}", t("UpdateUntracked"), reason),
+        Err(error) => format!("{}{}", t("UpdateFailed"), error),
+    }
 }
 
 impl MainWindowLogic {
@@ -157,11 +181,7 @@ impl MainWindowLogic {
             move || run_update(back),
             Err,
             |logic, result| {
-                match result {
-                    Ok(UpdateEnd::Failed) => logic.set_device_status(t("UpdateEndedFailed")),
-                    Ok(UpdateEnd::Done) => logic.set_device_status(t("UpdateEndedRunning")),
-                    Err(error) => logic.set_device_status(format!("{}{}", t("UpdateFailed"), error)),
-                }
+                logic.set_device_status(update_status(&result));
                 logic.refresh_previous_button();
                 logic.updates_done();
             },
@@ -191,6 +211,14 @@ mod tests {
     fn a_failed_unit_or_service_result_is_a_failed_update() {
         assert!(reports_failure("org.freedesktop.systemd1.Unit", &changed("ActiveState", "failed")));
         assert!(reports_failure("org.freedesktop.systemd1.Service", &changed("Result", "exit-code")));
+    }
+
+    #[test]
+    fn an_update_without_signals_is_started_but_not_called_failed() {
+        let status = update_status(&Ok(UpdateEnd::Untracked("session bus: none".into())));
+        assert!(status.starts_with(&t("UpdateUntracked")));
+        assert!(status.ends_with("session bus: none"));
+        assert!(!status.starts_with(&t("UpdateFailed")));
     }
 
     #[test]

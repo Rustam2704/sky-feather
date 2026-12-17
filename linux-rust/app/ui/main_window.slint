@@ -1,7 +1,7 @@
 // MainWindow.xaml translated to Slint. Naming: every x:Name element's dynamic facet is a root
 // property `<name>-<facet>`, every XAML event handler is a root callback (see the brief).
 import { Slider, Palette } from "std-widgets.slint";
-import { Sf, SfButton, SfGroupBox, SfToggle, SfMenu, SfMenuItem, SfMenuSeparator, SfScrollArea, SfElidedText } from "widgets.slint";
+import { Sf, SfButton, SfGroupBox, SfToggle, SfMenu, SfScrollArea, SfElidedText } from "widgets.slint";
 
 export struct PenLine {
     text: string,
@@ -11,8 +11,11 @@ export struct PenLine {
 export component MainWindow inherits Window {
     icon: @image-url("../assets/sky-feather-256.png");
     title: "Sky Feather";
-    preferred-width: 900px;
-    preferred-height: 660px;
+    // At least the content's own minimum, so the window opens without a scrollbar in both
+    // title-bar modes: `page` holds the title bar and the scroll area (whose minimum height is
+    // 0, since it scrolls vertically), `content` is the scrolled layout.
+    preferred-width: max(900px, page.min-width);
+    preferred-height: max(660px, page.min-height + content.min-height);
     // The app's own frameless chrome, or the compositor's title bar when `system-title-bar` is on.
     // The backend re-reads `no-frame` whenever it changes, so toggling needs no restart.
     no-frame: !root.system-title-bar;
@@ -127,7 +130,7 @@ export component MainWindow inherits Window {
         preset-slider.value = root.pressure-preset-value;
     }
 
-    VerticalLayout {
+    page := VerticalLayout {
         spacing: 0px;
 
         // ---- top bar (40 px), only for the frameless window ----
@@ -202,9 +205,12 @@ export component MainWindow inherits Window {
         // ---- content (Grid Margin=24) ----
         // Scrolls when the window is smaller than the content (small or scaled screens);
         // the inner layout keeps its original indentation.
-        SfScrollArea {
+        // It scrolls vertically only, so the window may not get narrower than the content (and
+        // the scrollbar's column beside it); Slint does not pass a flickable's content minimum up.
+        scroll := SfScrollArea {
             vertical-stretch: 1;
-            VerticalLayout {
+            min-width: content.min-width + scroll.bar-width;
+            content := VerticalLayout {
             padding: 24px;
             spacing: 0px;
 
@@ -291,6 +297,7 @@ export component MainWindow inherits Window {
                                     spacing: 9px;
                                     SfToggle {
                                         checked <=> root.pressure-mode-toggle-checked;
+                                        accessible-label: root.pressure-mode-text-text;
                                         enabled: root.pressure-mode-toggle-enabled;
                                         toggled => {
                                             root.pressure-mode-toggled();
@@ -544,6 +551,7 @@ export component MainWindow inherits Window {
                                     alignment: start;
                                     SfToggle {
                                         checked <=> root.auto-start-toggle-checked;
+                                        accessible-label: root.auto-start-text-text;
                                         toggled => {
                                             root.auto-start-toggle-changed();
                                         }
@@ -640,6 +648,8 @@ export component MainWindow inherits Window {
                         gear-button := SfButton {
                             width: 32px;
                             height: 32px;
+                            opens-menu: true;
+                            accessible-label: root.settings-button-tooltip;
                             pad-x: 0px;
                             pad-y: 0px;
                             clicked => {
@@ -698,86 +708,35 @@ export component MainWindow inherits Window {
         anchor-bottom: gear-button.absolute-position.y + gear-button.height;
         window-width: root.width;
         window-height: root.height;
-        SfMenuItem {
-            text: root.pen-database-menu-item-text;
-            enabled: false;
-        }
-
-        SfMenuItem {
-            text: root.sync-menu-item-text;
-            enabled: root.sync-menu-item-enabled;
-            clicked => {
+        entries: [
+            { id: "pen-database", text: root.pen-database-menu-item-text, disabled: true },
+            { id: "sync", text: root.sync-menu-item-text, disabled: !root.sync-menu-item-enabled },
+            { id: "sync-status", text: root.sync-status-item-text, disabled: true },
+            { separator: true },
+            { id: "updates", text: root.updates-button-text, disabled: !root.updates-button-enabled },
+            { id: "back", text: root.back-button-text, disabled: !root.updates-button-enabled, hidden: !root.back-button-visible },
+            { separator: true },
+            { id: "system-title-bar", text: root.system-title-bar-menu-item-text, checkable: true, checked: root.system-title-bar },
+            { separator: true },
+            { id: "language", text: root.language-menu-item-text, disabled: true },
+            { id: "EN", text: "EN" },
+            { id: "UA", text: "UA" },
+            { id: "RU", text: "RU" },
+            { separator: true, hidden: !root.exit-menu-item-visible },
+            { id: "exit", text: root.exit-menu-item-text, hidden: !root.exit-menu-item-visible },
+        ];
+        activated(id) => {
+            if (id == "sync") {
                 root.sync-clicked();
-            }
-        }
-
-        SfMenuItem {
-            text: root.sync-status-item-text;
-            enabled: false;
-        }
-
-        SfMenuSeparator { }
-
-        SfMenuItem {
-            text: root.updates-button-text;
-            enabled: root.updates-button-enabled;
-            clicked => {
+            } else if (id == "updates") {
                 root.check-updates-clicked();
-            }
-        }
-
-        if root.back-button-visible: SfMenuItem {
-            text: root.back-button-text;
-            enabled: root.updates-button-enabled;
-            clicked => {
+            } else if (id == "back") {
                 root.back-clicked();
-            }
-        }
-
-        SfMenuSeparator { }
-
-        SfMenuItem {
-            text: root.system-title-bar-menu-item-text;
-            checkable: true;
-            checked: root.system-title-bar;
-            clicked => {
+            } else if (id == "system-title-bar") {
                 root.system-title-bar-clicked();
-            }
-        }
-
-        SfMenuSeparator { }
-
-        SfMenuItem {
-            text: root.language-menu-item-text;
-            enabled: false;
-        }
-
-        SfMenuItem {
-            text: "EN";
-            clicked => {
-                root.language-selected("EN");
-            }
-        }
-
-        SfMenuItem {
-            text: "UA";
-            clicked => {
-                root.language-selected("UA");
-            }
-        }
-
-        SfMenuItem {
-            text: "RU";
-            clicked => {
-                root.language-selected("RU");
-            }
-        }
-
-        if root.exit-menu-item-visible: SfMenuSeparator { }
-
-        if root.exit-menu-item-visible: SfMenuItem {
-            text: root.exit-menu-item-text;
-            clicked => {
+            } else if (id == "EN" || id == "UA" || id == "RU") {
+                root.language-selected(id);
+            } else if (id == "exit") {
                 root.exit-clicked();
             }
         }

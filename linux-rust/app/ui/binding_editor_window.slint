@@ -37,6 +37,13 @@ export component BindingEditorWindow inherits Window {
     callback cancel-clicked();
     callback save-clicked();
 
+    /// `IsDefault` of Save: Enter where the focused control does not take it itself.
+    function default-action() {
+        if (root.value-error-text == "" && !root.capturing) {
+            root.save-clicked();
+        }
+    }
+
     public function focus-value() {
         value-scope.focus();
     }
@@ -45,6 +52,26 @@ export component BindingEditorWindow inherits Window {
     changed binding-value-text => {
         root.value-edited();
     }
+
+    // The window's own keys (IsDefault / IsCancel of the original's buttons): Enter and Escape
+    // that no focused control took. It holds the focus while no control has it, so the keys work
+    // as soon as the window opens; Tab goes on to the controls. Capture keys never get here: they
+    // are taken in Rust from the raw window events (binding_editor_window.rs).
+    forward-focus: window-keys;
+    window-keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancel-clicked();
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                root.default-action();
+                return accept;
+            }
+            reject
+        }
 
     VerticalLayout {
         padding: 20px;
@@ -72,6 +99,9 @@ export component BindingEditorWindow inherits Window {
 
             SfLineEdit {
                 text <=> root.binding-name-text;
+                accepted => {
+                    root.default-action();
+                }
             }
         }
 
@@ -115,12 +145,17 @@ export component BindingEditorWindow inherits Window {
                 // binding_editor_window.rs); the scope only takes the focus, as the original does.
                 value-scope := FocusScope {
                     height: 28px;
+                    // Only capture focuses the scope itself; Tab goes straight to the field inside.
+                    focus-on-tab-navigation: false;
                     SfLineEdit {
                         width: parent.width;
                         height: parent.height;
                         text <=> root.binding-value-text;
                         enabled: root.binding-value-enabled;
                         read-only: root.capturing;
+                        accepted => {
+                            root.default-action();
+                        }
                     }
                 }
 
@@ -183,5 +218,6 @@ export component BindingEditorWindow inherits Window {
                 }
             }
         }
+    }
     }
 }
