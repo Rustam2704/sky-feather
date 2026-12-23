@@ -609,16 +609,33 @@ impl MainWindowLogic {
     /// activation token; the windowing backend reads it from the environment (and clears
     /// it) when it creates the window, which happens on every show of a hidden window.
     pub fn activate(self: &Rc<Self>, token: Option<String>) {
-        if let Some(token) = token.filter(|_| !self.window().window().is_visible()) {
+        if self.is_in_front() {
+            return;
+        }
+        if let Some(token) = token {
             std::env::set_var("XDG_ACTIVATION_TOKEN", token);
         }
         self.show_settings();
     }
 
+    /// Whether the settings window is shown and has the focus.
+    fn is_in_front(&self) -> bool {
+        let window = self.window();
+        window.window().is_visible() && window.window().with_winit_window(|window| window.has_focus()).unwrap_or(false)
+    }
+
+    /// Brings the settings window to the front. A Wayland client can neither restore its minimized
+    /// window nor raise a covered one, but a new window comes up in front: such a window is closed,
+    /// and `show` puts a new one with its state in its place. The binding editor stays open.
     pub fn show_settings(self: &Rc<Self>) {
+        if self.is_in_front() {
+            return;
+        }
+        if self.window().window().is_visible() {
+            let _ = self.window().hide();
+        }
         self.show();
-        self.window().window().set_minimized(false);
-        self.window().window().with_winit_window(|window| window.focus_window());
+        binding_editor_window::own_by(&self.window());
     }
 
     // The window is borderless, so the top bar acts as the title bar.
