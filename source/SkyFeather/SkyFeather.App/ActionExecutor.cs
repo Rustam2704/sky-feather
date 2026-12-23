@@ -13,16 +13,47 @@ public static class ActionExecutor
             case ActionKind.ScreenClip:
                 // A user may point this at a specific screenshot app; otherwise
                 // fall back to the universal built-in snip.
-                if (!string.IsNullOrWhiteSpace(value) && File.Exists(value)) Process.Start(new ProcessStartInfo(value) { UseShellExecute = true });
-                else ScreenshotService.Capture();
+                if (string.IsNullOrWhiteSpace(value)) ScreenshotService.Capture();
+                else StartProgram(value);
                 break;
             case ActionKind.RightClick: MouseRightClick(); break;
         }
     }
 
+    // Runs on the radial menu's thread too, where an exception would end the
+    // program: a missing file, or No in the administrator prompt, is only logged.
+    // Never the screenshot instead: that is not what the button was given.
+    private static void StartProgram(string value)
+    {
+        try
+        {
+            using var started = Process.Start(new ProcessStartInfo(value) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            Log.Write("ACTION", $"Could not start {value}", ex);
+        }
+    }
+
+    /// <summary>Whether every token of the chord is a known key.</summary>
+    public static bool IsValidChord(string chord) => ParseChord(chord) is { Length: > 0 };
+
+    // The keys of the chord, or null when any token is unknown: the chord is then
+    // rejected whole. Cut to the known keys, Win+1 would be a lone Win and open
+    // the Start menu.
+    private static ushort[]? ParseChord(string chord)
+    {
+        var keys = chord.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(ToVirtualKey).ToArray();
+        return keys.Contains((ushort)0) ? null : keys;
+    }
+
     private static void SendChord(string chord)
     {
-        var keys = chord.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(ToVirtualKey).Where(k => k != 0).ToArray();
+        if (ParseChord(chord) is not { } keys)
+        {
+            Log.Write("ACTION", $"Chord \"{chord}\" not sent: it has an unknown key");
+            return;
+        }
         var input = new List<Input>();
         foreach (var key in keys) input.Add(Key(key, false));
         foreach (var key in keys.Reverse()) input.Add(Key(key, true));
@@ -32,7 +63,9 @@ public static class ActionExecutor
     private static ushort ToVirtualKey(string value)
     {
         value = value.ToUpperInvariant();
-        if (value.Length == 1 && char.IsLetterOrDigit(value[0])) return value[0];
+        if (value.Length == 1 && value[0] is (>= 'A' and <= 'Z') or (>= '0' and <= '9')) return value[0];
+        // "D1" is how earlier versions saved the digit keys.
+        if (value.Length == 2 && value[0] == 'D' && value[1] is >= '0' and <= '9') return value[1];
         if (value.StartsWith('F') && int.TryParse(value.AsSpan(1), out var function) && function is >= 1 and <= 24)
             return (ushort)(0x70 + function - 1);
         if (value.StartsWith("NUM") && value.Length == 4 && char.IsDigit(value[3])) return (ushort)(0x60 + value[3] - '0');
@@ -44,6 +77,13 @@ public static class ActionExecutor
             "HOME" => 0x24, "END" => 0x23, "PAGEUP" => 0x21, "PAGEDOWN" => 0x22,
             "LEFT" => 0x25, "UP" => 0x26, "RIGHT" => 0x27, "DOWN" => 0x28,
             "OEM_PLUS" => 0xBB, "OEM_MINUS" => 0xBD, "OEM_COMMA" => 0xBC, "OEM_PERIOD" => 0xBE,
+            "PLUS" or "=" => 0xBB, "-" => 0xBD, "," => 0xBC, "." => 0xBE,
+            // The other punctuation keys, by US position; the OEM names are how
+            // earlier versions saved them.
+            ";" or "OEM1" or "OEMSEMICOLON" => 0xBA, "/" or "OEM2" or "OEMQUESTION" => 0xBF,
+            "`" or "OEM3" or "OEMTILDE" => 0xC0, "[" or "OEM4" or "OEMOPENBRACKETS" => 0xDB,
+            "\\" or "OEM5" or "OEMPIPE" => 0xDC, "]" or "OEM6" or "OEMCLOSEBRACKETS" => 0xDD,
+            "'" or "OEM7" or "OEMQUOTES" => 0xDE, "PRINT" => 0x2C, "DECIMAL" => 0x6E,
             "NUM_ADD" => 0x6B, "NUM_SUBTRACT" => 0x6D, "NUM_MULTIPLY" => 0x6A, "NUM_DIVIDE" => 0x6F,
             _ => 0
         };

@@ -33,7 +33,18 @@ public sealed class Config
         }
         catch (Exception ex)
         {
-            Log.Write("CONFIG", "Invalid settings ignored; defaults loaded", ex);
+            // The file is set aside, not lost: the next save would replace it. This
+            // is no first run, so nothing is switched on by default either.
+            Log.Write("CONFIG", "Invalid settings set aside; defaults loaded", ex);
+            try
+            {
+                File.Move(ConfigPath, $"{ConfigPath}.bad-{DateTime.Now:yyyyMMdd-HHmmss}", true);
+            }
+            catch (Exception moveError)
+            {
+                Log.Write("CONFIG", "Could not set the bad settings aside", moveError);
+            }
+            return new Config();
         }
         var config = new Config { IsFreshInstall = true };
         return config;
@@ -43,7 +54,13 @@ public sealed class Config
     {
         Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
         var temporary = ConfigPath + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(this, JsonOptions));
+        // On the disk before it replaces the old file: a power cut right after a
+        // save must not leave an empty one.
+        using (var file = File.Create(temporary))
+        {
+            JsonSerializer.Serialize(file, this, JsonOptions);
+            file.Flush(true);
+        }
         File.Move(temporary, ConfigPath, true);
     }
 

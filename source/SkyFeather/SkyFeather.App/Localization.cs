@@ -38,6 +38,7 @@ internal static class Localization
         ["Program"] = L("Program / screenshot", "Програма / знімок екрана", "Программа / снимок экрана"),
         ["RightClick"] = L("Right mouse button", "Права кнопка миші", "Правая кнопка мыши"),
         ["KeyLabel"] = L("Keys", "Клавіші", "Клавиши"), ["ProgramLabel"] = L("Program", "Програма", "Программа"),
+        ["ChordInvalid"] = L("Unknown or missing key. Use names like CTRL+Z or F5, joined with +.", "Невідома або пропущена клавіша. Пишіть, наприклад, CTRL+Z або F5 через +.", "Неизвестная или пропущенная клавиша. Пишите, например, CTRL+Z или F5 через +."),
         ["PressShortcut"] = L("Press a shortcut…", "Натисніть сполучення…", "Нажмите сочетание…"),
         ["LowerTarget"] = L("Lower side button", "Нижня бічна кнопка", "Нижняя боковая кнопка"),
         ["UpperTarget"] = L("Upper side button", "Верхня бічна кнопка", "Верхняя боковая кнопка"),

@@ -134,7 +134,11 @@ public partial class RadialWindow : Window
 
     private IntPtr MouseHook(int code, IntPtr wParam, IntPtr lParam)
     {
-        if (code >= 0 && !_closing && (int)wParam is 0x0201 or 0x0204 or 0x0207)
+        // A press Windows makes from the pen is not judged here: HandlePenTap gets the
+        // pen itself, inside and outside the menu. On a screen whose scale differs from
+        // the system's, this hook's coordinates do not match GetWindowRect, and a tap
+        // on a sector would count as outside and close the menu.
+        if (code >= 0 && !_closing && (int)wParam is 0x0201 or 0x0204 or 0x0207 && !IsFromPen(lParam))
         {
             var x = Marshal.ReadInt32(lParam, 0);
             var y = Marshal.ReadInt32(lParam, 4);
@@ -144,6 +148,14 @@ public partial class RadialWindow : Window
                 Dispatcher.BeginInvoke(() => { if (!_closing) HideMenu(); });
         }
         return CallNextHookEx(_mouseHook, code, wParam, lParam);
+    }
+
+    // MSLLHOOKSTRUCT: pt, mouseData, flags, time, then the pointer-sized dwExtraInfo,
+    // which carries the signature of a pen or touch press (MI_WP_SIGNATURE).
+    private static bool IsFromPen(IntPtr hookData)
+    {
+        var extra = Marshal.ReadIntPtr(hookData, IntPtr.Size == 8 ? 24 : 20).ToInt64();
+        return (extra & 0xFFFFFF00) == 0xFF515700;
     }
 
     private IntPtr KeyHook(int code, IntPtr wParam, IntPtr lParam)

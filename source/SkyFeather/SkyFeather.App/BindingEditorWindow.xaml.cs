@@ -8,6 +8,7 @@ namespace SkyFeather;
 public partial class BindingEditorWindow : Window
 {
     private bool _capturing;
+    private string _beforeCapture = "";
     private sealed record Choice(string Label, ActionKind Kind) { public override string ToString() => Label; }
 
     public string ResultName { get; private set; }
@@ -44,12 +45,20 @@ public partial class BindingEditorWindow : Window
     private void ActionType_OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (ActionType.SelectedItem is not Choice choice) return;
+        AbortCapture();
         var needsValue = choice.Kind is ActionKind.Keys or ActionKind.ScreenClip;
         BindingValue.IsEnabled = needsValue;
         BrowseButton.Visibility = choice.Kind == ActionKind.ScreenClip ? Visibility.Visible : Visibility.Collapsed;
         CaptureButton.Visibility = choice.Kind == ActionKind.Keys ? Visibility.Visible : Visibility.Collapsed;
         ValueLabel.Text = choice.Kind == ActionKind.Keys ? Localization.T("KeyLabel") : choice.Kind == ActionKind.ScreenClip ? Localization.T("ProgramLabel") : Localization.T("Parameter");
+    }
+
+    // Leaves capture without a new shortcut: the value from before it comes back.
+    private void AbortCapture()
+    {
+        if (!_capturing) return;
         _capturing = false;
+        BindingValue.Text = _beforeCapture;
     }
 
     private void Browse_OnClick(object sender, RoutedEventArgs e)
@@ -60,6 +69,7 @@ public partial class BindingEditorWindow : Window
 
     private void Capture_OnClick(object sender, RoutedEventArgs e)
     {
+        if (!_capturing) _beforeCapture = BindingValue.Text;
         _capturing = true;
         BindingValue.Text = Localization.T("PressShortcut");
         BindingValue.Focus();
@@ -96,12 +106,22 @@ public partial class BindingEditorWindow : Window
         Key.NumPad6 => "NUM6", Key.NumPad7 => "NUM7", Key.NumPad8 => "NUM8",
         Key.NumPad9 => "NUM9", Key.Add => "NUM_ADD", Key.Subtract => "NUM_SUBTRACT",
         Key.Multiply => "NUM_MULTIPLY", Key.Divide => "NUM_DIVIDE",
+        >= Key.D0 and <= Key.D9 => ((char)('0' + (key - Key.D0))).ToString(),
+        Key.OemSemicolon => ";", Key.OemQuestion => "/", Key.OemTilde => "`",
+        Key.OemOpenBrackets => "[", Key.OemPipe => "\\", Key.OemCloseBrackets => "]",
+        Key.OemQuotes => "'", Key.PrintScreen => "PRINT",
         _ => key.ToString().ToUpperInvariant()
     };
 
     private void Save_OnClick(object sender, RoutedEventArgs e)
     {
         if (ActionType.SelectedItem is not Choice choice) return;
+        AbortCapture();
+        if (choice.Kind == ActionKind.Keys && !ActionExecutor.IsValidChord(BindingValue.Text))
+        {
+            MessageBox.Show(this, Localization.T("ChordInvalid"), Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         ResultName = string.IsNullOrWhiteSpace(BindingName.Text) ? choice.Label : BindingName.Text.Trim();
         ResultKind = choice.Kind;
         ResultValue = BindingValue.Text.Trim();
