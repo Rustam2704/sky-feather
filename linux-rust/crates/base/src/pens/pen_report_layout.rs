@@ -16,6 +16,10 @@ pub struct PenReportLayout {
     pub button0_mask: u8,
     pub button1_mask: u8,
     pub tip_mask: u8,
+    /// The pen touches the screen as an eraser: while the button that turns it into one is held,
+    /// a HID pen reports the touch in the Eraser bit and leaves the tip bit clear. 0 when the
+    /// report has no such bit.
+    pub eraser_mask: u8,
     pub x_offset: usize,
     pub y_offset: usize,
     pub max_x: f64,

@@ -11,6 +11,7 @@
     "button0Mask": 24,
     "button1Mask": 4,
     "tipMask": 2,
+    "eraserMask": 16,
     "inRangeMask": 1,
     "xOffset": 2,
     "yOffset": 4,

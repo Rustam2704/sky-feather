@@ -229,7 +229,7 @@ impl DigitizerState {
             }
         }
         // A touch that begins in the report that changes a button is there before the button.
-        let tip = bits & layout.tip_mask != 0;
+        let tip = bits & (layout.tip_mask | layout.eraser_mask) != 0;
         if tip {
             self.update_tip(true, events);
         }
@@ -746,6 +746,7 @@ mod tests {
             button0_mask: 0x02,
             button1_mask: 0x04,
             tip_mask: 0x01,
+            eraser_mask: 0x10,
             x_offset: 2,
             y_offset: 4,
             max_x: 20000.0,
@@ -1006,6 +1007,26 @@ mod tests {
         // Both change in one report.
         assert_eq!(feed(0x25), ["touch", "down"]);
         assert_eq!(feed(0x20), ["up", "tap", "lift"]);
+    }
+
+    #[test]
+    fn an_eraser_touch_is_a_touch() {
+        // The lower button of the ELAN pens: Invert (0x08) above the screen, Eraser (0x10) on it.
+        let layout = PenReportLayout { button0_mask: 0x18, button1_mask: 0x04, tip_mask: 0x02, in_range_mask: 0x01, ..layout(6144.0) };
+        let mut state = DigitizerState::new(A, layout);
+        let mut feed = |bits: u8| -> Vec<&'static str> {
+            let mut events = Vec::new();
+            state.process_report(&report(bits), &|x, y| Some(Point::new(x, y)), &mut events);
+            events.iter().filter_map(|event| match event {
+                Event::Contact(_, on) => Some(if *on { "touch" } else { "lift" }),
+                Event::SideButton(0, down, _) => Some(if *down { "down" } else { "up" }),
+                _ => None,
+            }).collect()
+        };
+        assert_eq!(feed(0x09), ["down"]);
+        assert_eq!(feed(0x11), ["touch"]);
+        assert_eq!(feed(0x09), ["lift"]);
+        assert_eq!(feed(0x01), ["up"]);
     }
 
     #[test]

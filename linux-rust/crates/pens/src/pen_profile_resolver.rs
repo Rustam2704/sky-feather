@@ -246,6 +246,7 @@ mod tests {
             button0_mask: 0x02,
             button1_mask: 0x04,
             tip_mask: 0x01,
+            eraser_mask: 0,
             x_offset: 2,
             y_offset: 4,
             max_x: 20000.0,

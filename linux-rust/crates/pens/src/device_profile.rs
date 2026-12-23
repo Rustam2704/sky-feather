@@ -18,9 +18,9 @@ pub struct DeviceProfileDto {
 }
 
 /// Every JSON key of a profile, in the spelling the structs below expect.
-const KEYS: [&str; 16] = [
+const KEYS: [&str; 17] = [
     "name", "pathKeyword", "buttonCount", "maxX", "maxY", "maxPressure", "report",
-    "reportId", "statusByteOffset", "button0Mask", "button1Mask", "tipMask",
+    "reportId", "statusByteOffset", "button0Mask", "button1Mask", "tipMask", "eraserMask",
     "xOffset", "yOffset", "pressureOffset", "inRangeMask",
 ];
 
@@ -54,6 +54,8 @@ pub struct DeviceReportDto {
     pub button0_mask: u8,
     pub button1_mask: u8,
     pub tip_mask: u8,
+    #[serde(default)]
+    pub eraser_mask: u8,
     pub x_offset: i32,
     pub y_offset: i32,
     /// `-1` means the report carries no pressure.
