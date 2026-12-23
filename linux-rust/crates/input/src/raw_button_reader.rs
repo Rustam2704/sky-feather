@@ -288,14 +288,22 @@ fn filter_rejected(events: &mut Vec<Event>) {
     });
 }
 
+#[derive(Default)]
+struct Buttons {
+    /// What each digitizer reports as down, whether or not it owns the pen.
+    reported: HashSet<(TabletId, i32)>,
+    /// The buttons whose press was passed on and whose release was not yet.
+    down: HashSet<i32>,
+}
+
 struct Shared {
     handlers: Handlers,
     /// The digitizers that currently see the pen.
     in_range: Mutex<HashSet<TabletId>>,
     /// The digitizers the pen touches.
     touching: Mutex<HashSet<TabletId>>,
-    /// The side buttons that are down, by the digitizers that report them (see `merge_buttons`).
-    pressed: Mutex<HashSet<(TabletId, i32)>>,
+    /// The side buttons of the one pen (see `merge_buttons`).
+    buttons: Mutex<Buttons>,
     /// Per hidraw node: the digitizer's keyword and whether the node reads.
     status: Mutex<NodeStatus>,
     /// Set only when several digitizers see the pen; `None` passes every event.
@@ -374,22 +382,21 @@ impl Shared {
 
     /// Makes one button of what several digitizers report: near the hinge both see the same pen.
     /// It goes down with the first press that is `admitted` and up when no digitizer reports it
-    /// down any more, so a hold goes on while the pen crosses from one screen to the other.
-    /// A press that is not admitted while the button is up counts for nothing, its release neither.
+    /// down any more, so a hold goes on while the pen crosses from one screen to the other,
+    /// whichever of them reported the press first.
     fn merge_buttons(&self, id: TabletId, admitted: bool, events: &mut Vec<Event>) {
-        let mut pressed = self.pressed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        events.retain(|event| {
-            let Event::SideButton(button, down, _) = event else { return true };
-            let is_down = |pressed: &HashSet<(TabletId, i32)>| pressed.iter().any(|(_, held)| held == button);
-            if *down {
-                let already = is_down(&pressed);
-                if already || admitted {
-                    pressed.insert((id, *button));
-                }
-                admitted && !already
-            } else {
-                pressed.remove(&(id, *button)) && !is_down(&pressed)
+        let mut buttons = self.buttons.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Buttons { reported, down } = &mut *buttons;
+        events.retain(|event| match event {
+            Event::SideButton(button, true, _) => {
+                reported.insert((id, *button));
+                admitted && down.insert(*button)
             }
+            Event::SideButton(button, false, _) => {
+                reported.remove(&(id, *button));
+                !reported.iter().any(|(_, held)| held == button) && down.remove(button)
+            }
+            _ => true,
         });
     }
 
@@ -606,7 +613,7 @@ impl RawButtonReader {
                 handlers,
                 in_range: Mutex::new(HashSet::new()),
                 touching: Mutex::new(HashSet::new()),
-                pressed: Mutex::new(HashSet::new()),
+                buttons: Mutex::default(),
                 status: Mutex::new(HashMap::new()),
                 arbiter: Mutex::new(None),
             }),
@@ -901,7 +908,7 @@ mod tests {
             },
             in_range: Mutex::new(HashSet::new()),
             touching: Mutex::new(HashSet::new()),
-            pressed: Mutex::new(HashSet::new()),
+            buttons: Mutex::default(),
             status: Mutex::new(HashMap::new()),
             arbiter: Mutex::new(None),
         }
@@ -1172,10 +1179,16 @@ mod tests {
         assert!(!passes(B, false, true));
         assert!(!passes(A, true, false));
         assert!(passes(B, true, false));
-        // A press that did not count while the button was up has no release.
+        // The same when B reports the press before A, the owner.
+        assert!(!passes(B, false, true));
+        assert!(passes(A, true, true));
+        assert!(!passes(A, true, false));
+        assert!(passes(B, true, false));
+        // A press that never counted has no release.
         assert!(!passes(B, false, true));
         assert!(!passes(B, true, false));
-        assert!(shared.pressed.lock().unwrap().is_empty());
+        let buttons = shared.buttons.lock().unwrap();
+        assert!(buttons.reported.is_empty() && buttons.down.is_empty());
     }
 
     #[test]

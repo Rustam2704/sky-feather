@@ -64,8 +64,12 @@ public partial class MainWindow
                     PenProfileSource.Generic => Localization.T("Descriptor"),
                     _ => Localization.T("Unrecognized")
                 };
-                var mark = isActive ? "● " : "   ";
-                PenList.Children.Add(PenLine($"{mark}{pen.Name} — {pen.ButtonCount} {Localization.T("ButtonsShort")} ({source})",
+                // Only a pen with a built-in profile has its buttons read; the database
+                // and the descriptor do not know the report layout.
+                var read = pen.Source == PenProfileSource.Builtin;
+                var buttons = read ? $"{pen.ButtonCount} {Localization.T("ButtonsShort")}" : Localization.T("ButtonsUnsupported");
+                var mark = isActive && read ? "● " : "   ";
+                PenList.Children.Add(PenLine($"{mark}{pen.Name} — {buttons} ({source})",
                     isActive ? "#3B78FF" : "#3A96DD"));
             }
         }
@@ -122,7 +126,7 @@ public partial class MainWindow
             var progress = new Progress<string>(text => DeviceStatus.Text = text);
             _otdIndex = await _otdSync.SyncAsync(progress, CancellationToken.None);
             UpdateSyncStatus();
-            ApplyCapabilities(new PenProfileResolver(_otdIndex));
+            RescanAll();
         }
         catch (Exception ex)
         {

@@ -6,7 +6,16 @@ namespace SkyFeather;
 /// </summary>
 internal static class AppPaths
 {
-    public static string Root { get; } = Path.Combine(
+    /// <summary>
+    /// %APPDATA%\SkyFeather. Not under %LOCALAPPDATA%: Velopack installs into
+    /// %LOCALAPPDATA%\SkyFeather (the package id), and Setup.exe run over an
+    /// existing copy deletes that whole folder.
+    /// </summary>
+    public static string Root { get; private set; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SkyFeather");
+
+    /// <summary>Where versions up to 1.0.4 kept the data: the installation folder.</summary>
+    private static string OldRoot { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SkyFeather");
 
     public static string Settings => Path.Combine(Root, "settings.json");
@@ -27,4 +36,66 @@ internal static class AppPaths
     /// keyword, which also lets a user correct a bundled profile.
     /// </summary>
     public static string UserProfilesDirectory => Path.Combine(Root, "Profiles");
+
+    /// <summary>
+    /// Takes over the data of a version up to 1.0.4. Called once at startup, before
+    /// anything reads the settings. If the copy fails, this run keeps working in the
+    /// old folder, so nothing is replaced by defaults, and the next start tries again.
+    /// </summary>
+    public static void AdoptOldData()
+    {
+        try
+        {
+            CopyData(OldRoot);
+        }
+        catch (Exception ex)
+        {
+            Root = OldRoot;
+            Log.Write("CONFIG", "Moving the data to the new folder failed", ex);
+        }
+    }
+
+    /// <summary>
+    /// Runs inside Setup.exe, after the new copy is unpacked. Setup has renamed the
+    /// folder of the copy it replaces to "SkyFeather.(random)" and deletes it when it
+    /// is done; the data of a version up to 1.0.4 is still in there.
+    /// </summary>
+    public static void RescueReplacedCopy()
+    {
+        try
+        {
+            var replaced = Directory.EnumerateDirectories(Path.GetDirectoryName(OldRoot)!, "SkyFeather.*")
+                .Where(directory => File.Exists(Path.Combine(directory, "settings.json")))
+                .OrderByDescending(directory => File.GetLastWriteTimeUtc(Path.Combine(directory, "settings.json")))
+                .FirstOrDefault();
+            if (replaced is not null) CopyData(replaced);
+        }
+        catch (Exception ex)
+        {
+            Log.Write("CONFIG", "Taking over the data of the replaced copy failed", ex);
+        }
+    }
+
+    // The settings go last: once they are there, the data counts as taken over.
+    private static void CopyData(string from)
+    {
+        if (File.Exists(Settings)) return;
+        foreach (var directory in new[] { "Profiles", "pens" })
+        {
+            var source = Path.Combine(from, directory);
+            if (!Directory.Exists(source)) continue;
+            foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+                CopyFile(file, Path.Combine(Root, Path.GetRelativePath(from, file)));
+        }
+        var settings = Path.Combine(from, "settings.json");
+        if (File.Exists(settings)) CopyFile(settings, Settings);
+    }
+
+    private static void CopyFile(string source, string target)
+    {
+        if (File.Exists(target)) return;
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        File.Copy(source, target + ".part", overwrite: true);
+        File.Move(target + ".part", target);
+    }
 }

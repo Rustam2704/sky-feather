@@ -23,6 +23,8 @@ public partial class App : System.Windows.Application
             Shutdown();
             return;
         }
+        // The previous copy is gone now, so nobody writes to the old folder any more.
+        AppPaths.AdoptOldData();
         base.OnStartup(e);
         DispatcherUnhandledException += (_, args) =>
         {

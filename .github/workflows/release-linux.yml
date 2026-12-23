@@ -163,5 +163,8 @@ jobs:
         run: vpk download github --repoUrl "https://github.com/$GITHUB_REPOSITORY" -o Releases
       - name: Pack
         run: vpk pack -u SkyFeather -v "$VERSION" -p publish -e sky-feather.exe -o Releases --noPortable
+      - name: Setup.exe keeps the settings, the app starts
+        shell: pwsh
+        run: ../scripts/Test-Setup.ps1 -Setup Releases/SkyFeather-win-Setup.exe
       - name: Upload into the draft, no publish
         run: vpk upload github --repoUrl "https://github.com/$GITHUB_REPOSITORY" --token "${{ github.token }}" -o Releases --merge --tag "v$VERSION" --releaseName "Sky Feather $VERSION"

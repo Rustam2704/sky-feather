@@ -8,9 +8,8 @@ public partial class MainWindow
 
     /// <summary>
     /// Checks for a new release and, if the user agrees, downloads and installs
-    /// it. The install itself is Velopack's: it unpacks the new build into its own
-    /// folder and only then flips the "current" pointer, so a failure at any point
-    /// leaves the running installation untouched.
+    /// it. The install itself is Velopack's: it begins only after this process has
+    /// exited, so a failure before that leaves the running application as it was.
     /// </summary>
     private async void CheckUpdates_OnClick(object sender, RoutedEventArgs e)
     {
@@ -44,16 +43,15 @@ public partial class MainWindow
                 return;
             }
 
-            // ReleaseResources runs after the download succeeded and immediately
-            // before the process is replaced, so the tray icon and the input hooks
-            // are given up cleanly rather than left behind.
-            var error = await UpdateService.DownloadAndRestartAsync(
+            var error = await UpdateService.DownloadAndStartUpdaterAsync(
                 check.Info!,
                 percent => Dispatcher.BeginInvoke(() =>
-                    DeviceStatus.Text = $"{Localization.T("UpdateDownloading")} {percent}%"),
-                ReleaseResources);
+                    DeviceStatus.Text = $"{Localization.T("UpdateDownloading")} {percent}%"));
 
-            if (error is not null) DeviceStatus.Text = Localization.T("UpdateFailed") + error;
+            // The tray icon and the input hooks are given up only now that the updater
+            // really waits for this process to exit.
+            if (error is null) CloseApplication();
+            else DeviceStatus.Text = Localization.T("UpdateFailed") + error;
         }
         finally
         {

@@ -56,9 +56,11 @@ internal static class Localization
         , ["BuiltinProfile"] = L("built-in profile", "вбудований профіль", "встроенный профиль")
         , ["Descriptor"] = L("descriptor", "дескриптор", "дескриптор")
         , ["Unrecognized"] = L("unrecognized", "не розпізнано", "не распознано")
+        , ["ButtonsUnsupported"] = L("side buttons not supported", "бічні кнопки не підтримуються", "боковые кнопки не поддерживаются")
+        , ["TraySettings"] = L("Settings", "Налаштування", "Настройки"), ["TrayExit"] = L("Exit", "Вийти", "Выход")
         , ["ButtonsShort"] = L("btn.", "кн.", "кн.")
         , ["DbOfferTitle"] = L("Sky Feather — feathers database", "Sky Feather — база пер", "Sky Feather — база перьев")
-        , ["DbOfferBody"] = L("Download the OpenTabletDriver pen database? It adds support for other styluses and is updated rarely. You can do this later from the Pen database menu.", "Завантажити базу пер OpenTabletDriver? Вона додає підтримку інших стилусів і оновлюється рідко. Пізніше це можна зробити через меню «База пер».", "Скачать базу перьев OpenTabletDriver? Она добавляет поддержку других стилусов и обновляется редко. Позже это можно сделать через меню «База перьев».")
+        , ["DbOfferBody"] = L("Download the OpenTabletDriver pen database? It names more pens in the list of detected pens; side buttons work only with the pens Sky Feather has a built-in profile for. You can do this later from the Pen database menu.", "Завантажити базу пер OpenTabletDriver? З нею у списку виявлених пер буде більше назв; бічні кнопки працюють лише з перами, для яких у Sky Feather є вбудований профіль. Пізніше це можна зробити через меню «База пер».", "Скачать базу перьев OpenTabletDriver? С ней в списке обнаруженных перьев будет больше названий; боковые кнопки работают только с перьями, для которых в Sky Feather есть встроенный профиль. Позже это можно сделать через меню «База перьев».")
         , ["ButtonsRawInput"] = L("Side buttons via Windows Raw Input", "Бічні кнопки через Windows Raw Input", "Боковые кнопки через Windows Raw Input")
         , ["ButtonsRegisterFailed"] = L("Raw Input registration failed", "Реєстрація Raw Input не вдалася", "Регистрация Raw Input не удалась")
         , ["UnknownStylus"] = L("Unknown stylus", "Невідомий стилус", "Неизвестный стилус")
@@ -69,9 +71,9 @@ internal static class Localization
         , ["UpdateUpToDate"] = L("You have the latest version: ", "Встановлено найновішу версію: ", "Установлена последняя версия: ")
         , ["UpdateAvailableTitle"] = L("Update available", "Доступне оновлення", "Доступно обновление")
         , ["UpdateAvailableBody"] = L(
-            "Version {1} is available; you have {0}. Install it now? The application will restart, and if the new version fails to start it is rolled back automatically.",
-            "Доступна версія {1}, у вас {0}. Встановити зараз? Застосунок перезапуститься, а якщо нова версія не запуститься — відкат виконається автоматично.",
-            "Доступна версия {1}, у вас {0}. Установить сейчас? Приложение перезапустится, а если новая версия не запустится — откат произойдёт автоматически.")
+            "Version {1} is available; you have {0}. Install it now? The application will restart.",
+            "Доступна версія {1}, у вас {0}. Встановити зараз? Застосунок перезапуститься.",
+            "Доступна версия {1}, у вас {0}. Установить сейчас? Приложение перезапустится.")
         , ["UpdateDownloading"] = L("Downloading update:", "Завантаження оновлення:", "Загрузка обновления:")
         , ["UpdatePostponed"] = L("Update postponed", "Оновлення відкладено", "Обновление отложено")
         , ["UpdateFailed"] = L("Update failed: ", "Оновлення не вдалося: ", "Обновление не удалось: ")

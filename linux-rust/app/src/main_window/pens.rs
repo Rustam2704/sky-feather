@@ -85,9 +85,12 @@ impl MainWindowLogic {
                 PenProfileSource::Generic => t("Descriptor"),
                 _ => t("Unrecognized"),
             };
-            let mark = if is_active { "● " } else { "   " };
+            // Only a pen with a report layout has its buttons read; the database and the descriptor know none.
+            let read = bindings.iter().any(|binding| binding.capabilities.name == pen.name);
+            let buttons = if read { format!("{} {}", pen.button_count, t("ButtonsShort")) } else { t("ButtonsUnsupported") };
+            let mark = if is_active && read { "● " } else { "   " };
             lines.push(pen_line(
-                format!("{mark}{} — {} {} ({source})", pen.name, pen.button_count, t("ButtonsShort")),
+                format!("{mark}{} — {buttons} ({source})", pen.name),
                 if is_active { "#3B78FF" } else { "#3A96DD" },
             ));
         }

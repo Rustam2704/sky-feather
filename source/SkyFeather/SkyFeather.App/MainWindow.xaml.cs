@@ -18,6 +18,8 @@ public partial class MainWindow : Window
     private readonly RawButtonReader _rawButtons;
     private readonly System.Windows.Forms.NotifyIcon _tray;
     private readonly System.Drawing.Icon _trayIcon;
+    private readonly System.Windows.Forms.ToolStripItem _traySettings;
+    private readonly System.Windows.Forms.ToolStripItem _trayExit;
     private DateTime _lastUi = DateTime.MinValue;
     private readonly RadialMenuHost _radialMenu;
     // Debounces each side button so one physical press fires once.
@@ -86,8 +88,8 @@ public partial class MainWindow : Window
         };
         _tray.DoubleClick += (_, _) => Dispatcher.BeginInvoke(ShowSettings);
         var menu = new System.Windows.Forms.ContextMenuStrip();
-        menu.Items.Add("Settings", null, (_, _) => Dispatcher.BeginInvoke(ShowSettings));
-        menu.Items.Add("Exit", null, (_, _) => Dispatcher.BeginInvoke(CloseApplication));
+        _traySettings = menu.Items.Add(Localization.T("TraySettings"), null, (_, _) => Dispatcher.BeginInvoke(ShowSettings));
+        _trayExit = menu.Items.Add(Localization.T("TrayExit"), null, (_, _) => Dispatcher.BeginInvoke(CloseApplication));
         _tray.ContextMenuStrip = menu;
 
         UpdateSyncStatus();
@@ -344,6 +346,9 @@ public partial class MainWindow : Window
         MinimizeWindowButton.ToolTip = Localization.T("Minimize");
         MaximizeWindowButton.ToolTip = Localization.T("Maximize");
         CloseWindowButton.ToolTip = Localization.T("Close");
+        // The first call comes from the constructor, before the tray menu is made.
+        if (_traySettings is not null) _traySettings.Text = Localization.T("TraySettings");
+        if (_trayExit is not null) _trayExit.Text = Localization.T("TrayExit");
     }
 
     private void UpdatePressureModeUi()

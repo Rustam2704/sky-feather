@@ -34,7 +34,11 @@ if ($PSCmdlet.ShouldProcess('Wacom runtime and Lenovo Pen Settings', 'Stop and r
         pnputil.exe /delete-driver $driver.Driver /uninstall /force
     }
 
-    $configPath = Join-Path $env:LOCALAPPDATA 'SkyFeather\settings.json'
+    $configPath = Join-Path $env:APPDATA 'SkyFeather\settings.json'
+    if (-not (Test-Path -LiteralPath $configPath)) {
+        # Versions up to 1.0.4 kept the settings here.
+        $configPath = Join-Path $env:LOCALAPPDATA 'SkyFeather\settings.json'
+    }
     if (Test-Path -LiteralPath $configPath) {
         $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
         $config.InjectionEnabled = $true

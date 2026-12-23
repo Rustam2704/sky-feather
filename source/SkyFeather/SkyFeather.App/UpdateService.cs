@@ -17,11 +17,10 @@ internal sealed record UpdateCheck(UpdateState State, string? Version = null,
 /// <c>docs/updates.md</c> for the architecture and the compatibility rules a
 /// release must obey).
 ///
-/// Velopack installs each build into its own versioned folder and flips a
-/// "current" pointer, so applying an update never overwrites the running files
-/// and a failed build is rolled back to the previous one automatically. This
-/// class only decides *when* that happens; it deliberately owns no file logic of
-/// its own.
+/// Velopack replaces the "current" folder after this process has exited, so
+/// applying an update never overwrites running files. It does not check whether the
+/// new build starts. This class only decides *when* the update happens; it
+/// deliberately owns no file logic of its own.
 /// </summary>
 internal static class UpdateService
 {
@@ -60,21 +59,18 @@ internal static class UpdateService
     }
 
     /// <summary>
-    /// Downloads the update and hands control to the updater, which restarts the
-    /// app. <paramref name="beforeRestart"/> runs once the download succeeded and
-    /// the process is about to be replaced — use it to release the tray icon and
-    /// the input hooks, because nothing after that is guaranteed to run.
-    /// Returns an error message, or null when the restart was handed over.
+    /// Downloads the update and starts the updater, which waits (up to a minute) for
+    /// this process to exit, installs the new build and starts it. Returns null when
+    /// the updater is waiting: the caller must then close the application. On an
+    /// error message nothing has changed and the application goes on.
     /// </summary>
-    public static async Task<string?> DownloadAndRestartAsync(
-        UpdateInfo info, Action<int> progress, Action beforeRestart)
+    public static async Task<string?> DownloadAndStartUpdaterAsync(UpdateInfo info, Action<int> progress)
     {
         try
         {
             var manager = CreateManager();
             await manager.DownloadUpdatesAsync(info, progress).ConfigureAwait(false);
-            beforeRestart();
-            manager.ApplyUpdatesAndRestart(info.TargetFullRelease, [PostUpdateArgument]);
+            manager.WaitExitThenApplyUpdates(info.TargetFullRelease, silent: false, restart: true, [PostUpdateArgument]);
             return null;
         }
         catch (Exception ex)

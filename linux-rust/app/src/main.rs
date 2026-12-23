@@ -200,9 +200,9 @@ fn run(args: &[String], holds_lock: bool) -> ExitCode {
         let note = update_note_text(note);
         main_window::post(move |logic| logic.set_device_status(note));
     }
-    // A hidden start is reachable only through the tray icon; without one the window is
-    // the only way to the settings and to Exit, so it is shown.
-    if !has_argument(args, auto_start_manager::AUTO_START_ARGUMENT) || !window.has_tray() {
+    // A start at login stays hidden also when no tray host runs yet: it may come up a moment later,
+    // and the icon with it. Until then starting the program again opens the window, with Exit in its menu.
+    if !has_argument(args, auto_start_manager::AUTO_START_ARGUMENT) {
         window.show();
     }
     // Closing the window only hides it; the application ends with CloseApplication.
