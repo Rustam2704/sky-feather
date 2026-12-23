@@ -14,7 +14,7 @@ impl MainWindowLogic {
     pub(super) fn lower_binding_on_click(self: &Rc<Self>) {
         let current = self.config().lower_button.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&t("LowerTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window, &t("LowerTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
             logic.persist_bindings(|config| config.lower_button = ButtonBinding::new(&name, kind, &value));
         });
@@ -23,7 +23,7 @@ impl MainWindowLogic {
     pub(super) fn upper_binding_on_click(self: &Rc<Self>) {
         let current = self.config().upper_button.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&t("UpperTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window, &t("UpperTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
             logic.persist_bindings(|config| config.upper_button = ButtonBinding::new(&name, kind, &value));
         });
@@ -32,7 +32,7 @@ impl MainWindowLogic {
     pub(super) fn lower_hold_on_click(self: &Rc<Self>) {
         let current = self.config().lower_button_hold.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&format!("{} — {}", t("LowerHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window, &format!("{} — {}", t("LowerHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
             logic.persist_bindings(|config| config.lower_button_hold = ButtonBinding::new(&name, kind, &value));
         });
@@ -41,7 +41,7 @@ impl MainWindowLogic {
     pub(super) fn upper_hold_on_click(self: &Rc<Self>) {
         let current = self.config().upper_button_hold.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&format!("{} — {}", t("UpperHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window, &format!("{} — {}", t("UpperHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
             logic.persist_bindings(|config| config.upper_button_hold = ButtonBinding::new(&name, kind, &value));
         });
@@ -193,6 +193,7 @@ impl MainWindowLogic {
         let this = Rc::downgrade(self);
         let position = current.position.clone();
         binding_editor_window::show(
+            &self.window,
             &format!("{} — {}", t("RadialMenu"), current.position),
             &current.name,
             current.kind,
@@ -212,6 +213,7 @@ impl MainWindowLogic {
         let current = self.config().radial_center.clone();
         let this = Rc::downgrade(self);
         binding_editor_window::show(
+            &self.window,
             &format!("{} — {}", t("RadialMenu"), t("Center")),
             &current.name,
             current.kind,

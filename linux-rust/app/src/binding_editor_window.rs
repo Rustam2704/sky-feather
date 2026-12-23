@@ -10,7 +10,8 @@ use sky_feather_base::localization::t;
 use sky_feather_base::{ActionKind, log};
 use sky_feather_input::action_executor::chord_is_valid;
 
-use crate::BindingEditorWindow;
+use crate::window_owner::set_owner;
+use crate::{BindingEditorWindow, MainWindow};
 
 thread_local! {
     // WPF's ShowDialog() kept the window alive while it was open; a Slint window must be
@@ -50,7 +51,9 @@ fn refresh_value_problem(window: &BindingEditorWindow, choices: &[Choice]) {
 /// Opens the editor. `on_saved(name, kind, value)` runs when the user presses Save
 /// (the `ResultName` / `ResultKind` / `ResultValue` of the original), then the window
 /// hides. Cancel or closing the window hides it without calling `on_saved`.
+/// The editor is an owned window of `owner`, so it stays above it.
 pub fn show(
+    owner: &MainWindow,
     target: &str,
     name: &str,
     kind: ActionKind,
@@ -58,12 +61,13 @@ pub fn show(
     on_saved: impl FnOnce(String, ActionKind, String) + 'static,
 ) {
     // `ShowDialog()` is modal: one editor at a time. While one is open a second request
-    // brings it forward and leaves its unsaved edits alone.
+    // leaves its unsaved edits alone and names the owner again: a main window that was hidden
+    // and shown has a new surface, which the editor has to be above.
     let already_open = OPEN.with(|slot| {
         let slot = slot.borrow();
         let open = slot.as_ref().filter(|open| open.window().is_visible());
         if let Some(open) = open {
-            open.window().with_winit_window(|window| window.focus_window());
+            set_owner(open, owner);
         }
         open.is_some()
     });
@@ -183,6 +187,7 @@ pub fn show(
         log::write_err("UI", "Binding editor could not be shown", &err);
         return;
     }
+    set_owner(&window, owner);
     OPEN.with(|slot| *slot.borrow_mut() = Some(window));
 }
 
@@ -425,6 +430,8 @@ fn save_on_click(window: &BindingEditorWindow, choices: &[Choice]) -> Option<(St
 
 #[cfg(test)]
 mod tests {
+    use i_slint_backend_testing::ElementHandle;
+
     use super::*;
 
     #[test]
@@ -459,5 +466,31 @@ mod tests {
         assert!(value_problem(ActionKind::ScreenClip, "not a chord").is_none());
         assert!(value_problem(ActionKind::RightClick, "").is_none());
         assert!(value_problem(ActionKind::None, "").is_none());
+    }
+
+    #[test]
+    fn capture_disables_save_and_an_abort_brings_the_old_value_back() {
+        // The physical Escape or chord during capture arrives as raw winit events, which the testing
+        // backend does not have; this covers what `capture_on_click` and `abort_capture` leave on screen.
+        i_slint_backend_testing::init_no_event_loop();
+        let window = BindingEditorWindow::new().unwrap();
+        window.set_save_button_text("Save".into());
+        window.set_binding_value_text("Ctrl+Z".into());
+        window.show().unwrap();
+        let hint = t("CaptureAbortHint");
+        let hint_shown = || ElementHandle::find_by_accessible_label(&window, &hint).next().is_some();
+        let save_enabled = || ElementHandle::find_by_accessible_label(&window, "Save").next().expect("Save").accessible_enabled();
+        let previous = RefCell::new(None);
+        assert!(!hint_shown());
+        assert_eq!(save_enabled(), Some(true));
+
+        capture_on_click(&window, &previous);
+        assert!(hint_shown());
+        assert_eq!(save_enabled(), Some(false));
+
+        abort_capture(&window, &previous);
+        assert_eq!(window.get_binding_value_text(), "Ctrl+Z");
+        assert!(!hint_shown());
+        assert_eq!(save_enabled(), Some(true));
     }
 }

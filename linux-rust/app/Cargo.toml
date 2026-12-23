@@ -16,11 +16,16 @@ sky-feather-pens = { version = "1.0.4", path = "../crates/pens" }
 sky-feather-radial = { version = "1.0.4", path = "../crates/radial" }
 slint = "1.19.1"
 tiny-skia = "0.12"
+wayland-client = { version = "0.31.15", features = ["system"] }
+wayland-protocols = { version = "0.32.13", features = ["client"] }
 zbus = "5.19.0"
 # The shared install-and-update engine of rustam (versions/current/previous, the signed update list, download and
 # check): the same code installs and updates rustam, sky-panel and light-year. Pinned by commit of the public repository.
 rustam-update = { git = "https://github.com/Rustam2704/rustam", rev = "7bd004357847598510765d30494493c9c7521314" }
 rustam-build = { git = "https://github.com/Rustam2704/rustam", rev = "7bd004357847598510765d30494493c9c7521314" }
+
+[dev-dependencies]
+i-slint-backend-testing = "=1.19.1"
 
 [build-dependencies]
 slint-build = "1.19.1"

@@ -226,10 +226,12 @@ export component SfMenuItem inherits Rectangle {
     in property <bool> checked: false;
     in property <length> pad-x: 14px;
     in property <bool> highlighted: false;
-    property <bool> lit: root.enabled && (touch.has-hover || root.highlighted);
+    property <bool> lit: root.enabled && root.highlighted;
     callback clicked();
     /// The mouse entered the row.
     callback hovered();
+    /// The mouse left the row.
+    callback unhovered();
 
     accessible-role: list-item;
     accessible-label: root.text;
@@ -275,6 +277,8 @@ export component SfMenuItem inherits Rectangle {
         changed has-hover => {
             if (self.has-hover) {
                 root.hovered();
+            } else {
+                root.unhovered();
             }
         }
         clicked => {
@@ -427,6 +431,12 @@ export component SfMenu inherits Rectangle {
                             hovered => {
                                 root.cursor = root.selectable(index) ? index : root.cursor;
                             }
+                            // The next row's "enter" may run before this "leave": clear only our own.
+                            unhovered => {
+                                if (root.cursor == index) {
+                                    root.cursor = -1;
+                                }
+                            }
                             clicked => {
                                 root.choose(index);
                             }
@@ -454,6 +464,10 @@ export component SfScrollArea inherits Rectangle {
     TouchArea {
         width: root.width - root.bar-width;
         scroll-event(e) => {
+            // Content that fits has nothing to scroll: the wheel belongs to whatever is around.
+            if (!root.bar-visible) {
+                return reject;
+            }
             flick.content-y = max(-max(0px, flick.content-height - root.height), min(0px, flick.content-y + e.delta-y));
             accept
         }

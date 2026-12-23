@@ -15,8 +15,11 @@ mod app_service;
 mod binding_editor_window;
 mod main_window;
 mod tray;
+#[cfg(test)]
+mod ui_tests;
 mod update_service;
 mod updater;
+mod window_owner;
 
 use main_window::MainWindowLogic;
 

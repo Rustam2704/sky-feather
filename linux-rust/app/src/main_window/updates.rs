@@ -24,7 +24,7 @@ enum UpdateEnd {
     Failed,
     Done,
     /// The update was started, but its end cannot be followed (the reason): no session bus,
-    /// or systemd refused the signal subscription.
+    /// systemd refused the signal subscription, or the subscription broke while waiting.
     Untracked(String),
 }
 
@@ -56,22 +56,29 @@ fn unit_signals() -> Result<MessageIterator, String> {
 /// Starts the update (or the step back) and waits, on systemd's signals, for its unit to be
 /// removed. Subscribing comes first, so even an update that fails at once is seen. The update
 /// needs only `systemd-run --user`, not the session bus: when the subscription fails it still
-/// starts, and only its end goes unreported.
+/// starts, and only its end goes unreported. An `Err` means the update did not start.
 fn run_update(back: bool) -> Result<UpdateEnd, String> {
     let signals = unit_signals();
     if back { update_service::start_back() } else { update_service::start_update() }?;
-    let signals = match signals {
-        Ok(signals) => signals,
-        Err(reason) => return Ok(UpdateEnd::Untracked(reason)),
-    };
+    Ok(match signals {
+        Ok(signals) => follow_update(signals),
+        Err(reason) => UpdateEnd::Untracked(reason),
+    })
+}
+
+/// Follows the started update's unit on systemd's signals until it is removed.
+fn follow_update(signals: impl Iterator<Item = zbus::Result<zbus::Message>>) -> UpdateEnd {
     let mut failed = false;
     for signal in signals {
-        let signal = signal.map_err(|error| format!("systemd signal: {error}"))?;
+        let signal = match signal {
+            Ok(signal) => signal,
+            Err(error) => return UpdateEnd::Untracked(format!("systemd signal: {error}")),
+        };
         let header = signal.header();
         match header.member().map(|member| member.as_str()) {
             Some("UnitRemoved") => {
                 if signal.body().deserialize::<(String, zbus::zvariant::OwnedObjectPath)>().is_ok_and(|(name, _)| name == UPDATE_UNIT) {
-                    return Ok(if failed { UpdateEnd::Failed } else { UpdateEnd::Done });
+                    return if failed { UpdateEnd::Failed } else { UpdateEnd::Done };
                 }
             }
             Some("PropertiesChanged") if header.path().is_some_and(|path| path.as_str() == UPDATE_UNIT_PATH) => {
@@ -86,7 +93,7 @@ fn run_update(back: bool) -> Result<UpdateEnd, String> {
             _ => {}
         }
     }
-    Err("systemd signal listener ended".into())
+    UpdateEnd::Untracked("systemd signal listener ended".into())
 }
 
 /// The status line for how `run_update` came back.
@@ -219,6 +226,26 @@ mod tests {
         assert!(status.starts_with(&t("UpdateUntracked")));
         assert!(status.ends_with("session bus: none"));
         assert!(!status.starts_with(&t("UpdateFailed")));
+    }
+
+    #[test]
+    fn lost_tracking_is_not_a_failed_update() {
+        let broken = follow_update([Err(zbus::Error::InterfaceNotFound)].into_iter());
+        let ended = follow_update(std::iter::empty());
+        for end in [broken, ended] {
+            assert!(matches!(end, UpdateEnd::Untracked(_)), "{end:?}");
+            assert!(!update_status(&Ok(end)).starts_with(&t("UpdateFailed")));
+        }
+    }
+
+    #[test]
+    fn the_removal_of_the_update_unit_ends_the_update() {
+        let path = zbus::zvariant::ObjectPath::try_from(UPDATE_UNIT_PATH).unwrap();
+        let removed = zbus::Message::signal("/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "UnitRemoved")
+            .unwrap()
+            .build(&(UPDATE_UNIT, path))
+            .unwrap();
+        assert_eq!(follow_update([Ok(removed)].into_iter()), UpdateEnd::Done);
     }
 
     #[test]
