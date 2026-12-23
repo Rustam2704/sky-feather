@@ -9,6 +9,7 @@ public partial class BindingEditorWindow : Window
 {
     private bool _capturing;
     private string _beforeCapture = "";
+    private ActionKind _shownKind;
     private sealed record Choice(string Label, ActionKind Kind) { public override string ToString() => Label; }
 
     public string ResultName { get; private set; }
@@ -29,6 +30,7 @@ public partial class BindingEditorWindow : Window
         ResultName = name;
         ResultKind = kind;
         ResultValue = value;
+        _shownKind = kind;
         ActionType.ItemsSource = new[]
         {
             new Choice(Localization.T("Disabled"), ActionKind.None),
@@ -46,6 +48,9 @@ public partial class BindingEditorWindow : Window
     {
         if (ActionType.SelectedItem is not Choice choice) return;
         AbortCapture();
+        // The value belongs to the action it was entered for: keys are no program.
+        if (choice.Kind != _shownKind) BindingValue.Text = "";
+        _shownKind = choice.Kind;
         var needsValue = choice.Kind is ActionKind.Keys or ActionKind.ScreenClip;
         BindingValue.IsEnabled = needsValue;
         BrowseButton.Visibility = choice.Kind == ActionKind.ScreenClip ? Visibility.Visible : Visibility.Collapsed;

@@ -12,8 +12,13 @@ use crate::AppTray;
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 
 /// Creates the tray icon with its "Settings" / "Exit" menu. The icon lives as long
-/// as the returned handle; dropping it removes the icon from the tray.
+/// as the returned handle; dropping it removes the icon from the tray. `None` without a
+/// StatusNotifier watcher: the element is created then too, but its icon never appears (Slint
+/// registers it later, once, and only prints that it failed).
 pub fn create() -> Option<AppTray> {
+    if !Connection::session().is_ok_and(|connection| has_owner(&connection)) {
+        return None;
+    }
     let tray = match AppTray::new() {
         Ok(tray) => tray,
         Err(err) => {

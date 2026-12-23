@@ -230,9 +230,10 @@ impl MainWindowLogic {
             config.auto_start_enabled = true;
         } else {
             config.auto_start_enabled = auto_start_manager::is_enabled();
-            // The entry names the program by its path; rewriting it keeps it pointing at
-            // this copy after the program was installed to, or moved to, another folder.
-            if config.auto_start_enabled {
+            // The entry names the program by its path; the installed copy keeps it pointing at
+            // itself. A copy started from another folder (an unpacked download, a build) takes
+            // the entry over only when the program it names is gone.
+            if config.auto_start_enabled && (crate::updater::is_installed_copy() || !auto_start_manager::names_a_program()) {
                 if let Err(err) = crate::updater::launcher_program().and_then(|program| auto_start_manager::set_enabled(true, &program)) {
                     log::write_err("AUTOSTART", "Failed to refresh the autostart entry", &err);
                 }
@@ -631,11 +632,24 @@ impl MainWindowLogic {
         if self.is_in_front() {
             return;
         }
-        if self.window().window().is_visible() {
+        let replaced = self.window().window().is_visible();
+        if replaced {
             let _ = self.window().hide();
         }
         self.show();
-        binding_editor_window::own_by(&self.window());
+        if replaced {
+            binding_editor_window::follow(&self.window());
+            // A question is minimized together with its owner: it is shown anew too.
+            CONFIRM.with(|slot| {
+                if let Some((dialog, _)) = slot.borrow().as_ref() {
+                    let _ = dialog.hide();
+                    if let Err(err) = dialog.show() {
+                        log::write_err("UI", "Confirm dialog could not be shown", &err);
+                    }
+                }
+            });
+            self.own_confirm_dialog();
+        }
     }
 
     // The window is borderless, so the top bar acts as the title bar.

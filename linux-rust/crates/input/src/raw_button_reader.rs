@@ -280,11 +280,11 @@ pub trait DigitizerArbiter: Send {
     fn forget(&mut self, id: TabletId);
 }
 
-/// Drops what a rejected report would press, tap, move or show; releases and
-/// range changes pass, so nothing stays held.
+/// Drops what a rejected report would tap, move or show; range changes pass. The buttons are
+/// [`Shared::merge_buttons`]' business.
 fn filter_rejected(events: &mut Vec<Event>) {
     events.retain(|event| {
-        !matches!(event, Event::PenMoved(_) | Event::PenData(_) | Event::PenTapped(_) | Event::SideButton(_, true, _))
+        !matches!(event, Event::PenMoved(_) | Event::PenData(_) | Event::PenTapped(_))
     });
 }
 
@@ -294,6 +294,8 @@ struct Shared {
     in_range: Mutex<HashSet<TabletId>>,
     /// The digitizers the pen touches.
     touching: Mutex<HashSet<TabletId>>,
+    /// The side buttons that are down, by the digitizers that report them (see `merge_buttons`).
+    pressed: Mutex<HashSet<(TabletId, i32)>>,
     /// Per hidraw node: the digitizer's keyword and whether the node reads.
     status: Mutex<NodeStatus>,
     /// Set only when several digitizers see the pen; `None` passes every event.
@@ -355,14 +357,46 @@ impl Shared {
     /// Lets the arbiter, if one is set, drop the events of a report of `id` it rejects.
     fn arbitrate(&self, id: TabletId, events: &mut Vec<Event>) {
         let mut arbiter = self.arbiter.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(arbiter) = arbiter.as_mut() else { return };
+        let Some(arbiter) = arbiter.as_mut() else {
+            self.merge_buttons(id, true, events);
+            return;
+        };
         let in_range = events.iter().rev().find_map(|event| match event {
             Event::InRange(event_id, on) if *event_id == id => Some(*on),
             _ => None,
         });
-        if !arbiter.admit(id, in_range) {
+        let admitted = arbiter.admit(id, in_range);
+        self.merge_buttons(id, admitted, events);
+        if !admitted {
             filter_rejected(events);
         }
+    }
+
+    /// Makes one button of what several digitizers report: near the hinge both see the same pen.
+    /// It goes down with the first press that is `admitted` and up when no digitizer reports it
+    /// down any more, so a hold goes on while the pen crosses from one screen to the other.
+    /// A press that is not admitted while the button is up counts for nothing, its release neither.
+    fn merge_buttons(&self, id: TabletId, admitted: bool, events: &mut Vec<Event>) {
+        let mut pressed = self.pressed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        events.retain(|event| {
+            let Event::SideButton(button, down, _) = event else { return true };
+            let is_down = |pressed: &HashSet<(TabletId, i32)>| pressed.iter().any(|(_, held)| held == button);
+            if *down {
+                let already = is_down(&pressed);
+                if already || admitted {
+                    pressed.insert((id, *button));
+                }
+                admitted && !already
+            } else {
+                pressed.remove(&(id, *button)) && !is_down(&pressed)
+            }
+        });
+    }
+
+    /// What a digitizer that stops, dies or wakes from suspend still held.
+    fn deliver_release(&self, id: TabletId, events: &mut Vec<Event>) {
+        self.merge_buttons(id, false, events);
+        self.dispatch(events);
     }
 
     /// Tells the arbiter, if one is set, that `id` stopped.
@@ -517,7 +551,7 @@ impl Digitizer {
         }
         let mut events = Vec::new();
         lock(&self.state).release(&mut events);
-        shared.dispatch(&mut events);
+        shared.deliver_release(self.binding.id, &mut events);
         shared.forget(self.binding.id);
     }
 }
@@ -555,7 +589,7 @@ impl Inner {
                 state.release_buttons(&mut events);
                 state.release_tip(&mut events);
             }
-            self.shared.dispatch(&mut events);
+            self.shared.deliver_release(digitizer.binding.id, &mut events);
             digitizer.revive(&self.shared);
         }
     }
@@ -572,6 +606,7 @@ impl RawButtonReader {
                 handlers,
                 in_range: Mutex::new(HashSet::new()),
                 touching: Mutex::new(HashSet::new()),
+                pressed: Mutex::new(HashSet::new()),
                 status: Mutex::new(HashMap::new()),
                 arbiter: Mutex::new(None),
             }),
@@ -725,7 +760,7 @@ fn read_node(shared: &Shared, state: &Mutex<DigitizerState>, node: &Path, keywor
         state.release(&mut events);
         state.id
     };
-    shared.dispatch(&mut events);
+    shared.deliver_release(id, &mut events);
     shared.forget(id);
 }
 
@@ -866,6 +901,7 @@ mod tests {
             },
             in_range: Mutex::new(HashSet::new()),
             touching: Mutex::new(HashSet::new()),
+            pressed: Mutex::new(HashSet::new()),
             status: Mutex::new(HashMap::new()),
             arbiter: Mutex::new(None),
         }
@@ -971,6 +1007,7 @@ mod tests {
         let feed = |bits: u8| {
             let mut events = Vec::new();
             lock(&state).process_report(&report(bits), &map, &mut events);
+            inner.shared.arbitrate(A, &mut events);
             inner.shared.dispatch(&mut events);
         };
         feed(0x22); // hovering, the first side button goes down
@@ -1101,14 +1138,13 @@ mod tests {
     }
 
     #[test]
-    fn rejected_report_keeps_only_releases_and_range() {
+    fn rejected_report_keeps_only_buttons_and_range() {
         let point = Point::new(1, 2);
         let data = PenData { x: 1, y: 2, pressure: 3, max_pressure: 4 };
         let mut events = vec![
             Event::PenMoved(point),
             Event::PenData(data),
             Event::InRange(B, true),
-            Event::SideButton(0, true, point),
             Event::SideButton(1, false, point),
             Event::PenTapped(point),
             Event::InRange(B, false),
@@ -1118,6 +1154,28 @@ mod tests {
         assert!(matches!(events[0], Event::InRange(id, true) if id == B));
         assert!(matches!(events[1], Event::SideButton(1, false, _)));
         assert!(matches!(events[2], Event::InRange(id, false) if id == B));
+    }
+
+    #[test]
+    fn two_digitizers_that_see_one_button_press_and_release_it_once() {
+        let shared = shared(Arc::default());
+        let passes = |id: TabletId, admitted: bool, down: bool| {
+            let mut events = vec![Event::SideButton(1, down, Point::new(1, 2))];
+            shared.merge_buttons(id, admitted, &mut events);
+            !events.is_empty()
+        };
+        // Near the hinge: B does not own the pen; its press and release change nothing.
+        assert!(passes(A, true, true));
+        assert!(!passes(B, false, true));
+        assert!(!passes(B, false, false));
+        // The pen crosses to B with the button held: A lets go, the hold goes on until B does.
+        assert!(!passes(B, false, true));
+        assert!(!passes(A, true, false));
+        assert!(passes(B, true, false));
+        // A press that did not count while the button was up has no release.
+        assert!(!passes(B, false, true));
+        assert!(!passes(B, true, false));
+        assert!(shared.pressed.lock().unwrap().is_empty());
     }
 
     #[test]

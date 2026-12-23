@@ -52,6 +52,14 @@ pub fn launcher_program() -> std::io::Result<PathBuf> {
     }
 }
 
+/// Whether this process runs from the install folder.
+pub fn is_installed_copy() -> bool {
+    let env = |name: &str| std::env::var_os(name);
+    std::env::current_exe().is_ok_and(|exe| {
+        Dirs::from_env(&APP, &env).is_ok_and(|dirs| matches!(layout::origin(&dirs, &exe), layout::Origin::Managed { .. }))
+    })
+}
+
 pub fn package(dir: &Path) -> Result<String, String> {
     Package::seal(&APP, dir, &own()).map(|package| package.id).map_err(|error| error.to_string())
 }
@@ -559,7 +567,12 @@ pub fn main(args: &[String]) -> Option<i32> {
     match run(args) {
         Ok(()) => Some(0),
         Err(error) if error == "usage" => Some(usage()),
-        Err(error) => { eprintln!("sky-feather: {error}"); Some(1) }
+        Err(error) => {
+            eprintln!("sky-feather: {error}");
+            // An update started from the settings window has no terminal; its status line sends the person to the log.
+            if word == "update" { sky_feather_base::log::write_err("UPDATE", "Update failed", &error); }
+            Some(1)
+        }
     }
 }
 

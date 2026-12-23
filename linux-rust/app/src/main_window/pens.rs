@@ -157,6 +157,7 @@ impl MainWindowLogic {
                 let resolver = self.new_resolver();
                 let bindings = resolver.resolve_active_inputs();
                 self.apply_capabilities(&resolver, &bindings);
+                self.refresh_pen_list(&resolver, &bindings);
             }
             Err(err) => {
                 log::write_err("OTD", "Sync failed", &err);

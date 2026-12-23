@@ -37,22 +37,20 @@ enum ButtonState {
 
 struct Machine {
     state: [ButtonState; 2],
-    last_press: [Option<Instant>; 2],
 }
 
 impl Machine {
     fn new() -> Self {
-        Self { state: [ButtonState::Idle; 2], last_press: [None; 2] }
+        Self { state: [ButtonState::Idle; 2] }
     }
 
     fn press(&mut self, input: &ButtonInput, now: Instant) -> Vec<GestureEvent> {
         let Some(state) = self.state.get_mut(input.button) else { return Vec::new() };
-        if !matches!(state, ButtonState::Idle)
-            || self.last_press[input.button].is_some_and(|last| now.duration_since(last) < Duration::from_millis(300))
-        {
+        if !matches!(state, ButtonState::Idle) {
             return Vec::new();
         }
-        self.last_press[input.button] = Some(now);
+        // No dead time after a press (the original ignores 300 ms): a quick second click is a click.
+        // In the log of 179 presses 16 came within 195..285 ms of the one before, none was a bounce.
         *state = ButtonState::Pending { since: now, point: input.point, delay: input.hold_delay };
         Vec::new()
     }
@@ -181,13 +179,15 @@ mod tests {
     }
 
     #[test]
-    fn debounce_ignores_second_press_and_release() {
+    fn two_quick_clicks_are_two_taps_and_a_click_does_not_eat_the_hold_after_it() {
         let now = Instant::now();
         let mut machine = Machine::new();
         machine.press(&input(true), now);
-        machine.release(&input(false));
-        assert!(machine.press(&input(true), now + Duration::from_millis(299)).is_empty());
-        assert!(machine.release(&input(false)).is_empty());
+        assert_eq!(machine.release(&input(false)).len(), 1);
+        machine.press(&input(true), now + Duration::from_millis(200));
+        assert_eq!(machine.release(&input(false))[0].gesture, Gesture::Tap);
+        machine.press(&input(true), now + Duration::from_millis(400));
+        assert_eq!(machine.expire(now + Duration::from_millis(650))[0].gesture, Gesture::HoldStart);
     }
 
     #[test]

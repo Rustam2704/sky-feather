@@ -323,10 +323,13 @@ pub fn chord_is_valid(chord: &str) -> bool {
 }
 
 fn try_parse_chord(chord: &str) -> Result<Vec<KeyCode>, String> {
+    if chord.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    // An empty token is a missing key (`Ctrl++`): not a chord either.
     chord
         .split('+')
         .map(str::trim)
-        .filter(|token| !token.is_empty())
         .map(|token| to_key_code(token).ok_or_else(|| token.to_string()))
         .collect()
 }
@@ -439,6 +442,7 @@ mod tests {
         assert_eq!(parse_chord("Ctrl+Hyper"), Vec::<KeyCode>::new());
         assert!(!chord_is_valid("Ctrl+Hyper"));
         assert!(!chord_is_valid(""));
+        assert!(!chord_is_valid("Ctrl++") && !chord_is_valid("Win+"));
         assert!(chord_is_valid("Alt+RMB"));
     }
 }

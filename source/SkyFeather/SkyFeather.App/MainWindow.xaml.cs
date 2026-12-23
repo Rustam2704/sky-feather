@@ -121,7 +121,9 @@ public partial class MainWindow : Window
     {
         if (hardwareButton < 0 || hardwareButton >= _lastButtonFire.Length) return;
         var now = DateTime.UtcNow;
-        if ((now - _lastButtonFire[hardwareButton]).TotalMilliseconds < 300) return;
+        // Against a bouncing contact only: a quick second click comes 200 to 300 ms
+        // after the first and must count.
+        if ((now - _lastButtonFire[hardwareButton]).TotalMilliseconds < 100) return;
         _lastButtonFire[hardwareButton] = now;
         Log.Write("BUTTON", $"Side button {hardwareButton} pressed at {penPoint.X},{penPoint.Y}");
         var binding = hardwareButton == 0 ? _config.LowerButton : _config.UpperButton;

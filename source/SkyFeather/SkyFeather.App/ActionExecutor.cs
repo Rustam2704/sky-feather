@@ -41,9 +41,10 @@ public static class ActionExecutor
     // The keys of the chord, or null when any token is unknown: the chord is then
     // rejected whole. Cut to the known keys, Win+1 would be a lone Win and open
     // the Start menu.
+    // An empty token is a missing key (Ctrl++) and unknown too.
     private static ushort[]? ParseChord(string chord)
     {
-        var keys = chord.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(ToVirtualKey).ToArray();
+        var keys = chord.Split('+', StringSplitOptions.TrimEntries).Select(ToVirtualKey).ToArray();
         return keys.Contains((ushort)0) ? null : keys;
     }
 

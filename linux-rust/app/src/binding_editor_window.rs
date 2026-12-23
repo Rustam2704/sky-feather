@@ -61,12 +61,17 @@ pub fn close() {
     }
 }
 
-/// Gives the open editor the window that took its owner's place.
-pub fn own_by(owner: &MainWindow) {
+/// Brings the open editor along to `owner`, the window that took its owner's place, with what
+/// was entered so far. It is shown anew: it may have been minimized together with its owner.
+pub fn follow(owner: &MainWindow) {
     let open = OPEN.with(|slot| slot.borrow().as_ref().map(ComponentHandle::clone_strong));
-    if let Some(open) = open {
-        set_owner(&open, owner);
+    let Some(open) = open.filter(|open| open.window().is_visible()) else { return };
+    let _ = open.hide();
+    if let Err(err) = open.show() {
+        log::write_err("UI", "Binding editor could not be shown", &err);
+        return;
     }
+    set_owner(&open, owner);
 }
 
 /// Opens the editor. `on_saved(name, kind, value)` runs when the user presses Save

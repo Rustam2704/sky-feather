@@ -151,11 +151,11 @@ public partial class RadialWindow : Window
     }
 
     // MSLLHOOKSTRUCT: pt, mouseData, flags, time, then the pointer-sized dwExtraInfo,
-    // which carries the signature of a pen or touch press (MI_WP_SIGNATURE).
+    // which carries the signature MI_WP_SIGNATURE for a pen and, with bit 0x80, a finger.
     private static bool IsFromPen(IntPtr hookData)
     {
         var extra = Marshal.ReadIntPtr(hookData, IntPtr.Size == 8 ? 24 : 20).ToInt64();
-        return (extra & 0xFFFFFF00) == 0xFF515700;
+        return (extra & 0xFFFFFF80) == 0xFF515700;
     }
 
     private IntPtr KeyHook(int code, IntPtr wParam, IntPtr lParam)

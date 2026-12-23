@@ -28,6 +28,7 @@ public sealed class Config
             {
                 var loaded = JsonSerializer.Deserialize<Config>(File.ReadAllText(ConfigPath), JsonOptions) ?? new();
                 if (loaded.Radial.Count != 8) loaded.Radial = DefaultRadial();
+                loaded.DropLeftOverKeys();
                 return loaded;
             }
         }
@@ -48,6 +49,18 @@ public sealed class Config
         }
         var config = new Config { IsFreshInstall = true };
         return config;
+    }
+
+    // Earlier versions kept the old keys when a binding was changed to "Program /
+    // screenshot", and took the screenshot because no such file exists.
+    private void DropLeftOverKeys()
+    {
+        static bool LeftOver(ActionKind kind, string value) => kind == ActionKind.ScreenClip && !string.IsNullOrEmpty(value) && ActionExecutor.IsValidChord(value);
+        if (LeftOver(LowerButton.Kind, LowerButton.Value)) LowerButton = LowerButton with { Value = "" };
+        if (LeftOver(UpperButton.Kind, UpperButton.Value)) UpperButton = UpperButton with { Value = "" };
+        if (LeftOver(RadialCenter.Kind, RadialCenter.Value)) RadialCenter = RadialCenter with { Value = "" };
+        for (var i = 0; i < Radial.Count; i++)
+            if (LeftOver(Radial[i].Kind, Radial[i].Value)) Radial[i] = Radial[i] with { Value = "" };
     }
 
     public void Save()
