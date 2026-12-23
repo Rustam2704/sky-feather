@@ -8,7 +8,7 @@ use i_slint_backend_winit::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use sky_feather_base::localization::t;
 use sky_feather_base::{ActionKind, log};
-use sky_feather_input::action_executor::chord_is_valid;
+use sky_feather_input::action_executor::{chord_is_valid, program_file};
 
 use crate::window_owner::set_owner;
 use crate::{BindingEditorWindow, MainWindow};
@@ -26,9 +26,14 @@ struct Choice {
 }
 
 /// Why `value` cannot be saved for an action of `kind`; `None` when it can. A key chord
-/// with a key the executor has no name for would be saved and then never fire.
+/// with a key the executor has no name for, or a program that is not there, would be saved and
+/// then never fire. An empty program is the screenshot.
 fn value_problem(kind: ActionKind, value: &str) -> Option<String> {
-    (kind == ActionKind::Keys && !chord_is_valid(value)).then(|| t("ChordInvalid"))
+    match kind {
+        ActionKind::Keys if !chord_is_valid(value) => Some(t("ChordInvalid")),
+        ActionKind::ScreenClip if !value.trim().is_empty() && program_file(value).is_none() => Some(t("ProgramMissing")),
+        _ => None,
+    }
 }
 
 /// The line under the parameter. During capture the field holds the "press a shortcut"
@@ -53,6 +58,14 @@ pub fn close() {
     let open = OPEN.with(|slot| slot.borrow().as_ref().map(ComponentHandle::clone_strong));
     if let Some(open) = open {
         let _ = open.hide();
+    }
+}
+
+/// Gives the open editor the window that took its owner's place.
+pub fn own_by(owner: &MainWindow) {
+    let open = OPEN.with(|slot| slot.borrow().as_ref().map(ComponentHandle::clone_strong));
+    if let Some(open) = open {
+        set_owner(&open, owner);
     }
 }
 
@@ -213,7 +226,11 @@ fn browse_on_click(window: &BindingEditorWindow) {
     let spawned = std::thread::Builder::new().name("SkyFeather.Browse".to_string()).spawn(move || {
         if let Some(path) = rfd::FileDialog::new().pick_file() {
             let text: SharedString = path.to_string_lossy().as_ref().into();
-            let _ = weak.upgrade_in_event_loop(move |window| window.set_binding_value_text(text));
+            // Through the field's own callback, so its problem line is judged again.
+            let _ = weak.upgrade_in_event_loop(move |window| {
+                window.set_binding_value_text(text);
+                window.invoke_value_edited();
+            });
         }
     });
     if let Err(err) = spawned {
@@ -462,8 +479,15 @@ mod tests {
     }
 
     #[test]
-    fn other_actions_have_no_chord_to_check() {
-        assert!(value_problem(ActionKind::ScreenClip, "not a chord").is_none());
+    fn a_program_must_be_a_file_and_none_is_the_screenshot() {
+        assert!(value_problem(ActionKind::ScreenClip, "").is_none());
+        assert!(value_problem(ActionKind::ScreenClip, "/bin/sh").is_none());
+        assert!(value_problem(ActionKind::ScreenClip, "krita").is_some());
+        assert!(value_problem(ActionKind::ScreenClip, "/bin").is_some());
+    }
+
+    #[test]
+    fn other_actions_have_no_value_to_check() {
         assert!(value_problem(ActionKind::RightClick, "").is_none());
         assert!(value_problem(ActionKind::None, "").is_none());
     }

@@ -234,8 +234,9 @@ pub fn execute(kind: ActionKind, value: &str) {
             // fall back to the built-in region capture.
             // The checked file is the one started: the resolved path, never a PATH lookup
             // of a bare name.
-            let program = Some(value).filter(|v| !v.trim().is_empty()).and_then(|v| Path::new(v).canonicalize().ok());
-            if let Some(program) = program.filter(|path| path.is_file()) {
+            if value.trim().is_empty() {
+                screenshot_service::capture();
+            } else if let Some(program) = program_file(value) {
                 // The original's `UseShellExecute`: an executable runs, any other file opens
                 // with the desktop's handler for its type.
                 let command = if is_executable(&program) {
@@ -249,12 +250,18 @@ pub fn execute(kind: ActionKind, value: &str) {
                     log::write_err("ACTION", &format!("Could not start {value}"), &err);
                 }
             } else {
-                screenshot_service::capture();
+                // Never the screenshot instead: that is not what the button was given.
+                log::write("ACTION", &format!("Not started, no such file: {value}"));
             }
         }
         ActionKind::RightClick => mouse_right_click(),
         _ => {}
     }
+}
+
+/// The file a program binding names, resolved; `None` when there is none.
+pub fn program_file(value: &str) -> Option<std::path::PathBuf> {
+    Path::new(value).canonicalize().ok().filter(|path| path.is_file())
 }
 
 /// Starts a program without waiting for it. The child is owned by a thread

@@ -94,6 +94,7 @@ static TEXT: &[(&str, [&str; 3])] = &[
     ("ButtonsRegisterFailed", ["hidraw registration failed", "Реєстрація hidraw не вдалася", "Регистрация hidraw не удалась"]),
     ("StartFailed", ["Sky Feather could not start: {0}.\nThe log has the details.", "Sky Feather не вдалося запустити: {0}.\nПодробиці в журналі.", "Sky Feather не удалось запустить: {0}.\nПодробности в журнале."]),
     ("ExitApp", ["Exit", "Вийти", "Выход"]),
+    ("ProgramMissing", ["No such file. Choose the program with Browse, or leave the field empty for a screenshot.", "Такого файлу немає. Виберіть програму кнопкою «Огляд» або залиште поле порожнім для знімка екрана.", "Такого файла нет. Выберите программу кнопкой «Обзор» или оставьте поле пустым для снимка экрана."]),
     ("ChordInvalid", ["Unknown or missing key. Use names like CTRL+Z, ALT+RMB or F5, joined with +.", "Невідома або пропущена клавіша. Пишіть, наприклад, CTRL+Z, ALT+RMB або F5 через +.", "Неизвестная или пропущенная клавиша. Пишите, например, CTRL+Z, ALT+RMB или F5 через +."]),
     ("RadialMenu", ["Radial Menu", "Радіальне меню", "Радиальное меню"]),
     ("SettingsSaveFailed", ["Could not save settings: ", "Не вдалося зберегти налаштування: ", "Не удалось сохранить настройки: "]),
