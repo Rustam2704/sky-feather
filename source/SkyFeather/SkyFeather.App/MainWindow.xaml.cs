@@ -125,7 +125,13 @@ public partial class MainWindow : Window
         _lastButtonFire[hardwareButton] = now;
         Log.Write("BUTTON", $"Side button {hardwareButton} pressed at {penPoint.X},{penPoint.Y}");
         var binding = hardwareButton == 0 ? _config.LowerButton : _config.UpperButton;
-        if (binding.Kind == ActionKind.RadialMenu) _radialMenu.Show(penPoint);
+        if (binding.Kind == ActionKind.RadialMenu)
+        {
+            // The menu opens only for a pen above the screen: lifting a pen that
+            // already touches would count as a tap and run the slot under it.
+            if (_rawButtons.IsTipDown) Log.Write("RADIAL", "menu not shown: the pen touches the screen");
+            else _radialMenu.Show(penPoint);
+        }
         else _ = Task.Run(() => ActionExecutor.Execute(binding.Kind, binding.Value));
     }
 

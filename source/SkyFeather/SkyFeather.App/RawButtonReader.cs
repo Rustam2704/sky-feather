@@ -64,6 +64,13 @@ public sealed class RawButtonReader : IDisposable
     /// </summary>
     public System.Drawing.Point? LastPenPoint { get; private set; }
 
+    /// <summary>
+    /// The pen touches the screen. Already true when a button press of the report
+    /// that began the touch is raised, and still true for one of the report that
+    /// ends it.
+    /// </summary>
+    public bool IsTipDown => _tip;
+
     /// <summary>Pen tip touched the screen, at that point in physical pixels.</summary>
     public event Action<System.Drawing.Point>? PenTapped;
 
@@ -172,8 +179,11 @@ public sealed class RawButtonReader : IDisposable
                         (bits & layout.InRangeMask) != 0,
                         0, 0, 0));
                 }
+                // A touch encloses the button changes of its first and last report.
+                var tip = (bits & layout.TipMask) != 0;
+                if (tip) UpdateTip(true);
                 UpdateButtons((bits & layout.Button0Mask) != 0, (bits & layout.Button1Mask) != 0);
-                UpdateTip((bits & layout.TipMask) != 0);
+                if (!tip) UpdateTip(false);
             }
         }
         catch (Exception ex)
