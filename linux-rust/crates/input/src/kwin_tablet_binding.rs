@@ -4,11 +4,13 @@
 //! `mapToWorkspace`, `outputArea`). This module reads the settings of every
 //! tablet tool and hands them to [`pen_screen_mapper`].
 //!
-//! When to read again, event-driven: on KWin's `deviceAdded`/`deviceRemoved`
-//! signals, and whenever KWin saves `kcminputrc` (inotify). The latter is needed
-//! because KWin sends no `PropertiesChanged` for these properties although their
-//! introspection says `emits-change` (measured: `busctl monitor` stays silent
-//! while `outputName` is set); it saves every change to that file at once.
+//! KWin owns the binding and does not announce changes: it sends no `PropertiesChanged`
+//! for these properties although their introspection says `emits-change` (measured:
+//! `busctl monitor` stays silent while `outputName` is set). So the settings are read
+//! again on these events: KWin's `deviceAdded`/`deviceRemoved` signals, KWin appearing on
+//! the bus or changing owner, a save of `kcminputrc` (inotify), and, because a change can
+//! leave that file as it was, the pen coming into range of a digitizer ([`request_refresh`]):
+//! the binding is read when it is about to be needed.
 //!
 //! KWin may not be on the bus yet when the app starts (login) or may restart: `start`
 //! does not fail for that. It subscribes to `NameOwnerChanged` of `org.kde.KWin`, so
@@ -17,8 +19,8 @@
 //! which reports the problem where a binding is needed and otherwise leaves the mapper
 //! with its own default (the built-in panel, else the first output).
 //!
-//! Every trigger (device signals, KWin appearing, `kcminputrc` saved) only queues a
-//! request; one thread reads and publishes, one request at a time, so an older read can
+//! Every trigger (device signals, KWin appearing, `kcminputrc` saved, pen in range) only
+//! queues a request; one thread reads and publishes, one request at a time, so an older read can
 //! never overwrite a newer one.
 
 use crate::pen_screen_mapper::{self, TabletBinding};
@@ -31,7 +33,8 @@ use std::io::Read;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::OnceLock;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::zvariant::OwnedValue;
 use zbus::MatchRule;
@@ -46,6 +49,9 @@ const BUS: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
 /// The file KWin saves the input device settings to.
 const CONFIG_FILE: &str = "kcminputrc";
+
+/// The queue of the refresh thread, for [`request_refresh`].
+static REQUESTS: OnceLock<Sender<()>> = OnceLock::new();
 
 /// The two signal subscriptions: KWin's `deviceAdded`/`deviceRemoved`, and KWin's bus name
 /// changing owner (appearing at login, restarting, going away).
@@ -84,7 +90,8 @@ pub fn start() -> Result<(), String> {
     let config = watch_config_directory()?;
 
     // Nothing else refreshes yet, so this first read cannot race with another.
-    if let Err(err) = publish(&connection) {
+    let mut failure = publish(&connection).err();
+    if let Some(err) = &failure {
         sky_feather_base::log::write(
             SOURCE,
             &format!("compositor tablet settings not available yet ({err}); waiting for KWin"),
@@ -124,11 +131,11 @@ pub fn start() -> Result<(), String> {
     std::thread::Builder::new()
         .name("pen-tablet-refresh".into())
         .spawn(move || {
-            serve_requests(&queue, || read_bindings(&connection), apply);
+            serve_requests(&queue, || read_bindings(&connection), |result| apply(result, &mut failure));
             sky_feather_base::log::write(SOURCE, "tablet refresh ended");
         })
         .map_err(|e| format!("thread: {e}"))?;
-    drop(requests);
+    let _ = REQUESTS.set(requests);
     Ok(())
 }
 
@@ -143,24 +150,41 @@ fn serve_requests<T>(queue: &Receiver<()>, mut read: impl FnMut() -> T, mut appl
     }
 }
 
+/// Queues a read of the tablet settings. Never blocks; does nothing before [`start`] has
+/// succeeded.
+pub fn request_refresh() {
+    if let Some(requests) = REQUESTS.get() {
+        let _ = requests.send(());
+    }
+}
+
+/// Logs a failed read unless it repeats the one before it.
+fn log_failure(last: &mut Option<String>, failure: Option<&str>, mut log: impl FnMut(&str)) {
+    if let Some(err) = failure.filter(|err| last.as_deref() != Some(*err)) {
+        log(err);
+    }
+    *last = failure.map(str::to_owned);
+}
+
 /// Publishes the outcome of a read: the bindings and a running source, or a source that is not.
-fn apply(result: Result<Vec<TabletBinding>, String>) {
+/// `failure` is the error of the read before this one.
+fn apply(result: Result<Vec<TabletBinding>, String>, failure: &mut Option<String>) {
+    log_failure(failure, result.as_ref().err().map(String::as_str), |err| {
+        sky_feather_base::log::write(SOURCE, &format!("tablet settings unreadable: {err}"));
+    });
     match result {
         Ok(bindings) => {
             pen_screen_mapper::set_tablet_bindings(bindings);
             pen_screen_mapper::set_binding_source(true);
         }
-        Err(err) => {
-            pen_screen_mapper::set_binding_source(false);
-            sky_feather_base::log::write(SOURCE, &format!("tablet settings unreadable: {err}"));
-        }
+        Err(_) => pen_screen_mapper::set_binding_source(false),
     }
 }
 
 /// `read_bindings` and `apply` in one step, for the first read; its error is returned, not logged here.
 fn publish(connection: &Connection) -> Result<(), String> {
     let bindings = read_bindings(connection)?;
-    apply(Ok(bindings));
+    apply(Ok(bindings), &mut None);
     Ok(())
 }
 
@@ -352,6 +376,30 @@ mod tests {
         ]);
         assert_eq!((numbered[0].id.instance, numbered[0].output_name.as_str()), (1, "DP-1"));
         assert_eq!((numbered[1].id.instance, numbered[1].output_name.as_str()), (0, "eDP-1"));
+    }
+
+    #[test]
+    fn a_repeated_read_failure_is_logged_once() {
+        let mut last = None;
+        let mut logged = Vec::new();
+        for failure in [Some("no KWin"), Some("no KWin"), Some("no KWin"), Some("other"), None, Some("other")] {
+            log_failure(&mut last, failure, |err| logged.push(err.to_owned()));
+        }
+        // Again after a success: that is a new failure.
+        assert_eq!(logged, ["no KWin", "other", "other"]);
+    }
+
+    /// `cargo test -p sky-feather-input --release -- --ignored --nocapture read_bindings_timing`.
+    #[test]
+    #[ignore = "reads the live KWin over the session bus; prints timings"]
+    fn read_bindings_timing() {
+        let connection = Connection::session().unwrap();
+        for round in 0..5 {
+            let start = std::time::Instant::now();
+            let bindings = read_bindings(&connection).unwrap();
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            println!("round {round}: {elapsed:.2} ms, {} tablet tools", bindings.len());
+        }
     }
 
     #[test]

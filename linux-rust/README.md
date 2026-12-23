@@ -29,6 +29,12 @@ sky-feather update
 sky-feather update --back
 ```
 
+An update replaces only the program, not the udev rules in `/etc`. The rules the installed
+version needs are compiled into it; `sky-feather udev-rules` prints them. When the installed
+`/etc/udev/rules.d/70-sky-feather.rules` lacks one of them, the settings window says so at start.
+To update them (this replaces the file, so add your own lines again afterwards):
+`sky-feather udev-rules | sudo tee /etc/udev/rules.d/70-sky-feather.rules && sudo udevadm control --reload && sudo udevadm trigger`.
+
 Processes cargo starts (tests, `cargo run`) log into `target/logs`: `.cargo/config.toml` sets `SKY_FEATHER_LOG_DIR`. The installed app logs into `~/.local/share/SkyFeather/logs`.
 
 The install command builds and packages the app under `~/.local/share/sky-feather/versions/<id>`,
@@ -77,6 +83,10 @@ Deliberately as in the original, or different by design:
 
 - The OTD database sync cannot be cancelled (the original has no cancel either); it ends on its
   own within its 180 s limit.
+- The radial menu is kept inside the whole output, not inside the area left free by panels: it is
+  drawn above the panels, so it stays fully visible and usable there.
+- A pressure curve takes effect at once, before Save, so it can be tried with the pen; KWin owns
+  the curve and the window shows the one KWin has.
 - Radial tiles are scaled with a bilinear filter (`BitmapScalingMode.Linear` in the original).
 - The hover animation is paced by the compositor's frame callbacks (the display refresh rate),
   not capped at the original's 40 FPS.

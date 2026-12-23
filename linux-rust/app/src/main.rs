@@ -15,6 +15,7 @@ mod app_service;
 mod binding_editor_window;
 mod main_window;
 mod tray;
+mod udev_rules;
 mod update_service;
 mod updater;
 
@@ -35,6 +36,20 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = updater::main(&args) {
         return ExitCode::from(code as u8);
+    }
+
+    if args.first().is_some_and(|word| word == udev_rules::SUBCOMMAND) {
+        if args.len() != 1 {
+            eprintln!("usage: sky-feather {}", udev_rules::SUBCOMMAND);
+            return ExitCode::from(2);
+        }
+        return match udev_rules::print() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("sky-feather: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     // App.OnStartup
@@ -144,6 +159,7 @@ fn run(args: &[String], holds_lock: bool) -> ExitCode {
         log::write_err("UI", "Application id could not be set", &err);
     }
     action_executor::init();
+    udev_rules::check();
     // Keeps the pen->screen mapping current (replaces PenScreenMapper.Invalidate on
     // WM_DISPLAYCHANGE).
     if let Err(err) = output_listener::start() {

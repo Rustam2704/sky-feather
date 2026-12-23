@@ -110,6 +110,7 @@ static TEXT: &[(&str, [&str; 3])] = &[
     ("HealthCompositorBinding", ["Pen-to-screen binding unavailable", "Прив'язка пера до екрана недоступна", "Привязка пера к экрану недоступна"]),
     ("HealthOutsideClick", ["Click outside does not close the menu: no access to mouse/touchpad", "Клік поза меню не закриває його: немає доступу до миші/тачпада", "Клик мимо меню не закрывает его: нет доступа к мыши/тачпаду"]),
     ("HealthConfig", ["Settings file unreadable, defaults in use; old file kept as", "Файл налаштувань не читається, діють типові; старий збережено як", "Файл настроек не читается, действуют стандартные; старый сохранён как"]),
+    ("HealthUdevRules", ["Installed udev rules are outdated, update them with", "Встановлені правила udev застаріли, оновіть командою", "Установленные правила udev устарели, обновите командой"]),
     ("UnknownStylus", ["Unknown stylus", "Невідомий стилус", "Неизвестный стилус"]),
     ("PenNotFound", ["No pen found", "Перо не знайдено", "Перо не найдено"]),
     ("Stylus", ["Stylus", "Стилус", "Стилус"]),

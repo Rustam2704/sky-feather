@@ -34,6 +34,7 @@ use sky_feather_input::action_executor;
 use sky_feather_input::auto_start_manager;
 use sky_feather_input::button_gesture::{ButtonGestures, ButtonInput, Gesture, GestureEvent};
 use sky_feather_input::device_monitor::DeviceMonitor;
+use sky_feather_input::kwin_tablet_binding;
 use sky_feather_input::pressure_curve::{self, Controls, Curve, CurveWriter, PressureError};
 use sky_feather_input::raw_button_reader::{Handlers, PenData, RawButtonReader};
 use sky_feather_pens::otd_profile_index::OtdProfileIndex;
@@ -349,6 +350,9 @@ impl MainWindowLogic {
             pen_data_changed: Box::new(move |data: PenData| {
                 Self::update_live_status(&data_window, &last_ui, data.x, data.y, data.pressure, data.max_pressure);
             }),
+            // KWin announces no change of the pen->screen binding, so it is read when the
+            // pen arrives. This only queues the read.
+            pen_entered_range: Box::new(kwin_tablet_binding::request_refresh),
             pen_left_range: Box::new(move || range_host.close()),
             side_button_changed: Box::new(move |hardware_button: i32, down: bool, pen_point: Point| {
                 let Ok(button) = usize::try_from(hardware_button) else { return };
