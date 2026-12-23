@@ -32,6 +32,8 @@ enum Command {
     /// asks for the menu began (see `RadialMenuHost::stamp`).
     Show(Point, u64),
     Tap(Point),
+    /// The pen began (true) or stopped touching the screen.
+    Contact(bool),
     Close,
     Refresh(Box<Config>),
     Shutdown,
@@ -117,6 +119,13 @@ impl RadialMenuHost {
     /// Commits a pen tap.
     pub fn tap(&self, point: Point) {
         self.post(Command::Tap(point));
+    }
+
+    /// The pen began (true) or stopped touching the screen. Asked for in the order of the
+    /// reports, the lift after its `tap`: while the pen touches, the menu does not open, so a
+    /// tap can only commit a touch that began on the open menu.
+    pub fn contact(&self, touching: bool) {
+        self.post(Command::Contact(touching));
     }
 
     pub fn close(&self) {
@@ -233,9 +242,10 @@ fn thread_main(
         .insert(handle.clone())
         .map_err(|e| e.to_string())
         .and_then(|_| {
+            let mut touching = false;
             handle
                 .insert_source(commands, move |event, _, window| match event {
-                    Event::Msg(command) => apply(window, command, &signal, &sequence),
+                    Event::Msg(command) => apply(window, command, &signal, &sequence, &mut touching),
                     Event::Closed => signal.stop(),
                 })
                 .map(|_| ())
@@ -260,13 +270,24 @@ fn unavailable(log_text: &str, detail: &str) {
     health::report(Problem::RadialMenu, detail);
 }
 
+/// Why a `Show` of the gesture begun at `stamp` is not carried out; `None` when it is.
+fn refusal(sequence: &Sequence, stamp: u64, touching: bool) -> Option<&'static str> {
+    if touching {
+        Some("the pen touches the screen")
+    } else if sequence.is_stale(stamp) {
+        Some("the pen left range after the button went down")
+    } else {
+        None
+    }
+}
+
 /// Executes one command on the window (the lambdas of `Show`, `Tap`, `Close`,
 /// `Refresh` and `Dispose`).
-fn apply(window: &mut RadialWindow, command: Command, signal: &LoopSignal, sequence: &Sequence) {
+fn apply(window: &mut RadialWindow, command: Command, signal: &LoopSignal, sequence: &Sequence, touching: &mut bool) {
     match command {
         Command::Show(at, stamp) => {
-            if sequence.is_stale(stamp) {
-                log::write("RADIAL", "menu not shown: the pen left range after the button went down");
+            if let Some(why) = refusal(sequence, stamp, *touching) {
+                log::write("RADIAL", &format!("menu not shown: {why}"));
                 return;
             }
             window.hide_menu();
@@ -277,6 +298,7 @@ fn apply(window: &mut RadialWindow, command: Command, signal: &LoopSignal, seque
             window.stop_hover_rendering();
             window.handle_pen_tap(point);
         }
+        Command::Contact(on) => *touching = on,
         Command::Close => {
             window.stop_hover_rendering();
             window.hide_menu();
@@ -320,6 +342,13 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_opens_only_for_a_pen_above_the_screen() {
+        let sequence = Sequence::default();
+        assert!(refusal(&sequence, sequence.next(), true).is_some());
+        assert!(refusal(&sequence, sequence.next(), false).is_none());
+    }
+
+    #[test]
     fn an_older_close_does_not_lower_the_newest_one() {
         let sequence = Sequence::default();
         let pressed = sequence.next();
@@ -333,6 +362,7 @@ mod tests {
     fn only_a_show_starts_a_new_thread() {
         assert!(asks_for_new_thread(&Command::Show(Point::new(0, 0), 1)));
         assert!(!asks_for_new_thread(&Command::Close));
+        assert!(!asks_for_new_thread(&Command::Contact(true)));
         assert!(!asks_for_new_thread(&Command::Tap(Point::new(0, 0))));
         assert!(!asks_for_new_thread(&Command::Refresh(Box::default())));
         assert!(!asks_for_new_thread(&Command::Shutdown));

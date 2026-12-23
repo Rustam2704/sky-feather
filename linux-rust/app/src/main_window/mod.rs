@@ -342,6 +342,7 @@ impl MainWindowLogic {
         // Fed straight from the HID thread; the host marshals onto its own thread, so the
         // main UI thread is not involved in the menu at all.
         let tapped_host = Arc::clone(radial_menu);
+        let contact_host = Arc::clone(radial_menu);
         let moved_host = Arc::clone(radial_menu);
         let range_host = Arc::clone(radial_menu);
         let button_config = Arc::clone(config);
@@ -350,6 +351,7 @@ impl MainWindowLogic {
         let stamps = Arc::clone(press_stamps);
         Handlers {
             pen_tapped: Box::new(move |point: Point| tapped_host.tap(point)),
+            pen_contact_changed: Box::new(move |touching: bool| contact_host.contact(touching)),
             pen_moved: Box::new(move |point: Point| moved_host.hover(point)),
             pen_data_changed: Box::new(move |data: PenData| {
                 Self::update_live_status(&last_ui, data.x, data.y, data.pressure, data.max_pressure);

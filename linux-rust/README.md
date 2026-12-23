@@ -84,6 +84,8 @@ Deliberately as in the original, or different by design:
 
 - The OTD database sync cannot be cancelled (the original has no cancel either); it ends on its
   own within its 180 s limit.
+- The radial menu opens only while the pen is above the screen, not while it touches it (the original
+  does not check this: a lift after a button click selected a slot).
 - The radial menu is kept inside the whole output, not inside the area left free by panels: it is
   drawn above the panels, so it stays fully visible and usable there.
 - A pressure curve takes effect at once, before Save, so it can be tried with the pen; KWin owns
