@@ -302,7 +302,8 @@ impl MainWindowLogic {
 
         logic.window().set_pressure_preset_value(preset);
         logic.window().set_pressure_value_text(preset.to_string().into());
-        logic.draw_pressure_curve(preset);
+        logic.draw_pressure_curve(&Curve::of_preset(preset));
+        logic.localize_pressure_graph();
         // KWin owns the curve: the toggle stays disabled, and shows the saved mode, until KWin answers.
         logic.window().set_pressure_mode_toggle_checked(pressure_custom);
         logic.update_pressure_mode_ui();
@@ -585,6 +586,7 @@ impl MainWindowLogic {
         if self.loaded.get() && !self.window().window().is_visible() {
             self.renew_window();
         }
+        self.read_auto_start();
         if let Err(err) = self.window().show() {
             log::write_err("UI", "Main window could not be shown", &err);
             return;
@@ -701,8 +703,7 @@ impl MainWindowLogic {
     }
 
     fn pressure_preset_on_value_changed(&self, value: i32) {
-        self.window().set_pressure_value_text(value.to_string().into());
-        self.draw_pressure_curve(value);
+        self.pressure_preset_shown(value);
         self.pressure_edits.set(self.pressure_edits.get().wrapping_add(1));
         if self.window().get_pressure_mode_toggle_checked() {
             self.pressure_writer.set(Curve::of_preset(value));
@@ -714,8 +715,10 @@ impl MainWindowLogic {
     fn pressure_mode_on_toggled(&self) {
         self.pressure_edits.set(self.pressure_edits.get().wrapping_add(1));
         self.update_pressure_mode_ui();
+        let preset = self.window().get_pressure_preset_value();
+        self.pressure_preset_shown(preset);
         let curve = if self.window().get_pressure_mode_toggle_checked() {
-            Curve::of_preset(self.window().get_pressure_preset_value())
+            Curve::of_preset(preset)
         } else {
             Curve::LINEAR
         };
@@ -746,6 +749,10 @@ impl MainWindowLogic {
             if let Some(preset) = controls.preset {
                 self.window().set_pressure_preset_value(preset);
                 self.pressure_preset_shown(preset);
+            } else if let (true, Ok(curve)) = (controls.custom, answer) {
+                // Drawn in System Settings: no slider position gives it, the graph shows it as it is.
+                self.window().set_pressure_value_text("—".into());
+                self.draw_pressure_curve(curve);
             }
         }
         self.update_pressure_mode_ui();
@@ -753,7 +760,7 @@ impl MainWindowLogic {
 
     fn pressure_preset_shown(&self, preset: i32) {
         self.window().set_pressure_value_text(preset.to_string().into());
-        self.draw_pressure_curve(preset);
+        self.draw_pressure_curve(&Curve::of_preset(preset));
     }
 
     // The Save button is only active once a saveable setting has changed since
@@ -764,24 +771,18 @@ impl MainWindowLogic {
         }
     }
 
-    // The axes and the diagonal are in the markup; this builds the SVG path of the
-    // 65-point polyline of the selected curve and the four graph labels.
-    fn draw_pressure_curve(&self, preset: i32) {
+    // The axes and the diagonal are in the markup; this is the SVG path of the curve KWin applies.
+    fn draw_pressure_curve(&self, curve: &Curve) {
         const LEFT: f64 = 28.0;
         const TOP: f64 = 8.0;
         const RIGHT: f64 = 158.0;
         const BOTTOM: f64 = 68.0;
-        let gamma = Config::pressure_gamma(preset);
-        let mut commands = String::new();
-        for i in 0..=64 {
-            let input = f64::from(i) / 64.0;
-            let output = input.powf(gamma);
-            let x = LEFT + input * (RIGHT - LEFT);
-            let y = BOTTOM - output * (BOTTOM - TOP);
-            commands.push_str(if i == 0 { "M " } else { " L " });
-            commands.push_str(&format!("{x:.3} {y:.3}"));
-        }
+        let at = |(x, y): (f64, f64)| format!("{:.3} {:.3}", LEFT + x * (RIGHT - LEFT), BOTTOM - y * (BOTTOM - TOP));
+        let commands = format!("M {} C {} {} {}", at((0.0, 0.0)), at(curve.p1), at(curve.p2), at((1.0, 1.0)));
         self.window().set_pressure_curve_commands(commands.into());
+    }
+
+    fn localize_pressure_graph(&self) {
         self.window().set_graph_width_text(t("GraphWidth").into());
         self.window().set_graph_pressure_text(t("GraphPressure").into());
         self.window().set_graph_linear_text(t("GraphLinear").into());
@@ -818,7 +819,7 @@ impl MainWindowLogic {
         let resolver = self.new_resolver();
         self.refresh_pen_list(&resolver, &resolver.resolve_active_inputs());
         self.update_sync_status();
-        self.draw_pressure_curve(self.window().get_pressure_preset_value());
+        self.localize_pressure_graph();
     }
 
     // `no-frame` in the markup is bound to this property, so the window backend swaps the
@@ -884,6 +885,19 @@ impl MainWindowLogic {
     fn auto_start_toggle_on_changed(&self) {
         self.update_auto_start_ui();
         self.mark_dirty();
+    }
+
+    /// Shows the autostart entry as it is now: System Settings can switch it too. Not while the
+    /// toggle holds a change that is not saved yet; returns whether it does.
+    fn read_auto_start(&self) -> bool {
+        let toggled = self.window().get_auto_start_toggle_checked() != self.config().auto_start_enabled;
+        if !toggled {
+            let enabled = auto_start_manager::is_enabled();
+            self.config().auto_start_enabled = enabled;
+            self.window().set_auto_start_toggle_checked(enabled);
+            self.update_auto_start_ui();
+        }
+        toggled
     }
 
     fn update_auto_start_ui(&self) {

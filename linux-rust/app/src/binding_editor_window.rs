@@ -172,10 +172,10 @@ pub fn show(
     {
         let weak = weak.clone();
         let capture_previous = Rc::clone(&capture_previous);
-        let modifiers = Cell::new(ModifiersState::empty());
+        let held = Held::default();
         let ended_by = Cell::new(None);
         window.window().on_winit_window_event(move |_, event| match weak.upgrade() {
-            Some(window) => on_window_event(&window, &modifiers, &capture_previous, &ended_by, event),
+            Some(window) => on_window_event(&window, &held, &capture_previous, &ended_by, event),
             None => EventResult::Propagate,
         });
     }
@@ -280,31 +280,58 @@ enum CaptureKey {
     Chord(String),
 }
 
-fn capture_key(code: KeyCode, held: ModifiersState) -> CaptureKey {
-    if code == KeyCode::Escape && held.is_empty() {
-        return CaptureKey::Abort;
-    }
-    if matches!(
+/// The modifier keys as the raw events of the window tell them.
+#[derive(Default)]
+struct Held {
+    modifiers: Cell<ModifiersState>,
+    /// The right Alt key itself is down. Where it is AltGr it is no `ALT` in `modifiers`.
+    alt_right: Cell<bool>,
+    /// The last press during capture was a modifier: its release ends the capture with the modifiers alone.
+    alone: Cell<bool>,
+}
+
+fn is_modifier(code: KeyCode) -> bool {
+    matches!(
         code,
         KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::ControlLeft | KeyCode::ControlRight
             | KeyCode::AltLeft | KeyCode::AltRight | KeyCode::SuperLeft | KeyCode::SuperRight
-    ) {
+    )
+}
+
+/// What the release of the modifier `code` completes when no other key was pressed with it.
+fn capture_modifiers(code: KeyCode, held: ModifiersState) -> CaptureKey {
+    // The system may have told already that this one is up; the right Alt counts only if it was an Alt.
+    let released = match code {
+        KeyCode::ShiftLeft | KeyCode::ShiftRight => ModifiersState::SHIFT,
+        KeyCode::ControlLeft | KeyCode::ControlRight => ModifiersState::CONTROL,
+        KeyCode::AltLeft => ModifiersState::ALT,
+        KeyCode::SuperLeft | KeyCode::SuperRight => ModifiersState::SUPER,
+        _ => ModifiersState::empty(),
+    };
+    let parts = modifier_tokens(held | released);
+    if parts.is_empty() { CaptureKey::Unsupported } else { CaptureKey::Chord(parts.join("+")) }
+}
+
+fn modifier_tokens(held: ModifiersState) -> Vec<&'static str> {
+    [(held.control_key(), "CTRL"), (held.shift_key(), "SHIFT"), (held.alt_key(), "ALT"), (held.super_key(), "WIN")]
+        .into_iter()
+        .filter_map(|(down, token)| down.then_some(token))
+        .collect()
+}
+
+fn capture_key(code: KeyCode, held: ModifiersState, alt_right: bool) -> CaptureKey {
+    if code == KeyCode::Escape && held.is_empty() {
+        return CaptureKey::Abort;
+    }
+    if is_modifier(code) {
         return CaptureKey::Wait;
     }
+    // AltGr has no name in the chord table; without it the chord would be another one.
+    if alt_right && !held.alt_key() {
+        return CaptureKey::Unsupported;
+    }
     let Some(token) = key_token(code) else { return CaptureKey::Unsupported };
-    let mut parts: Vec<&str> = Vec::new();
-    if held.control_key() {
-        parts.push("CTRL");
-    }
-    if held.shift_key() {
-        parts.push("SHIFT");
-    }
-    if held.alt_key() {
-        parts.push("ALT");
-    }
-    if held.super_key() {
-        parts.push("WIN");
-    }
+    let mut parts = modifier_tokens(held);
     parts.push(&token);
     CaptureKey::Chord(parts.join("+"))
 }
@@ -317,7 +344,7 @@ fn capture_key(code: KeyCode, held: ModifiersState) -> CaptureKey {
 /// must neither type into the field nor act as the window's Enter/Escape.
 fn on_window_event(
     window: &BindingEditorWindow,
-    modifiers: &Cell<ModifiersState>,
+    held: &Held,
     previous: &RefCell<Option<String>>,
     ended_by: &Cell<Option<KeyCode>>,
     event: &WindowEvent,
@@ -329,16 +356,28 @@ fn on_window_event(
             return EventResult::Propagate;
         }
         WindowEvent::ModifiersChanged(changed) => {
-            modifiers.set(changed.state());
+            held.modifiers.set(changed.state());
             return EventResult::Propagate;
         }
         WindowEvent::KeyboardInput { event, .. } => {
             let PhysicalKey::Code(code) = event.physical_key else { return EventResult::Propagate };
+            if code == KeyCode::AltRight {
+                held.alt_right.set(event.state == ElementState::Pressed);
+            }
             let from_capture = ended_by.get() == Some(code);
             if event.state == ElementState::Released {
                 if from_capture {
                     ended_by.set(None);
                     return EventResult::PreventDefault;
+                }
+                if window.get_capturing() && is_modifier(code) && held.alone.take() {
+                    match capture_modifiers(code, held.modifiers.get()) {
+                        CaptureKey::Chord(chord) => {
+                            previous.borrow_mut().take();
+                            end_capture(window, &chord);
+                        }
+                        _ => window.set_value_error_text(t("CaptureUnsupported").into()),
+                    }
                 }
                 return EventResult::Propagate;
             }
@@ -356,7 +395,9 @@ fn on_window_event(
         // control took.
         return EventResult::Propagate;
     }
-    match capture_key(code, modifiers.get()) {
+    let key = capture_key(code, held.modifiers.get(), held.alt_right.get());
+    held.alone.set(key == CaptureKey::Wait);
+    match key {
         CaptureKey::Abort => {
             abort_capture(window, previous);
             ended_by.set(Some(code));
@@ -394,7 +435,7 @@ fn key_token(code: KeyCode) -> Option<String> {
         KeyCode::F9, KeyCode::F10, KeyCode::F11, KeyCode::F12, KeyCode::F13, KeyCode::F14, KeyCode::F15, KeyCode::F16,
         KeyCode::F17, KeyCode::F18, KeyCode::F19, KeyCode::F20, KeyCode::F21, KeyCode::F22, KeyCode::F23, KeyCode::F24,
     ];
-    const NAMED: [(KeyCode, &str); 25] = [
+    const NAMED: [(KeyCode, &str); 32] = [
         (KeyCode::Escape, "ESC"),
         (KeyCode::Backspace, "BACKSPACE"),
         (KeyCode::Enter, "ENTER"),
@@ -415,6 +456,13 @@ fn key_token(code: KeyCode) -> Option<String> {
         (KeyCode::Minus, "OEM_MINUS"),
         (KeyCode::Comma, "OEM_COMMA"),
         (KeyCode::Period, "OEM_PERIOD"),
+        (KeyCode::Semicolon, ";"),
+        (KeyCode::Quote, "'"),
+        (KeyCode::BracketLeft, "["),
+        (KeyCode::BracketRight, "]"),
+        (KeyCode::Backslash, "\\"),
+        (KeyCode::Slash, "/"),
+        (KeyCode::Backquote, "`"),
         (KeyCode::NumpadAdd, "NUM_ADD"),
         (KeyCode::NumpadSubtract, "NUM_SUBTRACT"),
         (KeyCode::NumpadMultiply, "NUM_MULTIPLY"),
@@ -466,12 +514,35 @@ mod tests {
 
     #[test]
     fn capture_keys_build_a_chord_or_say_why_not() {
-        assert_eq!(capture_key(KeyCode::Escape, ModifiersState::empty()), CaptureKey::Abort);
-        assert_eq!(capture_key(KeyCode::Escape, ModifiersState::CONTROL), CaptureKey::Chord("CTRL+ESC".into()));
-        assert_eq!(capture_key(KeyCode::ShiftLeft, ModifiersState::SHIFT), CaptureKey::Wait);
-        assert_eq!(capture_key(KeyCode::Semicolon, ModifiersState::empty()), CaptureKey::Unsupported);
-        assert_eq!(capture_key(KeyCode::KeyZ, ModifiersState::CONTROL | ModifiersState::SHIFT), CaptureKey::Chord("CTRL+SHIFT+Z".into()));
-        assert_eq!(capture_key(KeyCode::F5, ModifiersState::empty()), CaptureKey::Chord("F5".into()));
+        let key = |code, held| capture_key(code, held, false);
+        let none = ModifiersState::empty();
+        assert_eq!(key(KeyCode::Escape, none), CaptureKey::Abort);
+        assert_eq!(key(KeyCode::Escape, ModifiersState::CONTROL), CaptureKey::Chord("CTRL+ESC".into()));
+        assert_eq!(key(KeyCode::ShiftLeft, ModifiersState::SHIFT), CaptureKey::Wait);
+        assert_eq!(key(KeyCode::MediaPlayPause, none), CaptureKey::Unsupported);
+        assert_eq!(key(KeyCode::KeyZ, ModifiersState::CONTROL | ModifiersState::SHIFT), CaptureKey::Chord("CTRL+SHIFT+Z".into()));
+        assert_eq!(key(KeyCode::F5, none), CaptureKey::Chord("F5".into()));
+        // The right Alt is an Alt, or AltGr, which no chord can hold.
+        assert_eq!(capture_key(KeyCode::KeyE, ModifiersState::ALT, true), CaptureKey::Chord("ALT+E".into()));
+        assert_eq!(capture_key(KeyCode::KeyE, none, true), CaptureKey::Unsupported);
+    }
+
+    #[test]
+    fn what_capture_writes_is_a_chord_the_button_can_send() {
+        use KeyCode::*;
+        for code in [Semicolon, Quote, BracketLeft, BracketRight, Backslash, Slash, Backquote, Equal, Minus, Comma, Period, Digit1, Numpad5, F12] {
+            let CaptureKey::Chord(chord) = capture_key(code, ModifiersState::CONTROL, false) else { panic!("{code:?}") };
+            assert!(value_problem(ActionKind::Keys, &chord).is_none(), "{chord}");
+        }
+    }
+
+    #[test]
+    fn modifiers_released_without_another_key_are_the_chord() {
+        let none = ModifiersState::empty();
+        assert_eq!(capture_modifiers(KeyCode::ShiftLeft, none), CaptureKey::Chord("SHIFT".into()));
+        assert_eq!(capture_modifiers(KeyCode::ShiftLeft, ModifiersState::CONTROL), CaptureKey::Chord("CTRL+SHIFT".into()));
+        assert_eq!(capture_modifiers(KeyCode::AltRight, ModifiersState::ALT), CaptureKey::Chord("ALT".into()));
+        assert_eq!(capture_modifiers(KeyCode::AltRight, none), CaptureKey::Unsupported);
     }
 
     #[test]

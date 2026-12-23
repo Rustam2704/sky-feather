@@ -12,6 +12,12 @@
 //! leave that file as it was, the pen coming into range of a digitizer ([`request_refresh`]):
 //! the binding is read when it is about to be needed.
 //!
+//! `outputName` can be empty although KWin draws on the right screen: a pen that KWin adds while
+//! its screen is off (at login, say) gets its screen back when that is turned on, by the saved
+//! UUID, but its name on the bus stays empty (KWin 6.8.4, `Connection::applyScreenToDevice`).
+//! The UUID is not on the bus, so an empty name is looked up where KWin saved it: the UUID in
+//! `kcminputrc`, the connector that has it in `kwinoutputconfig.json` ([`saved_output`]).
+//!
 //! KWin may not be on the bus yet when the app starts (login) or may restart: `start`
 //! does not fail for that. It subscribes to `NameOwnerChanged` of `org.kde.KWin`, so
 //! the settings are read the moment KWin appears. Until a read succeeds the mapper is
@@ -49,6 +55,8 @@ const BUS: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
 /// The file KWin saves the input device settings to.
 const CONFIG_FILE: &str = "kcminputrc";
+/// The file KWin saves the outputs to, each with its UUID and connector.
+const OUTPUTS_FILE: &str = "kwinoutputconfig.json";
 
 /// The queue of the refresh thread, for [`request_refresh`].
 static REQUESTS: OnceLock<Sender<()>> = OnceLock::new();
@@ -262,9 +270,18 @@ fn read_bindings(connection: &Connection) -> Result<Vec<TabletBinding>, String> 
         }
         let id = |key: &str| value(key).and_then(|v| u32::try_from(v).ok()).and_then(|v| i32::try_from(v).ok());
         let (Some(vendor_id), Some(product_id)) = (id("vendor"), id("product")) else { continue };
+        let text = |key: &str| value(key).and_then(|v| String::try_from(v).ok()).unwrap_or_default();
+        let mut output_name = text("outputName");
+        if output_name.is_empty() {
+            let saved = |file: &str| config_directory().and_then(|directory| std::fs::read_to_string(directory.join(file)).ok());
+            output_name = saved(CONFIG_FILE)
+                .zip(saved(OUTPUTS_FILE))
+                .and_then(|(devices, outputs)| saved_output(&devices, &outputs, vendor_id, product_id, &text("name")))
+                .unwrap_or_default();
+        }
         let binding = TabletBinding {
             id: TabletId::new(vendor_id, product_id),
-            output_name: value("outputName").and_then(|v| String::try_from(v).ok()).unwrap_or_default(),
+            output_name,
             map_to_workspace: value("mapToWorkspace").and_then(|v| bool::try_from(v).ok()).unwrap_or(false),
             output_area: value("outputArea")
                 .and_then(|v| <(f64, f64, f64, f64)>::try_from(v).ok())
@@ -275,6 +292,29 @@ fn read_bindings(connection: &Connection) -> Result<Vec<TabletBinding>, String> 
         found.push((binding, physical_device_of_event_node(&name)));
     }
     Ok(number_twins(found))
+}
+
+/// The connector of the output a device is bound to by its saved UUID; `None` when it has none.
+fn saved_output(devices: &str, outputs: &str, vendor: i32, product: i32, name: &str) -> Option<String> {
+    let group = format!("[Libinput][{vendor}][{product}][{name}]");
+    let uuid = devices
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != group)
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .find_map(|line| line.strip_prefix("OutputUuid="))
+        .filter(|uuid| !uuid.is_empty())?;
+    let sections: serde_json::Value = serde_json::from_str(outputs).ok()?;
+    sections
+        .as_array()?
+        .iter()
+        .filter(|section| section["name"] == "outputs")
+        .filter_map(|section| section["data"].as_array())
+        .flatten()
+        .find(|output| output["uuid"] == uuid)?["connectorName"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Gives identical tablet tools (same vendor:product) their instance, by the path of the
@@ -310,6 +350,21 @@ fn get_all(connection: &Connection, path: &str) -> Result<HashMap<String, OwnedV
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_output_name_is_found_by_the_saved_uuid() {
+        let devices = "[Libinput][1267][16488][ELAN9009:00 04F3:4068]\nEnabled=true\nOutputUuid=other\n\n\
+                       [Libinput][1267][16488][ELAN9009:00 04F3:4068 Stylus]\nOutputUuid=a0b2\nTabletToolPressureCurve=0,0;1,1;\n\n\
+                       [Libinput][1267][16483][Free Stylus]\nEnabled=true\n\n[Mouse]\nOutputUuid=a0b2\n";
+        let outputs = r#"[{"name":"outputs","data":[{"connectorName":"eDP-1","uuid":"8440"},{"connectorName":"DP-1","uuid":"a0b2"}]},
+                          {"name":"setups","data":[{"lidClosed":false}]}]"#;
+        let find = |product, name| saved_output(devices, outputs, 1267, product, name);
+        assert_eq!(find(16488, "ELAN9009:00 04F3:4068 Stylus").as_deref(), Some("DP-1"));
+        assert_eq!(find(16488, "ELAN9009:00 04F3:4068"), None);
+        assert_eq!(find(16483, "Free Stylus"), None);
+        assert_eq!(find(1, "Unknown"), None);
+        assert_eq!(saved_output(devices, "", 1267, 16488, "ELAN9009:00 04F3:4068 Stylus"), None);
+    }
 
     #[test]
     fn requests_that_piled_up_are_one_read() {

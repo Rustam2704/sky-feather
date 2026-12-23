@@ -4530,6 +4530,7 @@ version = "1.0.5"
 dependencies = [
  "evdev",
  "libc",
+ "serde_json",
  "sky-feather-base",
  "udev",
  "wayland-client",

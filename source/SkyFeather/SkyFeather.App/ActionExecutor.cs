@@ -27,7 +27,13 @@ public static class ActionExecutor
     {
         try
         {
-            using var started = Process.Start(new ProcessStartInfo(value) { UseShellExecute = true });
+            // Not our own working directory: that is the installation folder, which an
+            // update cannot replace while a program that is still open stands in it.
+            using var started = Process.Start(new ProcessStartInfo(value)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            });
         }
         catch (Exception ex)
         {
