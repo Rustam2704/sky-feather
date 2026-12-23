@@ -92,6 +92,10 @@ pub fn set_enabled(enabled: bool, program: &Path) -> io::Result<()> {
     let entry = format!(
         "[Desktop Entry]\nType=Application\nName=Sky Feather\nIcon=sky-feather\nExec=\"{quoted}\" {AUTO_START_ARGUMENT}\nX-KDE-autostart-phase=2\n"
     );
+    // The same entry is not written again: systemd takes every write for a changed unit.
+    if fs::read_to_string(&path).is_ok_and(|text| text == entry) {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
