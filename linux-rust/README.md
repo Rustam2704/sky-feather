@@ -31,9 +31,10 @@ sky-feather update --back
 
 An update replaces only the program, not the udev rules in `/etc`. The rules the installed
 version needs are compiled into it; `sky-feather udev-rules` prints them. When the installed
-`/etc/udev/rules.d/70-sky-feather.rules` lacks one of them, the settings window says so at start.
-To update them (this replaces the file, so add your own lines again afterwards):
-`sky-feather udev-rules | sudo tee /etc/udev/rules.d/70-sky-feather.rules && sudo udevadm control --reload && sudo udevadm trigger`.
+`/etc/udev/rules.d/70-sky-feather.rules` lacks one of them, the program saves its rules as
+`~/.local/share/SkyFeather/70-sky-feather.rules` at start and the settings window shows the command
+that installs them (this replaces the file, so add your own lines again afterwards):
+`sudo install -m644 ~/.local/share/SkyFeather/70-sky-feather.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger`.
 
 Processes cargo starts (tests, `cargo run`) log into `target/logs`: `.cargo/config.toml` sets `SKY_FEATHER_LOG_DIR`. The installed app logs into `~/.local/share/SkyFeather/logs`.
 
