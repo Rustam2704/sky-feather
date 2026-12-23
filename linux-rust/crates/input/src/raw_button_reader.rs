@@ -42,6 +42,9 @@ pub struct Handlers {
     /// Pen moved while hovering.
     pub pen_moved: Box<dyn Fn(Point) + Send + Sync>,
     pub pen_data_changed: Box<dyn Fn(PenData) + Send + Sync>,
+    /// The pen came into range of a digitizer that did not see it. Called once per digitizer
+    /// and approach, on the reader thread: it must not block.
+    pub pen_entered_range: Box<dyn Fn() + Send + Sync>,
     /// The pen is in range of no digitizer any more. Used to dismiss the radial
     /// menu.
     pub pen_left_range: Box<dyn Fn() + Send + Sync>,
@@ -51,6 +54,7 @@ pub struct Handlers {
 
 /// What one report produced; collected under the state lock and dispatched
 /// after it is released.
+#[derive(Clone)]
 enum Event {
     PenMoved(Point),
     PenData(PenData),
@@ -373,10 +377,13 @@ impl Shared {
                 Event::PenMoved(point) => (handlers.pen_moved)(point),
                 Event::PenData(data) => (handlers.pen_data_changed)(data),
                 Event::InRange(id, on) => {
-                    let left = {
+                    let (entered, left) = {
                         let mut set = self.in_range.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        range_left(&mut set, id, on)
+                        (on && !set.contains(&id), range_left(&mut set, id, on))
                     };
+                    if entered {
+                        (handlers.pen_entered_range)();
+                    }
                     if left {
                         (handlers.pen_left_range)();
                     }
@@ -806,6 +813,7 @@ mod tests {
                 pen_tapped: Box::new(|_| {}),
                 pen_moved: Box::new(|_| {}),
                 pen_data_changed: Box::new(|_| {}),
+                pen_entered_range: Box::new(|| {}),
                 pen_left_range: Box::new(|| {}),
                 side_button_changed: Box::new(|_, _, _| {}),
                 status_changed: Box::new(move |text| statuses.lock().unwrap().push(text)),
@@ -842,6 +850,31 @@ mod tests {
         let mut events = vec![Event::InRange(A, true), Event::InRange(A, false)];
         shared.dispatch(&mut events);
         assert_eq!(left.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn each_digitizer_reports_entering_range_on_its_own_rising_edge() {
+        let entered = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&entered);
+        let mut shared = shared(Arc::default());
+        shared.handlers.pen_entered_range = Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let after = |events: &[Event]| {
+            shared.dispatch(&mut events.to_vec());
+            entered.load(Ordering::SeqCst)
+        };
+        // A digitizer that never saw the pen reports out of range: nothing.
+        assert_eq!(after(&[Event::InRange(A, false)]), 0);
+        // Rising edge: once; further reports in range: nothing.
+        assert_eq!(after(&[Event::InRange(A, true)]), 1);
+        assert_eq!(after(&[Event::InRange(A, true), Event::InRange(A, true)]), 1);
+        // The other digitizer while the first still holds the pen: its own edge.
+        assert_eq!(after(&[Event::InRange(B, true)]), 2);
+        assert_eq!(after(&[Event::InRange(B, true), Event::InRange(A, true)]), 2);
+        // Leaving asks for nothing; returning asks again.
+        assert_eq!(after(&[Event::InRange(A, false)]), 2);
+        assert_eq!(after(&[Event::InRange(A, true)]), 3);
     }
 
     #[test]

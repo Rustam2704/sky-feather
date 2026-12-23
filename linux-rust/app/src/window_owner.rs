@@ -13,18 +13,16 @@ use wayland_client::{Connection, Proxy};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 
 /// Names `owner` as the parent of `child`, as soon as the child's winit window exists.
-/// Nothing happens off Wayland or while the owner has no window.
+/// Nothing happens off Wayland or while the owner is hidden.
 pub fn set_owner<C: ComponentHandle + 'static, O: ComponentHandle + 'static>(child: &C, owner: &O) {
     let child = child.as_weak();
     let owner = owner.as_weak();
     let spawned = slint::spawn_local(async move {
         let (Some(child), Some(owner)) = (child.upgrade(), owner.upgrade()) else { return };
-        // The winit window is dropped with this task: a kept one stays on screen when hidden.
-        let result = match child.window().winit_window().await {
-            Ok(window) => set_parent(&window, owner.window()),
-            Err(err) => Err(err.into()),
-        };
-        if let Err(err) = result {
+        if !child.window().is_visible() || !owner.window().is_visible() {
+            return;
+        }
+        if let Err(err) = own(child.window(), owner.window()).await {
             log::write_err("UI", "Window owner could not be set", &err);
         }
     });
@@ -33,10 +31,17 @@ pub fn set_owner<C: ComponentHandle + 'static, O: ComponentHandle + 'static>(chi
     }
 }
 
-fn set_parent(child: &WinitWindow, owner: &slint::Window) -> Result<(), Box<dyn Error>> {
+/// The winit windows are dropped with this call: a kept one stays on screen when hidden.
+async fn own(child: &slint::Window, owner: &slint::Window) -> Result<(), Box<dyn Error>> {
+    let owner = owner.winit_window().await?;
+    let child = child.winit_window().await?;
+    set_parent(&child, &owner)
+}
+
+fn set_parent(child: &WinitWindow, owner: &WinitWindow) -> Result<(), Box<dyn Error>> {
     let RawDisplayHandle::Wayland(display) = child.display_handle()?.as_raw() else { return Ok(()) };
     let Some(child_ptr) = child.xdg_toplevel() else { return Ok(()) };
-    let Some(Some(owner_ptr)) = owner.with_winit_window(|window| window.xdg_toplevel()) else { return Ok(()) };
+    let Some(owner_ptr) = owner.xdg_toplevel() else { return Ok(()) };
 
     // SAFETY: the display is winit's live connection; a guest backend does not close it.
     let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };

@@ -15,6 +15,7 @@
 mod bindings;
 mod pens;
 mod updates;
+mod window_state;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -34,12 +35,14 @@ use sky_feather_input::action_executor;
 use sky_feather_input::auto_start_manager;
 use sky_feather_input::button_gesture::{ButtonGestures, ButtonInput, Gesture, GestureEvent};
 use sky_feather_input::device_monitor::DeviceMonitor;
+use sky_feather_input::kwin_tablet_binding;
 use sky_feather_input::pressure_curve::{self, Controls, Curve, CurveWriter, PressureError};
 use sky_feather_input::raw_button_reader::{Handlers, PenData, RawButtonReader};
 use sky_feather_pens::otd_profile_index::OtdProfileIndex;
 use sky_feather_radial::radial_menu_host::RadialMenuHost;
 
-use crate::{AppTray, ConfirmDialog, MainWindow, tray, update_service};
+use crate::window_owner::set_owner;
+use crate::{AppTray, ConfirmDialog, MainWindow, binding_editor_window, tray, update_service};
 
 thread_local! {
     // The one logic object of the UI thread, reached by `post`.
@@ -141,6 +144,9 @@ fn confirm(title: &str, body: &str, on_answer: impl FnOnce(bool) + 'static) {
         return;
     }
     CONFIRM.with(|slot| *slot.borrow_mut() = Some((dialog, answer)));
+    if let Some(logic) = LOGIC.with(|cell| cell.borrow().upgrade()) {
+        logic.own_confirm_dialog();
+    }
 }
 
 fn finish_confirm(answer: &Answer, yes: bool) {
@@ -162,7 +168,8 @@ fn show_next_confirm() {
 }
 
 pub struct MainWindowLogic {
-    window: MainWindow,
+    /// The settings window of the current show; `show` replaces a closed one (see `window_state`).
+    window: RefCell<MainWindow>,
     /// The one shared config; reader threads read the bindings under the lock.
     config: Arc<Mutex<Config>>,
     reader: RefCell<Option<RawButtonReader>>,
@@ -258,7 +265,7 @@ impl MainWindowLogic {
         };
 
         let logic = Rc::new(Self {
-            window,
+            window: RefCell::new(window),
             config: Arc::clone(&config),
             reader: RefCell::new(None),
             buttons: RefCell::new(Some(Arc::clone(&buttons))),
@@ -284,26 +291,26 @@ impl MainWindowLogic {
             pen_topology: Cell::new(None),
         });
         LOGIC.with(|cell| *cell.borrow_mut() = Rc::downgrade(&logic));
-        *logic.status_message.borrow_mut() = logic.window.get_device_status_text().to_string();
+        *logic.status_message.borrow_mut() = logic.window().get_device_status_text().to_string();
         // The one listener of the problem registry: it is called from whatever thread reports,
         // so the problems are posted to the UI thread, where the status line is composed.
         health::listen(|problems| post(move |logic| logic.set_problems(problems)));
         logic.wire();
         logic.apply_localization();
-        logic.window.set_system_title_bar(system_title_bar);
+        logic.window().set_system_title_bar(system_title_bar);
 
-        logic.window.set_pressure_preset_value(preset);
-        logic.window.set_pressure_value_text(preset.to_string().into());
+        logic.window().set_pressure_preset_value(preset);
+        logic.window().set_pressure_value_text(preset.to_string().into());
         logic.draw_pressure_curve(preset);
         // KWin owns the curve: the toggle stays disabled, and shows the saved mode, until KWin answers.
-        logic.window.set_pressure_mode_toggle_checked(pressure_custom);
+        logic.window().set_pressure_mode_toggle_checked(pressure_custom);
         logic.update_pressure_mode_ui();
-        logic.window.set_auto_start_toggle_checked(auto_start_enabled);
+        logic.window().set_auto_start_toggle_checked(auto_start_enabled);
         logic.update_auto_start_ui();
         logic.refresh_binding_ui();
-        logic.window.set_version_text_text(format!("v{}", update_service::current_version()).into());
+        logic.window().set_version_text_text(format!("v{}", update_service::current_version()).into());
 
-        *logic.reader.borrow_mut() = Some(RawButtonReader::new(Self::reader_handlers(&logic.window, &config, &radial_menu, &buttons, &press_stamps)));
+        *logic.reader.borrow_mut() = Some(RawButtonReader::new(Self::reader_handlers(&config, &radial_menu, &buttons, &press_stamps)));
 
         logic.create_tray(true);
 
@@ -323,9 +330,8 @@ impl MainWindowLogic {
     }
 
     /// The handlers of the original's `RawButtonReader` events. They run on the reader
-    /// threads: nothing here touches a UI object except through `upgrade_in_event_loop`.
+    /// threads: nothing here touches a UI object except through `post`.
     fn reader_handlers(
-        window: &MainWindow,
         config: &Arc<Mutex<Config>>,
         radial_menu: &Arc<RadialMenuHost>,
         buttons: &Arc<ButtonGestures>,
@@ -340,15 +346,17 @@ impl MainWindowLogic {
         let range_host = Arc::clone(radial_menu);
         let button_config = Arc::clone(config);
         let button_gestures = Arc::clone(buttons);
-        let data_window = window.as_weak();
         let stamp_host = Arc::clone(radial_menu);
         let stamps = Arc::clone(press_stamps);
         Handlers {
             pen_tapped: Box::new(move |point: Point| tapped_host.tap(point)),
             pen_moved: Box::new(move |point: Point| moved_host.hover(point)),
             pen_data_changed: Box::new(move |data: PenData| {
-                Self::update_live_status(&data_window, &last_ui, data.x, data.y, data.pressure, data.max_pressure);
+                Self::update_live_status(&last_ui, data.x, data.y, data.pressure, data.max_pressure);
             }),
+            // KWin announces no change of the pen->screen binding, so it is read when the
+            // pen arrives. This only queues the read.
+            pen_entered_range: Box::new(kwin_tablet_binding::request_refresh),
             pen_left_range: Box::new(move || range_host.close()),
             side_button_changed: Box::new(move |hardware_button: i32, down: bool, pen_point: Point| {
                 let Ok(button) = usize::try_from(hardware_button) else { return };
@@ -374,7 +382,7 @@ impl MainWindowLogic {
         macro_rules! bind {
             ($setter:ident, $method:ident) => {{
                 let this = Rc::downgrade(self);
-                self.window.$setter(move || {
+                self.window().$setter(move || {
                     if let Some(logic) = this.upgrade() {
                         logic.$method();
                     }
@@ -382,7 +390,7 @@ impl MainWindowLogic {
             }};
             ($setter:ident, $method:ident, $($arg:ident),+) => {{
                 let this = Rc::downgrade(self);
-                self.window.$setter(move |$($arg),+| {
+                self.window().$setter(move |$($arg),+| {
                     if let Some(logic) = this.upgrade() {
                         logic.$method($($arg),+);
                     }
@@ -413,14 +421,17 @@ impl MainWindowLogic {
         bind!(on_save_clicked, save_on_click);
         bind!(on_hide_clicked, hide_on_click);
         // OnClosing: cancel and hide; the application keeps running in the tray.
-        self.window.window().on_close_requested(|| CloseRequestResponse::HideWindow);
+        self.window().window().on_close_requested(|| {
+            binding_editor_window::close();
+            CloseRequestResponse::HideWindow
+        });
         // The settings menu's Exit (shown only without a tray icon).
-        self.window.on_exit_clicked(|| post(|logic| logic.close_application()));
+        self.window().on_exit_clicked(|| post(|logic| logic.close_application()));
         // The compositor owns the maximized state (a double click on the title, a
         // keyboard shortcut, a drag to the screen edge): the glyph follows every resize
         // it reports, not only the window's own button.
         let this = Rc::downgrade(self);
-        self.window.window().on_winit_window_event(move |_, event| {
+        self.window().window().on_winit_window_event(move |_, event| {
             if matches!(event, WindowEvent::Resized(_)) {
                 if let Some(logic) = this.upgrade() {
                     logic.window_on_state_changed();
@@ -431,7 +442,6 @@ impl MainWindowLogic {
     }
 
     fn update_live_status(
-        window: &slint::Weak<MainWindow>,
         last_ui: &Mutex<Option<Instant>>,
         x: i32,
         y: i32,
@@ -448,7 +458,7 @@ impl MainWindowLogic {
         }
         let pressure_text = if maximum > 0 { format!("{pressure}/{maximum}") } else { pressure.to_string() };
         let text = format!("X {x}  Y {y}  {} {pressure_text}", t("PressureLive"));
-        let _ = window.upgrade_in_event_loop(move |window| window.set_live_status_text(text.into()));
+        post(move |logic| logic.window().set_live_status_text(text.into()));
     }
 
     fn on_gesture(
@@ -491,6 +501,34 @@ impl MainWindowLogic {
         }
     }
 
+    /// The settings window of the current show.
+    fn window(&self) -> MainWindow {
+        self.window.borrow().clone_strong()
+    }
+
+    /// Puts a new window with the closed one's state in its place (see `window_state`).
+    fn renew_window(self: &Rc<Self>) {
+        match window_state::successor(&self.window()) {
+            Ok(window) => {
+                self.window.replace(window);
+                self.wire();
+                // The pointer that hovered a sector of the closed window is not over this one.
+                self.radial_editor_on_exited();
+            }
+            Err(err) => log::write_err("UI", "Main window could not be renewed, the closed one is shown again", &err),
+        }
+    }
+
+    /// Keeps the open question above the settings window. A question may come while the window is
+    /// hidden (a found update), so it stands alone then and gets its owner at the next show.
+    fn own_confirm_dialog(&self) {
+        CONFIRM.with(|slot| {
+            if let Some((dialog, _)) = slot.borrow().as_ref() {
+                set_owner(dialog, &self.window());
+            }
+        });
+    }
+
     /// The shared config under its lock.
     fn config(&self) -> MutexGuard<'_, Config> {
         self.config.lock().unwrap_or_else(PoisonError::into_inner)
@@ -513,7 +551,7 @@ impl MainWindowLogic {
     /// shows the whole text in its tooltip.
     fn show_status(&self) {
         let text = compose_status(&self.status_message.borrow(), &self.problems.borrow());
-        self.window.set_device_status_text(text.into());
+        self.window().set_device_status_text(text.into());
     }
 
     /// `window.Show()`; the `Loaded` event (the first-run offer) follows the first show.
@@ -530,7 +568,7 @@ impl MainWindowLogic {
         let missing = created.is_none();
         *self.tray.borrow_mut() = created;
         // Without a tray icon the settings menu is the way to Exit.
-        self.window.set_exit_menu_item_visible(missing);
+        self.window().set_exit_menu_item_visible(missing);
         if missing {
             tray::wait_for_watcher(check_now, || post(|logic| logic.create_tray(false)));
         }
@@ -541,10 +579,14 @@ impl MainWindowLogic {
     }
 
     pub fn show(self: &Rc<Self>) {
-        if let Err(err) = self.window.show() {
+        if self.loaded.get() && !self.window().window().is_visible() {
+            self.renew_window();
+        }
+        if let Err(err) = self.window().show() {
             log::write_err("UI", "Main window could not be shown", &err);
             return;
         }
+        self.own_confirm_dialog();
         if !self.loaded.replace(true) {
             self.refresh_previous_button();
             post(|logic| logic.on_loaded());
@@ -565,7 +607,7 @@ impl MainWindowLogic {
     /// activation token; the windowing backend reads it from the environment (and clears
     /// it) when it creates the window, which happens on every show of a hidden window.
     pub fn activate(self: &Rc<Self>, token: Option<String>) {
-        if let Some(token) = token.filter(|_| !self.window.window().is_visible()) {
+        if let Some(token) = token.filter(|_| !self.window().window().is_visible()) {
             std::env::set_var("XDG_ACTIVATION_TOKEN", token);
         }
         self.show_settings();
@@ -573,13 +615,13 @@ impl MainWindowLogic {
 
     pub fn show_settings(self: &Rc<Self>) {
         self.show();
-        self.window.window().set_minimized(false);
-        self.window.window().with_winit_window(|window| window.focus_window());
+        self.window().window().set_minimized(false);
+        self.window().window().with_winit_window(|window| window.focus_window());
     }
 
     // The window is borderless, so the top bar acts as the title bar.
     fn top_bar_on_mouse_down(&self) {
-        self.window.window().with_winit_window(|window| {
+        self.window().window().with_winit_window(|window| {
             if let Err(err) = window.drag_window() {
                 log::write_err("UI", "Window drag failed", &err);
             }
@@ -600,7 +642,7 @@ impl MainWindowLogic {
             "se" => ResizeDirection::SouthEast,
             _ => return,
         };
-        self.window.window().with_winit_window(|window| {
+        self.window().window().with_winit_window(|window| {
             if let Err(err) = window.drag_resize_window(direction) {
                 log::write_err("UI", "Window resize failed", &err);
             }
@@ -608,28 +650,28 @@ impl MainWindowLogic {
     }
 
     fn minimize_window_on_click(&self) {
-        self.window.window().set_minimized(true);
+        self.window().window().set_minimized(true);
     }
 
     fn maximize_window_on_click(&self) {
-        let window = self.window.window();
-        window.set_maximized(!window.is_maximized());
+        let window = self.window();
+        window.window().set_maximized(!window.window().is_maximized());
     }
 
     fn close_window_on_click(&self) {
-        let _ = self.window.hide();
+        self.hide();
     }
 
     // Keeps the maximize glyph of the markup in step with the window state.
     fn window_on_state_changed(&self) {
-        self.window.set_window_maximized(self.window.window().is_maximized());
+        self.window().set_window_maximized(self.window().window().is_maximized());
     }
 
     fn pressure_preset_on_value_changed(&self, value: i32) {
-        self.window.set_pressure_value_text(value.to_string().into());
+        self.window().set_pressure_value_text(value.to_string().into());
         self.draw_pressure_curve(value);
         self.pressure_edits.set(self.pressure_edits.get().wrapping_add(1));
-        if self.window.get_pressure_mode_toggle_checked() {
+        if self.window().get_pressure_mode_toggle_checked() {
             self.pressure_writer.set(Curve::of_preset(value));
         }
         self.mark_dirty();
@@ -639,8 +681,8 @@ impl MainWindowLogic {
     fn pressure_mode_on_toggled(&self) {
         self.pressure_edits.set(self.pressure_edits.get().wrapping_add(1));
         self.update_pressure_mode_ui();
-        let curve = if self.window.get_pressure_mode_toggle_checked() {
-            Curve::of_preset(self.window.get_pressure_preset_value())
+        let curve = if self.window().get_pressure_mode_toggle_checked() {
+            Curve::of_preset(self.window().get_pressure_preset_value())
         } else {
             Curve::LINEAR
         };
@@ -665,11 +707,11 @@ impl MainWindowLogic {
             log::write_err("PRESSURE", "KWin pressure curve unavailable", err);
         }
         let controls = Controls::from_kwin(answer);
-        self.window.set_pressure_mode_toggle_enabled(controls.enabled);
+        self.window().set_pressure_mode_toggle_enabled(controls.enabled);
         if self.pressure_edits.get() == seen_edits {
-            self.window.set_pressure_mode_toggle_checked(controls.custom);
+            self.window().set_pressure_mode_toggle_checked(controls.custom);
             if let Some(preset) = controls.preset {
-                self.window.set_pressure_preset_value(preset);
+                self.window().set_pressure_preset_value(preset);
                 self.pressure_preset_shown(preset);
             }
         }
@@ -677,7 +719,7 @@ impl MainWindowLogic {
     }
 
     fn pressure_preset_shown(&self, preset: i32) {
-        self.window.set_pressure_value_text(preset.to_string().into());
+        self.window().set_pressure_value_text(preset.to_string().into());
         self.draw_pressure_curve(preset);
     }
 
@@ -685,7 +727,7 @@ impl MainWindowLogic {
     // the last save (or since the window opened).
     fn mark_dirty(&self) {
         if self.settings_ready.get() {
-            self.window.set_save_button_enabled(true);
+            self.window().set_save_button_enabled(true);
         }
     }
 
@@ -706,15 +748,21 @@ impl MainWindowLogic {
             commands.push_str(if i == 0 { "M " } else { " L " });
             commands.push_str(&format!("{x:.3} {y:.3}"));
         }
-        self.window.set_pressure_curve_commands(commands.into());
-        self.window.set_graph_width_text(t("GraphWidth").into());
-        self.window.set_graph_pressure_text(t("GraphPressure").into());
-        self.window.set_graph_linear_text(t("GraphLinear").into());
-        self.window.set_graph_selected_text(t("GraphSelected").into());
+        self.window().set_pressure_curve_commands(commands.into());
+        self.window().set_graph_width_text(t("GraphWidth").into());
+        self.window().set_graph_pressure_text(t("GraphPressure").into());
+        self.window().set_graph_linear_text(t("GraphLinear").into());
+        self.window().set_graph_selected_text(t("GraphSelected").into());
     }
 
     fn hide_on_click(&self) {
-        let _ = self.window.hide();
+        self.hide();
+    }
+
+    /// Hides the settings window to the tray, with the binding editor it owns.
+    fn hide(&self) {
+        binding_editor_window::close();
+        let _ = self.window().hide();
     }
 
     fn language_on_click(&self, language: SharedString) {
@@ -737,7 +785,7 @@ impl MainWindowLogic {
         let resolver = self.new_resolver();
         self.refresh_pen_list(&resolver, &resolver.resolve_active_inputs());
         self.update_sync_status();
-        self.draw_pressure_curve(self.window.get_pressure_preset_value());
+        self.draw_pressure_curve(self.window().get_pressure_preset_value());
     }
 
     // `no-frame` in the markup is bound to this property, so the window backend swaps the
@@ -754,14 +802,14 @@ impl MainWindowLogic {
             self.set_device_status(format!("{}{err}", t("SettingsSaveFailed")));
             return;
         }
-        self.window.set_system_title_bar(enabled);
+        self.window().set_system_title_bar(enabled);
     }
 
     fn apply_localization(&self) {
         if let Some(tray) = self.tray.borrow().as_ref() {
             tray::localize(tray);
         }
-        let window = &self.window;
+        let window = &self.window();
         window.set_pen_database_menu_item_text(t("PenDatabase").into());
         window.set_settings_button_tooltip(t("Settings").into());
         window.set_language_menu_item_text(t("Language").into());
@@ -788,10 +836,10 @@ impl MainWindowLogic {
     }
 
     fn update_pressure_mode_ui(&self) {
-        let custom = self.window.get_pressure_mode_toggle_checked();
-        self.window.set_pressure_editor_panel_enabled(custom);
-        self.window.set_pressure_mode_text_text(t(if custom { "Custom" } else { "Default" }).into());
-        self.window.set_pressure_mode_text_color(if custom {
+        let custom = self.window().get_pressure_mode_toggle_checked();
+        self.window().set_pressure_editor_panel_enabled(custom);
+        self.window().set_pressure_mode_text_text(t(if custom { "Custom" } else { "Default" }).into());
+        self.window().set_pressure_mode_text_color(if custom {
             Color::from_rgb_u8(0x00, 0xB7, 0xFF)
         } else {
             Color::from_rgb_u8(0x88, 0x88, 0x88)
@@ -806,9 +854,9 @@ impl MainWindowLogic {
     }
 
     fn update_auto_start_ui(&self) {
-        let enabled = self.window.get_auto_start_toggle_checked();
-        self.window.set_auto_start_text_text(t(if enabled { "EnabledState" } else { "DisabledState" }).into());
-        self.window.set_auto_start_text_color(if enabled {
+        let enabled = self.window().get_auto_start_toggle_checked();
+        self.window().set_auto_start_text_text(t(if enabled { "EnabledState" } else { "DisabledState" }).into());
+        self.window().set_auto_start_text_color(if enabled {
             Color::from_rgb_u8(0x00, 0xB7, 0xFF)
         } else {
             Color::from_rgb_u8(0x88, 0x88, 0x88)

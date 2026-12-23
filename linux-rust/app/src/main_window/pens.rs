@@ -91,7 +91,7 @@ impl MainWindowLogic {
                 if is_active { "#3B78FF" } else { "#3A96DD" },
             ));
         }
-        self.window.set_pen_list(ModelRc::new(VecModel::from(lines)));
+        self.window().set_pen_list(ModelRc::new(VecModel::from(lines)));
     }
 
     // Resolve the connected pens and grey out the binding fields they cannot use
@@ -99,8 +99,8 @@ impl MainWindowLogic {
     fn apply_capabilities(&self, resolver: &PenProfileResolver, bindings: &[PenInputBinding]) {
         let caps = active_capabilities(resolver, bindings);
         let button_count = caps.iter().map(|caps| caps.button_count).max().unwrap_or(0);
-        self.window.set_lower_binding_button_enabled(button_count >= 1);
-        self.window.set_upper_binding_button_enabled(button_count >= 2);
+        self.window().set_lower_binding_button_enabled(button_count >= 1);
+        self.window().set_upper_binding_button_enabled(button_count >= 2);
         // Every hot-plug rescans; a line is written only when it was not in the last result.
         let lines: Vec<String> = caps
             .iter()
@@ -141,7 +141,7 @@ impl MainWindowLogic {
             return;
         }
         self.syncing.set(true);
-        self.window.set_sync_menu_item_enabled(false);
+        self.window().set_sync_menu_item_enabled(false);
         run_worker(
             || OtdSyncService.sync(&|text| post(move |logic| logic.set_device_status(text))),
             Err,
@@ -164,7 +164,7 @@ impl MainWindowLogic {
             }
         }
         self.syncing.set(false);
-        self.window.set_sync_menu_item_enabled(true);
+        self.window().set_sync_menu_item_enabled(true);
     }
 
     pub(super) fn update_sync_status(&self) {
@@ -179,7 +179,7 @@ impl MainWindowLogic {
             ),
             None => t("NotSynced"),
         };
-        self.window.set_sync_status_item_text(text.into());
+        self.window().set_sync_status_item_text(text.into());
     }
 }
 

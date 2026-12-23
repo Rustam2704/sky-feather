@@ -108,7 +108,7 @@ fn update_status(result: &Result<UpdateEnd, String>) -> String {
 
 impl MainWindowLogic {
     pub(super) fn refresh_previous_button(&self) {
-        self.window.set_back_button_visible(update_service::previous().is_some());
+        self.window().set_back_button_visible(update_service::previous().is_some());
     }
 
     pub(super) fn check_updates_on_click(self: &Rc<Self>) {
@@ -197,12 +197,12 @@ impl MainWindowLogic {
 
     fn updates_started(&self) {
         self.updating.set(true);
-        self.window.set_updates_button_enabled(false);
+        self.window().set_updates_button_enabled(false);
     }
 
     fn updates_done(&self) {
         self.updating.set(false);
-        self.window.set_updates_button_enabled(true);
+        self.window().set_updates_button_enabled(true);
     }
 }
 

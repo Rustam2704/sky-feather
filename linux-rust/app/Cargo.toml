@@ -24,6 +24,11 @@ zbus = "5.19.0"
 rustam-update = { git = "https://github.com/Rustam2704/rustam", rev = "7bd004357847598510765d30494493c9c7521314" }
 rustam-build = { git = "https://github.com/Rustam2704/rustam", rev = "7bd004357847598510765d30494493c9c7521314" }
 
+# Held back for zbus, the tray and accesskit, which all use it: in 1.7.0 an idle pool thread never ends and wakes the
+# process twice a second for good (its `main_loop` stops a thread only above the thread limit). 1.6.2 ends it after 500 ms.
+# The test `an_idle_blocking_thread_ends` in main.rs tells whether a newer version is good.
+blocking = "=1.6.2"
+
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"
 

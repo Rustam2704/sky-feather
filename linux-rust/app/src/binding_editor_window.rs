@@ -48,6 +48,14 @@ fn refresh_value_problem(window: &BindingEditorWindow, choices: &[Choice]) {
     window.set_value_error_text(message.into());
 }
 
+/// Closes the open editor as Cancel does: its owner is being hidden.
+pub fn close() {
+    let open = OPEN.with(|slot| slot.borrow().as_ref().map(ComponentHandle::clone_strong));
+    if let Some(open) = open {
+        let _ = open.hide();
+    }
+}
+
 /// Opens the editor. `on_saved(name, kind, value)` runs when the user presses Save
 /// (the `ResultName` / `ResultKind` / `ResultValue` of the original), then the window
 /// hides. Cancel or closing the window hides it without calling `on_saved`.
@@ -60,17 +68,9 @@ pub fn show(
     value: &str,
     on_saved: impl FnOnce(String, ActionKind, String) + 'static,
 ) {
-    // `ShowDialog()` is modal: one editor at a time. While one is open a second request
-    // leaves its unsaved edits alone and names the owner again: a main window that was hidden
-    // and shown has a new surface, which the editor has to be above.
-    let already_open = OPEN.with(|slot| {
-        let slot = slot.borrow();
-        let open = slot.as_ref().filter(|open| open.window().is_visible());
-        if let Some(open) = open {
-            set_owner(open, owner);
-        }
-        open.is_some()
-    });
+    // `ShowDialog()` is modal: one editor at a time. A second request leaves the open one and its
+    // unsaved edits alone; it is above its owner already.
+    let already_open = OPEN.with(|slot| slot.borrow().as_ref().is_some_and(|open| open.window().is_visible()));
     if already_open {
         return;
     }

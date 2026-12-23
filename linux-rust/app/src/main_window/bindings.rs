@@ -14,7 +14,7 @@ impl MainWindowLogic {
     pub(super) fn lower_binding_on_click(self: &Rc<Self>) {
         let current = self.config().lower_button.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window, &t("LowerTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), &t("LowerTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
             logic.persist_bindings(|config| config.lower_button = ButtonBinding::new(&name, kind, &value));
         });
@@ -23,7 +23,7 @@ impl MainWindowLogic {
     pub(super) fn upper_binding_on_click(self: &Rc<Self>) {
         let current = self.config().upper_button.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window, &t("UpperTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), &t("UpperTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
             logic.persist_bindings(|config| config.upper_button = ButtonBinding::new(&name, kind, &value));
         });
@@ -32,7 +32,7 @@ impl MainWindowLogic {
     pub(super) fn lower_hold_on_click(self: &Rc<Self>) {
         let current = self.config().lower_button_hold.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window, &format!("{} — {}", t("LowerHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), &format!("{} — {}", t("LowerHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
             logic.persist_bindings(|config| config.lower_button_hold = ButtonBinding::new(&name, kind, &value));
         });
@@ -41,19 +41,19 @@ impl MainWindowLogic {
     pub(super) fn upper_hold_on_click(self: &Rc<Self>) {
         let current = self.config().upper_button_hold.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window, &format!("{} — {}", t("UpperHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), &format!("{} — {}", t("UpperHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
             logic.persist_bindings(|config| config.upper_button_hold = ButtonBinding::new(&name, kind, &value));
         });
     }
 
     pub(super) fn save_on_click(&self) {
-        let enabled = self.window.get_auto_start_toggle_checked();
+        let enabled = self.window().get_auto_start_toggle_checked();
         // The shared configuration changes only after the file is written: the pen threads
         // and the radial menu read it, and must not act on settings the disk does not hold.
         let mut snapshot = self.config().clone();
-        snapshot.pressure_preset = self.window.get_pressure_preset_value();
-        snapshot.pressure_custom = self.window.get_pressure_mode_toggle_checked();
+        snapshot.pressure_preset = self.window().get_pressure_preset_value();
+        snapshot.pressure_custom = self.window().get_pressure_mode_toggle_checked();
         snapshot.auto_start_enabled = enabled;
         // An autostart that could not be applied is saved, and shown, as it really is.
         let autostart_failed = crate::updater::launcher_program()
@@ -62,7 +62,7 @@ impl MainWindowLogic {
         if let Some(err) = &autostart_failed {
             log::write_err("AUTOSTART", "Failed to apply autostart on save", err);
             snapshot.auto_start_enabled = auto_start_manager::is_enabled();
-            self.window.set_auto_start_toggle_checked(snapshot.auto_start_enabled);
+            self.window().set_auto_start_toggle_checked(snapshot.auto_start_enabled);
             self.update_auto_start_ui();
         }
         if let Err(err) = snapshot.save() {
@@ -74,7 +74,7 @@ impl MainWindowLogic {
         if let Some(radial_menu) = self.radial_menu() {
             radial_menu.refresh(snapshot);
         }
-        self.window.set_save_button_enabled(false);
+        self.window().set_save_button_enabled(false);
         match autostart_failed {
             Some(err) => self.set_device_status(format!("{}{err}", t("AutostartFailed"))),
             None => {
@@ -103,10 +103,10 @@ impl MainWindowLogic {
     pub(super) fn refresh_binding_ui(&self) {
         {
             let config = self.config();
-            self.window.set_lower_binding_button_text(format!("{} · {}: {}", t("Lower"), t("Tap"), config.lower_button.name).into());
-            self.window.set_upper_binding_button_text(format!("{} · {}: {}", t("Upper"), t("Tap"), config.upper_button.name).into());
-            self.window.set_lower_hold_button_text(format!("{} · {}: {}", t("Lower"), t("Hold"), config.lower_button_hold.name).into());
-            self.window.set_upper_hold_button_text(format!("{} · {}: {}", t("Upper"), t("Hold"), config.upper_button_hold.name).into());
+            self.window().set_lower_binding_button_text(format!("{} · {}: {}", t("Lower"), t("Tap"), config.lower_button.name).into());
+            self.window().set_upper_binding_button_text(format!("{} · {}: {}", t("Upper"), t("Tap"), config.upper_button.name).into());
+            self.window().set_lower_hold_button_text(format!("{} · {}: {}", t("Lower"), t("Hold"), config.lower_button_hold.name).into());
+            self.window().set_upper_hold_button_text(format!("{} · {}: {}", t("Upper"), t("Hold"), config.upper_button_hold.name).into());
         }
         // The bindings or the language may have changed: every drawn state of the editor is
         // stale, and so is the text of the tooltip under a pointer that has not moved.
@@ -122,7 +122,7 @@ impl MainWindowLogic {
             let config = self.config();
             radial_tooltip_text(self.radial_hovered.get(), &config.radial, &config.radial_center)
         };
-        self.window.set_radial_editor_tooltip(text.into());
+        self.window().set_radial_editor_tooltip(text.into());
     }
 
     // Each hover state (none, eight sectors, centre) is drawn once per set of bindings and
@@ -140,7 +140,7 @@ impl MainWindowLogic {
             images[slot] = Some(image.clone());
             image
         });
-        self.window.set_radial_editor_image(image);
+        self.window().set_radial_editor_image(image);
     }
 
     // Rendered by the same routine as the live menu, so the preview is identical to what
@@ -164,7 +164,7 @@ impl MainWindowLogic {
             return;
         }
         self.radial_hovered.set(region);
-        self.window.set_radial_editor_hand(region >= 0);
+        self.window().set_radial_editor_hand(region >= 0);
         self.draw_radial_editor();
         self.update_radial_tooltip();
     }
@@ -193,7 +193,7 @@ impl MainWindowLogic {
         let this = Rc::downgrade(self);
         let position = current.position.clone();
         binding_editor_window::show(
-            &self.window,
+            &self.window(),
             &format!("{} — {}", t("RadialMenu"), current.position),
             &current.name,
             current.kind,
@@ -213,7 +213,7 @@ impl MainWindowLogic {
         let current = self.config().radial_center.clone();
         let this = Rc::downgrade(self);
         binding_editor_window::show(
-            &self.window,
+            &self.window(),
             &format!("{} — {}", t("RadialMenu"), t("Center")),
             &current.name,
             current.kind,

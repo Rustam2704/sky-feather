@@ -17,6 +17,7 @@ mod main_window;
 mod tray;
 #[cfg(test)]
 mod ui_tests;
+mod udev_rules;
 mod update_service;
 mod updater;
 mod window_owner;
@@ -38,6 +39,20 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = updater::main(&args) {
         return ExitCode::from(code as u8);
+    }
+
+    if args.first().is_some_and(|word| word == udev_rules::SUBCOMMAND) {
+        if args.len() != 1 {
+            eprintln!("usage: sky-feather {}", udev_rules::SUBCOMMAND);
+            return ExitCode::from(2);
+        }
+        return match udev_rules::print() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("sky-feather: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     // App.OnStartup
@@ -147,6 +162,7 @@ fn run(args: &[String], holds_lock: bool) -> ExitCode {
         log::write_err("UI", "Application id could not be set", &err);
     }
     action_executor::init();
+    udev_rules::check();
     // Keeps the pen->screen mapping current (replaces PenScreenMapper.Invalidate on
     // WM_DISPLAYCHANGE).
     if let Err(err) = output_listener::start() {
@@ -213,5 +229,30 @@ mod update_note_tests {
         assert_eq!(update_note_text("back 1.0"), t("UpdateBackDone").replace("{0}", "1.0"));
         assert_eq!(update_note_text("came-back 1.0"), t("UpdateCameBack").replace("{0}", "1.0"));
         assert_eq!(update_note_text("from an older updater"), "from an older updater");
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use std::time::{Duration, Instant};
+
+    fn blocking_threads() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .filter(|task| std::fs::read_to_string(task.path().join("comm")).is_ok_and(|name| name.starts_with("blocking-")))
+            .count()
+    }
+
+    /// The pool thread zbus opens a connection on must not outlive its work: a thread that stays
+    /// wakes the idle program twice a second (blocking 1.7.0).
+    #[test]
+    fn an_idle_blocking_thread_ends() {
+        assert!(zbus::block_on(blocking::unblock(blocking_threads)) > 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while blocking_threads() > 0 {
+            assert!(Instant::now() < deadline, "an idle blocking thread is still alive");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
