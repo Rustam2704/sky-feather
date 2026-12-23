@@ -8,11 +8,76 @@ use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode};
 use sky_feather_base::health::{self, Problem};
 use sky_feather_base::{log, ActionKind};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
-static DEVICE: Mutex<Option<VirtualDevice>> = Mutex::new(None);
+static DEVICE: Mutex<Option<VirtualInput>> = Mutex::new(None);
+
+/// The virtual device and the keys that are down on it.
+struct VirtualInput {
+    device: VirtualDevice,
+    down: KeysDown,
+}
+
+impl VirtualInput {
+    fn press(&mut self, keys: &[KeyCode]) {
+        let events = self.down.press(keys);
+        self.emit(&events);
+    }
+
+    fn release(&mut self, keys: &[KeyCode]) {
+        let events = self.down.release(keys);
+        self.emit(&events);
+    }
+
+    /// Writes one batch; the device appends the SYN_REPORT.
+    fn emit(&mut self, batch: &[InputEvent]) {
+        if batch.is_empty() {
+            return;
+        }
+        if let Err(err) = self.device.emit(batch) {
+            log::write_err("ACTION", "uinput write failed", &err);
+        }
+    }
+}
+
+/// How many chords hold each key. Two bindings may name the same key (a held `Alt+RMB` and a
+/// tapped `Alt+Z`): it goes down with the first and up with the last of them.
+#[derive(Default)]
+struct KeysDown(HashMap<KeyCode, u32>);
+
+impl KeysDown {
+    /// The events that press `keys`, in order, without those that are down already.
+    fn press(&mut self, keys: &[KeyCode]) -> Vec<InputEvent> {
+        keys.iter()
+            .filter(|&&key| {
+                let holders = self.0.entry(key).or_default();
+                *holders += 1;
+                *holders == 1
+            })
+            .map(|&key| key_event(key, true))
+            .collect()
+    }
+
+    /// The events that release `keys`, in reverse order, without those another chord holds.
+    fn release(&mut self, keys: &[KeyCode]) -> Vec<InputEvent> {
+        keys.iter()
+            .rev()
+            .filter(|key| {
+                let Some(holders) = self.0.get_mut(key) else { return false };
+                *holders -= 1;
+                let last = *holders == 0;
+                if last {
+                    self.0.remove(key);
+                }
+                last
+            })
+            .map(|&key| key_event(key, false))
+            .collect()
+    }
+}
 
 /// The virtual device's name; the pointer watch recognises its own device by it.
 pub const VIRTUAL_DEVICE_NAME: &str = "Sky Feather virtual input";
@@ -101,7 +166,7 @@ const NAMED_KEYS: &[(&str, KeyCode)] = &[
     ("MMB", KeyCode::BTN_MIDDLE),
 ];
 
-fn device() -> MutexGuard<'static, Option<VirtualDevice>> {
+fn device() -> MutexGuard<'static, Option<VirtualInput>> {
     DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -111,7 +176,7 @@ pub fn init() {
     ensure_device(&mut device());
 }
 
-fn ensure_device(slot: &mut Option<VirtualDevice>) -> bool {
+fn ensure_device(slot: &mut Option<VirtualInput>) -> bool {
     if slot.is_some() {
         return true;
     }
@@ -119,7 +184,7 @@ fn ensure_device(slot: &mut Option<VirtualDevice>) -> bool {
     // once per failure, cleared by the first success.
     match create_device() {
         Ok(created) => {
-            *slot = Some(created);
+            *slot = Some(VirtualInput { device: created, down: KeysDown::default() });
             health::clear(Problem::VirtualInput);
             true
         }
@@ -211,32 +276,25 @@ fn key_event(key: KeyCode, down: bool) -> InputEvent {
     InputEvent::new(EventType::KEY.0, key.code(), i32::from(down))
 }
 
-/// Emits the press batch and then the release batch, each followed by a SYN_REPORT
-/// (the device appends it). The device stays locked across both, so no other action's
-/// events can land between them (one `SendInput` call in the original), and the
+/// Presses `keys` and releases them. The device stays locked across both, so no other
+/// action's events can land between them (one `SendInput` call in the original), and the
 /// release is written even when the press write failed.
-fn emit_press_release(presses: &[InputEvent], releases: &[InputEvent]) {
+fn press_and_release(keys: &[KeyCode]) {
     let mut slot = device();
     if !ensure_device(&mut slot) {
         return;
     }
-    if let Some(device) = slot.as_mut() {
-        for batch in [presses, releases] {
-            if let Err(err) = device.emit(batch) {
-                log::write_err("ACTION", "uinput write failed", &err);
-            }
-        }
+    if let Some(input) = slot.as_mut() {
+        input.press(keys);
+        input.release(keys);
     }
 }
 
 fn send_chord(chord: &str) {
     let keys = parse_chord(chord);
-    if keys.is_empty() {
-        return;
+    if !keys.is_empty() {
+        press_and_release(&keys);
     }
-    let presses: Vec<InputEvent> = keys.iter().map(|key| key_event(*key, true)).collect();
-    let releases: Vec<InputEvent> = keys.iter().rev().map(|key| key_event(*key, false)).collect();
-    emit_press_release(&presses, &releases);
 }
 
 /// The keys of `chord`, or none when any token is not a known key: a chord with an unknown
@@ -275,30 +333,21 @@ pub fn hold_chord(chord: &str) -> Option<HeldChord> {
     if keys.is_empty() {
         return None;
     }
-    let presses: Vec<InputEvent> = keys.iter().map(|key| key_event(*key, true)).collect();
     let mut slot = device();
     if !ensure_device(&mut slot) {
         return None;
     }
-    if let Some(device) = slot.as_mut() {
-        if let Err(err) = device.emit(&presses) {
-            log::write_err("ACTION", "uinput write failed", &err);
-        }
+    if let Some(input) = slot.as_mut() {
+        input.press(&keys);
     }
     Some(HeldChord { keys })
 }
 
 impl Drop for HeldChord {
     fn drop(&mut self) {
-        let releases: Vec<InputEvent> = self.keys.iter().rev().map(|key| key_event(*key, false)).collect();
-        let mut slot = device();
-        if !ensure_device(&mut slot) {
-            return;
-        }
-        if let Some(device) = slot.as_mut() {
-            if let Err(err) = device.emit(&releases) {
-                log::write_err("ACTION", "uinput write failed", &err);
-            }
+        // The device that took the press lives as long as the process.
+        if let Some(input) = device().as_mut() {
+            input.release(&self.keys);
         }
     }
 }
@@ -333,7 +382,7 @@ fn to_key_code(value: &str) -> Option<KeyCode> {
 }
 
 fn mouse_right_click() {
-    emit_press_release(&[key_event(KeyCode::BTN_RIGHT, true)], &[key_event(KeyCode::BTN_RIGHT, false)]);
+    press_and_release(&[KeyCode::BTN_RIGHT]);
 }
 
 #[cfg(test)]
@@ -344,6 +393,21 @@ mod tests {
     fn parses_mouse_and_keyboard_chords() {
         assert_eq!(parse_chord("ALT+RMB"), vec![KeyCode::KEY_LEFTALT, KeyCode::BTN_RIGHT]);
         assert_eq!(parse_chord("ctrl + z"), vec![KeyCode::KEY_LEFTCTRL, KeyCode::KEY_Z]);
+    }
+
+    #[test]
+    fn a_key_two_chords_share_goes_up_with_the_last_of_them() {
+        let codes = |events: Vec<InputEvent>| -> Vec<(u16, i32)> { events.iter().map(|e| (e.code(), e.value())).collect() };
+        let (alt, rmb, z) = (KeyCode::KEY_LEFTALT, KeyCode::BTN_RIGHT, KeyCode::KEY_Z);
+        let mut down = KeysDown::default();
+        // One button holds Alt+RMB, the other taps Alt+Z meanwhile.
+        assert_eq!(codes(down.press(&[alt, rmb])), [(alt.code(), 1), (rmb.code(), 1)]);
+        assert_eq!(codes(down.press(&[alt, z])), [(z.code(), 1)]);
+        assert_eq!(codes(down.release(&[alt, z])), [(z.code(), 0)]);
+        assert_eq!(codes(down.release(&[alt, rmb])), [(rmb.code(), 0), (alt.code(), 0)]);
+        assert!(down.0.is_empty());
+        // A release without a press lifts nothing.
+        assert!(down.release(&[alt]).is_empty());
     }
 
     #[test]
