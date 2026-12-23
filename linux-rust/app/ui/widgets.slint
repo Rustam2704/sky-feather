@@ -700,16 +700,31 @@ export component SfComboBox inherits Rectangle {
 export component SfElidedText inherits Rectangle {
     in property <string> text;
     in property <color> text-color;
-    height: label.preferred-height;
-    label := Text {
+    // How many lines the text may take before it is cut. The room for them is always kept: a height
+    // that followed the text would depend on the width, which depends on the page's scrollbar.
+    in property <int> lines: 1;
+    height: one-line.preferred-height * root.lines;
+    // Measures one line. The position keeps it out of the size of this element.
+    one-line := Text {
+        x: 0px;
+        y: 0px;
+        visible: false;
+        text: root.text;
+        font-family: Sf.mono;
+    }
+    Text {
         x: 0px;
         width: root.width;
+        height: root.height;
         text: root.text;
         font-family: Sf.mono;
         color: root.text-color;
+        wrap: root.lines > 1 ? word-wrap : no-wrap;
+        // A short text stands on what follows it; a cut one must show its beginning.
+        vertical-alignment: one-line.preferred-width > root.width ? top : bottom;
         overflow: elide;
     }
-    if label.preferred-width > root.width : Tooltip {
+    if one-line.preferred-width > root.width * root.lines : Tooltip {
         text: @markdown("\{root.text}");
     }
 }

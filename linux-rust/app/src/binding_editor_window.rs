@@ -308,7 +308,13 @@ fn capture_modifiers(code: KeyCode, held: ModifiersState) -> CaptureKey {
         KeyCode::SuperLeft | KeyCode::SuperRight => ModifiersState::SUPER,
         _ => ModifiersState::empty(),
     };
-    let parts = modifier_tokens(held | released);
+    let held = held | released;
+    // KWin keeps the key of its own Meta shortcuts to itself and only the Meta key arrives here:
+    // a lone WIN would be a chord nobody meant.
+    if held.super_key() {
+        return CaptureKey::Unsupported;
+    }
+    let parts = modifier_tokens(held);
     if parts.is_empty() { CaptureKey::Unsupported } else { CaptureKey::Chord(parts.join("+")) }
 }
 
@@ -353,6 +359,10 @@ fn on_window_event(
         // A click anywhere or leaving the window ends capture, as Escape does.
         WindowEvent::Focused(false) | WindowEvent::MouseInput { .. } => {
             abort_capture(window, previous);
+            if matches!(event, WindowEvent::Focused(false)) {
+                // Its release will go to another window.
+                held.alt_right.set(false);
+            }
             return EventResult::Propagate;
         }
         WindowEvent::ModifiersChanged(changed) => {
@@ -543,6 +553,7 @@ mod tests {
         assert_eq!(capture_modifiers(KeyCode::ShiftLeft, ModifiersState::CONTROL), CaptureKey::Chord("CTRL+SHIFT".into()));
         assert_eq!(capture_modifiers(KeyCode::AltRight, ModifiersState::ALT), CaptureKey::Chord("ALT".into()));
         assert_eq!(capture_modifiers(KeyCode::AltRight, none), CaptureKey::Unsupported);
+        assert_eq!(capture_modifiers(KeyCode::SuperLeft, none), CaptureKey::Unsupported);
     }
 
     #[test]

@@ -162,7 +162,6 @@ fn run(args: &[String], holds_lock: bool) -> ExitCode {
         log::write_err("UI", "Application id could not be set", &err);
     }
     action_executor::init();
-    udev_rules::check();
     // Keeps the pen->screen mapping current (replaces PenScreenMapper.Invalidate on
     // WM_DISPLAYCHANGE).
     if let Err(err) = output_listener::start() {

@@ -1,15 +1,18 @@
 //! The udev rules travel inside the binary: self-update replaces only the binary in the
 //! user's home, while the rules are installed by hand into /etc. Nothing here writes there:
-//! when they are outdated, the shipped ones are saved in the app's data folder and the
-//! suggested command installs that file. `install` fails, and leaves the old rules alone,
-//! when the file is not there; a pipe into `tee` would empty them.
+//! when they are missing or outdated, the shipped ones are saved in the app's data folder with
+//! a script that installs them, and the settings window shows the command that runs it: short
+//! enough to be read there whole. The script fails, and leaves the old rules alone, when the
+//! rules file is not there; a pipe into `tee` would empty them.
 //!
 //! Not in the original.
 
+use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use sky_feather_base::health::{self, Problem};
+use sky_feather_base::pens::PenInputBinding;
 use sky_feather_base::{app_paths, log};
 
 /// The command-line word that prints the rules.
@@ -22,35 +25,60 @@ pub fn print() -> std::io::Result<()> {
     std::io::stdout().write_all(RULES.as_bytes())
 }
 
-/// Reports [`Problem::UdevRules`] when the installed file lacks a rule this version ships.
-pub fn check() {
-    if !outdated(Path::new(INSTALLED), RULES) {
+/// Reports [`Problem::UdevRules`] when the installed file lacks a rule this version ships, or
+/// when there is none and the system refuses what the rules allow; clears it otherwise.
+pub fn check(pens: &[PenInputBinding]) {
+    let installed = Path::new(INSTALLED);
+    if !outdated(installed, RULES) && (installed.exists() || !refused(pens)) {
+        health::clear(Problem::UdevRules);
         return;
     }
-    match save(&app_paths::root(), RULES) {
-        Ok(saved) => health::report(Problem::UdevRules, command(&saved, INSTALLED)),
-        Err(err) => log::write_err("APP", "Installed udev rules are outdated; the new ones could not be saved", &err),
+    match save(&app_paths::root(), RULES, INSTALLED) {
+        Ok(script) => health::report(Problem::UdevRules, command(&script, &app_paths::home())),
+        Err(err) => log::write_err("APP", "The udev rules are missing or outdated; the shipped ones could not be saved", &err),
     }
 }
 
-/// Saves the shipped rules in `folder`, whole or not at all.
-fn save(folder: &Path, shipped: &str) -> std::io::Result<PathBuf> {
+/// Whether this user may not send keys or may not read a connected pen.
+fn refused(pens: &[PenInputBinding]) -> bool {
+    let denied = |result: std::io::Result<File>| result.is_err_and(|err| err.kind() == ErrorKind::PermissionDenied);
+    denied(File::options().write(true).open("/dev/uinput"))
+        || pens.iter().flat_map(|pen| &pen.nodes).any(|node| denied(File::open(node)))
+}
+
+/// Saves the shipped rules and the script that installs them as `installed` in `folder`, each
+/// whole or not at all; returns the script.
+fn save(folder: &Path, shipped: &str, installed: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(folder)?;
-    let path = folder.join("70-sky-feather.rules");
-    let temporary = path.with_extension("rules.tmp");
-    std::fs::write(&temporary, shipped)?;
-    std::fs::rename(&temporary, &path)?;
-    Ok(path)
+    let write = |name: &str, text: &str| {
+        let path = folder.join(name);
+        let temporary = folder.join(format!("{name}.tmp"));
+        std::fs::write(&temporary, text)?;
+        std::fs::rename(&temporary, &path)?;
+        Ok(path)
+    };
+    write("70-sky-feather.rules", shipped)?;
+    // The module gives /dev/uinput; where it is built in there is nothing to load.
+    write("udev.sh", &format!("#!/bin/sh\n\
+        # Lets the logged-in user read the pen and send keys: installs the rules next to this file.\n\
+        set -e\n\
+        install -m644 \"$(dirname \"$0\")/70-sky-feather.rules\" {installed}\n\
+        modprobe uinput || true\n\
+        udevadm control --reload\n\
+        udevadm trigger\n"))
 }
 
-/// The shell command that installs the saved rules; udev is reloaded only when that worked.
-fn command(saved: &Path, installed: &str) -> String {
-    let saved = saved.to_string_lossy().replace('\'', r"'\''");
-    format!("sudo install -m644 '{saved}' {installed} && sudo udevadm control --reload && sudo udevadm trigger")
+/// The shell command that runs the saved script, with `~` for the home folder.
+fn command(script: &Path, home: &Path) -> String {
+    let plain = |path: &str| path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
+    match script.strip_prefix(home).ok().and_then(Path::to_str) {
+        Some(rest) if plain(rest) => format!("sudo sh ~/{rest}"),
+        _ => format!("sudo sh '{}'", script.to_string_lossy().replace('\'', r"'\''")),
+    }
 }
 
-/// Whether `installed` exists and lacks a rule of `shipped`. A missing file is not a problem:
-/// the rules may be packaged elsewhere. Neither are extra rules: a pen without a built-in
+/// Whether `installed` exists and lacks a rule of `shipped`. A missing file is no problem by itself:
+/// the rules may be packaged elsewhere (see `refused`). Neither are extra rules: a pen without a built-in
 /// profile needs a line added by hand.
 fn outdated(installed: &Path, shipped: &str) -> bool {
     match std::fs::read_to_string(installed) {
@@ -104,26 +132,49 @@ mod tests {
         assert!(check_file("fewer", Some("A==\"1\"\n")));
     }
 
-    /// Runs the suggested command with `sudo` and `udevadm` replaced by harmless functions.
-    fn run_command(saved: &Path, installed: &Path) -> bool {
-        let script = format!("sudo() {{ \"$@\"; }}; udevadm() {{ :; }}; {}", command(saved, installed.to_str().unwrap()));
-        std::process::Command::new("bash").args(["-c", &script]).stderr(std::process::Stdio::null()).status().unwrap().success()
+    /// Runs the suggested command with `sudo`, `udevadm` and `modprobe` replaced by harmless ones.
+    fn run_command(script: &Path, tools: &Path) -> bool {
+        let command = format!("sudo() {{ \"$@\"; }}; {}", command(script, Path::new("/nonexistent")));
+        std::process::Command::new("bash")
+            .args(["-c", &command])
+            .env("PATH", format!("{}:{}", tools.display(), std::env::var("PATH").unwrap()))
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
     }
 
     #[test]
     fn the_command_installs_the_saved_rules_or_leaves_the_old_ones_alone() {
+        use std::os::unix::fs::PermissionsExt;
         let folder = std::env::temp_dir().join(format!("sky-feather-udev-{}-it's a folder", std::process::id()));
-        let saved = save(&folder, "NEW==\"1\"\n").unwrap();
+        let tools = folder.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        // `modprobe` fails here as where the module is built in.
+        for (name, code) in [("udevadm", 0), ("modprobe", 1)] {
+            std::fs::write(tools.join(name), format!("#!/bin/sh\nexit {code}\n")).unwrap();
+            std::fs::set_permissions(tools.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let installed = std::env::temp_dir().join(format!("sky-feather-udev-{}-installed", std::process::id()));
         std::fs::write(&installed, "OLD==\"1\"\n").unwrap();
+        let script = save(&folder, "NEW==\"1\"\n", installed.to_str().unwrap()).unwrap();
         // The saved file is gone: the command fails and the rules stay as they were.
+        let saved = folder.join("70-sky-feather.rules");
         std::fs::rename(&saved, folder.join("away")).unwrap();
-        assert!(!run_command(&saved, &installed));
+        assert!(!run_command(&script, &tools));
         assert_eq!(std::fs::read_to_string(&installed).unwrap(), "OLD==\"1\"\n");
         std::fs::rename(folder.join("away"), &saved).unwrap();
-        assert!(run_command(&saved, &installed));
+        assert!(run_command(&script, &tools));
         assert_eq!(std::fs::read_to_string(&installed).unwrap(), "NEW==\"1\"\n");
         std::fs::remove_dir_all(&folder).unwrap();
         std::fs::remove_file(&installed).unwrap();
+    }
+
+    #[test]
+    fn the_command_is_short_in_the_home_folder_and_quoted_elsewhere() {
+        let home = Path::new("/home/u");
+        assert_eq!(command(Path::new("/home/u/.local/share/SkyFeather/udev.sh"), home), "sudo sh ~/.local/share/SkyFeather/udev.sh");
+        assert_eq!(command(Path::new("/home/u/a b/udev.sh"), home), "sudo sh '/home/u/a b/udev.sh'");
+        assert_eq!(command(Path::new("/data/udev.sh"), home), "sudo sh '/data/udev.sh'");
     }
 }

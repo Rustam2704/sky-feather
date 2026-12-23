@@ -753,6 +753,8 @@ impl MainWindowLogic {
                 // Drawn in System Settings: no slider position gives it, the graph shows it as it is.
                 self.window().set_pressure_value_text("—".into());
                 self.draw_pressure_curve(curve);
+            } else {
+                self.pressure_preset_shown(self.window().get_pressure_preset_value());
             }
         }
         self.update_pressure_mode_ui();
@@ -941,8 +943,14 @@ fn compose_status(message: &str, problems: &[(Problem, String)]) -> String {
     if problems.is_empty() {
         return message.to_string();
     }
-    let texts: Vec<String> = problems.iter().map(|(problem, detail)| problem.text(detail)).collect();
+    // The access rules come before all: they explain the others, and their command must not be cut off.
+    let (rules, others): (Vec<_>, Vec<_>) = problems.iter().partition(|(problem, _)| *problem == Problem::UdevRules);
+    let command_first = !rules.is_empty();
+    let texts: Vec<String> = rules.into_iter().chain(others).map(|(problem, detail)| problem.text(detail)).collect();
     let texts = texts.join("; ");
+    if command_first && !message.is_empty() {
+        return format!("⚠ {texts} · {message}");
+    }
     if message.is_empty() { format!("⚠ {texts}") } else { format!("{message} · ⚠ {texts}") }
 }
 
@@ -967,5 +975,7 @@ mod tests {
             format!("Settings saved · ⚠ {}; {}", Problem::PenReader.text("ELAN"), Problem::RadialMenu.text(""))
         );
         assert!(compose_status("", &problems).starts_with("⚠ "));
+        let rules = [problems, vec![(Problem::UdevRules, "sudo sh x".to_string())]].concat();
+        assert!(compose_status("Settings saved", &rules).starts_with(&format!("⚠ {}; ", Problem::UdevRules.text("sudo sh x"))));
     }
 }

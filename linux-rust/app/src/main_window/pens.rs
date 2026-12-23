@@ -5,7 +5,7 @@ use std::sync::Arc;
 use slint::{Color, ModelRc, VecModel};
 use sky_feather_base::localization::t;
 use sky_feather_base::log;
-use sky_feather_input::pen_screen_mapper;
+use sky_feather_input::{action_executor, pen_screen_mapper};
 use sky_feather_multipen::{self as multipen, HingeArbiter, Topology};
 use sky_feather_pens::{PenCapabilities, PenInputBinding, PenProfileSource};
 use sky_feather_pens::otd_profile_index::OtdProfileIndex;
@@ -32,6 +32,9 @@ impl MainWindowLogic {
         let bindings = resolver.resolve_active_inputs();
         self.refresh_pen_list(&resolver, &bindings);
         self.apply_capabilities(&resolver, &bindings);
+        // The access rules may just have been installed: udev then announces every device anew.
+        crate::udev_rules::check(&bindings);
+        action_executor::init();
         self.configure_active_pens(bindings);
         // KWin's pen may have appeared or vanished with the device list.
         self.probe_pressure_curve();

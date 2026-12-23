@@ -115,7 +115,7 @@ jobs:
             none)
               gh release create "v$version" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
                 --title "Sky Feather $version" \
-                --notes "Windows: SkyFeather-win-Setup.exe. Linux: a running Sky Feather updates itself from its settings window, or with \`sky-feather update\`." \
+                --notes "Windows: SkyFeather-win-Setup.exe. Linux: a running Sky Feather updates itself from its settings window, or with \`sky-feather update\`. First installation on Linux: see the README. The x86_64 build needs a processor with AVX2 (x86-64-v3)." \
                 "$GITHUB_WORKSPACE"/out/*
               ;;
             true)

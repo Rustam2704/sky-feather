@@ -423,6 +423,9 @@ public partial class RadialWindow : Window
     private void Surface_OnMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (_closing) return;
+        // WPF makes a mouse press of a pen's touch too: that one is HandlePenTap's,
+        // which acts when the pen is lifted.
+        if (e.StylusDevice?.TabletDevice?.Type == TabletDeviceType.Stylus) return;
         var region = RegionAt(e.GetPosition(Surface));
         HideMenu();
         if (region == CenterRegion)

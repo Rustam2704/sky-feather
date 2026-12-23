@@ -4,5 +4,5 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-sky-feather-base = { version = "1.0.5", path = "../base" }
-sky-feather-input = { version = "1.0.5", path = "../input" }
+sky-feather-base = { version = "1.0.6", path = "../base" }
+sky-feather-input = { version = "1.0.6", path = "../input" }
