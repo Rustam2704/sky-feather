@@ -200,6 +200,9 @@ const SESSION_ENV: [&str; 6] = ["WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR",
 fn run_args(unit: &str, program: &Path, args: &[&str], env: &dyn Fn(&str) -> Option<OsString>) -> Vec<OsString> {
     let mut all: Vec<OsString> = ["--user", "--collect", "--quiet"].map(OsString::from).into();
     all.push(format!("--unit={unit}").into());
+    // As in the unit systemd makes for the autostart entry: when the program exits, the unit goes on while a program
+    // started from the pen runs, instead of taking it down.
+    all.push("--property=ExitType=cgroup".into());
     for name in SESSION_ENV {
         if let Some(value) = env(name) {
             let mut setting = OsString::from(format!("--setenv={name}="));
@@ -809,13 +812,13 @@ mod tests {
         let args = run_args("app-sky-feather-1", Path::new("/bin/sky-feather"), &["--post-update"], &set);
         let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
         assert_eq!(args, [
-            "--user", "--collect", "--quiet", "--unit=app-sky-feather-1",
+            "--user", "--collect", "--quiet", "--unit=app-sky-feather-1", "--property=ExitType=cgroup",
             "--setenv=WAYLAND_DISPLAY=wayland-1", "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
             "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
             "/bin/sky-feather", "--post-update",
         ]);
         let none = run_args("u", Path::new("/p"), &[], &|_| None);
-        assert_eq!(none.len(), 5);
+        assert_eq!(none.len(), 6);
     }
 
     #[test]
