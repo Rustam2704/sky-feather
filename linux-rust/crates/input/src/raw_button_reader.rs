@@ -505,14 +505,18 @@ struct Inner {
 
 impl Inner {
     /// The machine woke from suspend. No digitizer owns the pen or sees it any more (one that
-    /// went quiet without an out-of-range report would keep both for good), and a reader whose
-    /// device hung up or errored while its node stayed starts again.
+    /// went quiet without an out-of-range report would keep both for good), a button let go while
+    /// the machine slept is up (no report says so, and its key would stay down), and a reader
+    /// whose device hung up or errored while its node stayed starts again.
     fn resumed(&self) {
         self.shared.reset_range();
         let mut running = self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let ids: Vec<TabletId> = running.iter().map(|digitizer| digitizer.binding.id).collect();
         self.shared.forget_all(&ids);
         for digitizer in running.iter_mut() {
+            let mut events = Vec::new();
+            lock(&digitizer.state).release_buttons(&mut events);
+            self.shared.dispatch(&mut events);
             digitizer.revive(&self.shared);
         }
     }
@@ -901,6 +905,40 @@ mod tests {
         assert!(shared.in_range.lock().unwrap().contains(&A));
         feed(0x00); // the pen leaves
         assert_eq!(left.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_button_held_into_suspend_is_released_on_resume() {
+        let buttons = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&buttons);
+        let mut shared = shared(Arc::default());
+        shared.handlers.side_button_changed = Box::new(move |button, down, _| seen.lock().unwrap().push((button, down)));
+        let (stop_reader, stop_writer) = std::io::pipe().unwrap();
+        // No node: nothing reports after the resume, like a pen lifted away while the machine slept.
+        let digitizer = Digitizer {
+            binding: PenInputBinding { nodes: Vec::new(), ..binding(0x4063, "/dev/hidraw0", 6144.0) },
+            state: Arc::new(Mutex::new(DigitizerState::new(A, layout(6144.0)))),
+            stop: Some(stop_writer),
+            stop_reader,
+            readers: Vec::new(),
+        };
+        let state = Arc::clone(&digitizer.state);
+        let inner = Inner { shared: Arc::new(shared), running: Mutex::new(vec![digitizer]) };
+        let map = |x: i32, y: i32| Some(Point::new(x, y));
+        let feed = |bits: u8| {
+            let mut events = Vec::new();
+            lock(&state).process_report(&report(bits), &map, &mut events);
+            inner.shared.dispatch(&mut events);
+        };
+        feed(0x22); // hovering, the first side button goes down
+        inner.resumed();
+        assert_eq!(*buttons.lock().unwrap(), vec![(0, true), (0, false)]);
+        // Nothing is held any more: a second resume has nothing to release.
+        inner.resumed();
+        assert_eq!(buttons.lock().unwrap().len(), 2);
+        // A button that is still down in the next report is a new press.
+        feed(0x22);
+        assert_eq!(*buttons.lock().unwrap(), vec![(0, true), (0, false), (0, true)]);
     }
 
     #[test]
