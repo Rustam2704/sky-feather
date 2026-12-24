@@ -21,7 +21,7 @@ use zbus::zvariant::Value;
 
 static DEVICE: Mutex<Option<VirtualInput>> = Mutex::new(None);
 
-/// One program's start at a time, from its socket pair to the closing of our ends: see [`spawn_held`].
+/// One child held at a time, from the making of its socket pair to its release: see [`spawn_held`].
 static STARTS: Mutex<()> = Mutex::new(());
 
 /// The steps of each of the device's two axes. The compositor spreads them over the whole
@@ -377,51 +377,64 @@ fn run_program(mut command: Command, what: &str, failed: impl FnOnce(io::Error),
 /// unit, one out-of-memory kill in any started program would stop all of them and us with them.
 ///
 /// The child is held before it runs the program until the scope is asked for. `spawn` does not
-/// return before the child runs the program, so another thread does the asking.
-fn spawn_in_scope(command: Command, what: &str) -> io::Result<Child> { spawn_held(command, what, join_scope) }
+/// return before the child runs the program, so another thread does the spawning.
+fn spawn_in_scope(command: Command, what: &str) -> io::Result<Child> {
+    spawn_held(command, what, join_scope, |mut command| command.spawn())
+}
 
-/// [`spawn_in_scope`] with the asking for the scope given by the caller.
+/// [`spawn_in_scope`] with the asking for the scope and the blocking spawn of the held child given
+/// by the caller. `spawn` must drop the command: after a failed fork that is what ends the wait here.
 ///
-/// The whole start is one exclusive step. Two held children made at once would each hold a copy of
-/// our end of the other's pair (close-on-exec does nothing before an exec): had we died then,
-/// neither would see an end of file, and both would hang for ever with our lock file and
-/// `/dev/uinput` open. No `PR_SET_PDEATHSIG` instead: it follows the forking thread, which may end
-/// first. The price: a program started in the same instant waits for this one's release, at most
-/// connecting to the bus and the 5 s limit of the call. A running program does not hold the lock.
+/// The time in which a child is held is one exclusive step. Two held children made at once would
+/// each hold a copy of our end of the other's pair (close-on-exec does nothing before an exec): had
+/// we died then, neither would see an end of file, and both would hang for ever with our lock file
+/// and `/dev/uinput` open. No `PR_SET_PDEATHSIG` instead: it follows the forking thread, which ends
+/// first. The step ends when the child is released, not when `spawn` returns: a program file that
+/// cannot be read hangs its own exec, and must not hold other starts. So this thread has the lock and
+/// releases the child, and another one stays in `spawn`. The price: a program started in the same
+/// instant waits for this one's release, at most connecting to the bus and the 5 s limit of the call.
 fn spawn_held(
-    command: Command,
+    mut command: Command,
     what: &str,
-    join: impl FnOnce(u32, &str, &str) -> Result<(), String> + Send,
+    join: impl FnOnce(u32, &str, &str) -> Result<(), String>,
+    spawn: impl FnOnce(Command) -> io::Result<Child> + Send,
 ) -> io::Result<Child> {
-    // Taken first and declared before the pair and the command, so dropped after both.
-    let _start = STARTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut command = command;
     let program = Path::new(command.get_program()).file_name().unwrap_or_default().to_string_lossy().into_owned();
     let unscoped = |err: &io::Error| log::write_err("ACTION", &format!("\"{what}\" runs in Sky Feather's own unit"), err);
+    // Taken before the pair is made. Whatever does not hold a child drops it before it spawns.
+    let held = STARTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let (ours, childs) = match UnixStream::pair() {
         Ok(pair) => pair,
         Err(err) => {
+            drop(held);
             unscoped(&err);
             return command.spawn();
         }
     };
+    let (give, take) = std::sync::mpsc::channel::<Command>();
     std::thread::scope(|scope| {
-        let helper = std::thread::Builder::new()
-            .name("SkyFeather.Scope".into())
-            .spawn_scoped(scope, || release_after_scope(&ours, &program, what, join));
-        // Without the helper nothing would release the child: it is not held then.
-        match &helper {
-            Ok(_) => hold_until_released(&mut command, &ours, childs),
-            Err(err) => unscoped(err),
+        let spawner = std::thread::Builder::new()
+            .name("SkyFeather.Spawn".into())
+            .spawn_scoped(scope, move || take.recv().map_err(io::Error::other).and_then(spawn));
+        let spawner = match spawner {
+            Ok(spawner) => spawner,
+            // Without the thread nothing could release a child in `spawn`: it is not held then.
+            Err(err) => {
+                drop(held);
+                unscoped(&err);
+                return command.spawn();
+            }
+        };
+        hold_until_released(&mut command, &ours, childs);
+        // A command that does not arrive is dropped here, and its end of the pair with it.
+        let _ = give.send(command);
+        // The pid this waits for says that the fork has happened; an end of file, that there is no child.
+        let asking = std::panic::AssertUnwindSafe(|| release_after_scope(&ours, &program, what, join));
+        if std::panic::catch_unwind(asking).is_err() {
+            log::write("ACTION", &format!("Making the unit of \"{what}\" panicked"));
         }
-        let child = command.spawn();
-        // The command owns the child's end: when the fork failed, the helper gets its end of
-        // file only from this.
-        drop(command);
-        if helper.is_ok_and(|helper| helper.join().is_err()) {
-            log::write("ACTION", &format!("The thread that makes the unit of \"{what}\" panicked"));
-        }
-        child
+        drop(held);
+        spawner.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
 }
 
@@ -456,7 +469,7 @@ fn wait_for_release(childs: RawFd, ours: RawFd) {
     }
 }
 
-/// The helper's work: takes the held child's pid, has it moved, lets it go.
+/// The holder's work: takes the held child's pid, has it moved, lets it go.
 fn release_after_scope(
     mut ours: &UnixStream,
     program: &str,
@@ -465,7 +478,7 @@ fn release_after_scope(
 ) {
     let mut pid = [0; 4];
     if ours.read_exact(&mut pid).is_err() {
-        return; // No child: the fork failed.
+        return; // No child: the fork failed, or the child died before it could report.
     }
     let _release = Release(ours);
     if let Err(err) = join(u32::from_ne_bytes(pid), program, what) {
@@ -473,7 +486,7 @@ fn release_after_scope(
     }
 }
 
-/// Releases the held child when dropped, so also if the helper panics. By a written byte, not by
+/// Releases the held child when dropped, so also if the asking panics. By a written byte, not by
 /// closing: no other held child can have a copy of our end ([`STARTS`]), but a fork made elsewhere
 /// in this process (a command run by another part of it) has one until its exec, and the end of
 /// file would wait for that.
@@ -855,18 +868,47 @@ mod tests {
             for _ in 0..2 {
                 scope.spawn(|| {
                     together.wait();
-                    let mut child = spawn_held(Command::new("true"), "true", |_, _, _| {
+                    let join = |_: u32, _: &str, _: &str| {
                         most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                         std::thread::sleep(Duration::from_millis(50));
                         inside.fetch_sub(1, Ordering::SeqCst);
                         Ok(())
-                    })
-                    .unwrap();
+                    };
+                    let mut child = spawn_held(Command::new("true"), "true", join, |mut command| command.spawn()).unwrap();
                     assert!(child.wait().unwrap().success());
                 });
             }
         });
         assert_eq!(most.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_start_whose_spawn_does_not_return_does_not_hold_the_next_one() {
+        use std::sync::mpsc;
+        let (released, first_released) = mpsc::channel();
+        let (let_return, may_return) = mpsc::channel::<()>();
+        let (done, second_done) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || {
+                spawn_held(Command::new("true"), "first", |_, _, _| Ok(()), move |mut command| {
+                    // Back only once the child is released; then stays, as for an exec that hangs.
+                    let child = command.spawn();
+                    released.send(()).unwrap();
+                    may_return.recv().unwrap();
+                    child
+                })
+            });
+            first_released.recv().unwrap();
+            scope.spawn(move || {
+                let child = spawn_held(Command::new("true"), "second", |_, _, _| Ok(()), |mut command| command.spawn());
+                done.send(child.and_then(|mut child| child.wait())).unwrap();
+            });
+            // The limit only makes a held second start fail the test instead of hanging it.
+            let second = second_done.recv_timeout(Duration::from_secs(30));
+            let_return.send(()).unwrap();
+            assert!(first.join().unwrap().unwrap().wait().unwrap().success());
+            assert!(matches!(&second, Ok(Ok(status)) if status.success()), "{second:?}");
+        });
     }
 
     #[test]
