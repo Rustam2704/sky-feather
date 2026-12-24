@@ -49,15 +49,27 @@ fn activation_token(platform_data: &HashMap<String, OwnedValue>) -> Option<Strin
 /// off the answer to the `quit` call that made the program close.
 static SERVING: Mutex<Option<Connection>> = Mutex::new(None);
 
+/// A connection that owns `name` and serves [`Application`], or `NameTaken` when another one owns it.
+fn own_name(name: &str) -> zbus::Result<Connection> {
+    // zbus's default flags let every further copy take the name from the running one, which is
+    // never told so: the owner keeps it and a later request is refused.
+    zbus::blocking::connection::Builder::session()?
+        .name(name)?
+        .allow_name_replacements(false)
+        .replace_existing_names(false)
+        .serve_at(OBJECT_PATH, Application)?
+        .build()
+}
+
 /// Owns the bus name and serves `Activate` until [`give_up_name`].
-/// Called once the window logic and its threads exist: "the name has an owner" is what the
-/// updater takes for "this copy is fully up". A second launch that finds the single-instance
-/// lock held before the name is owned waits for the name in [`activate_running`].
+/// Called between `MainWindowLogic::new` and `start_input`. The updater takes "the name has an
+/// owner" for "the new copy is up", so nothing that can fail a start may come later; a second copy
+/// must learn that it is one before it can act on a press, so the input starts only after this.
+/// Calls that arrive before the event loop runs wait in its queue (`main_window::post`). A second
+/// launch that finds the single-instance lock held before the name is owned waits for the name in
+/// [`activate_running`].
 pub fn serve() -> Result<(), zbus::Error> {
-    let connection = zbus::blocking::connection::Builder::session()
-        .and_then(|builder| builder.name(BUS_NAME))
-        .and_then(|builder| builder.serve_at(OBJECT_PATH, Application))
-        .and_then(|builder| builder.build())?;
+    let connection = own_name(BUS_NAME)?;
     *SERVING.lock().unwrap_or_else(PoisonError::into_inner) = Some(connection);
     Ok(())
 }
@@ -121,6 +133,31 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), OwnedValue::try_from(value.clone()).unwrap()))
             .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a session bus"]
+    fn a_second_copy_is_refused_and_the_first_keeps_the_name() {
+        // zbus's own flags, as a copy older than `own_name` asks.
+        let with_default_flags = |name: &str| {
+            zbus::blocking::connection::Builder::session().and_then(|builder| builder.name(name)?.build())
+        };
+        let owner_of = |connection: &Connection, name: &str| {
+            let bus = zbus::blocking::fdo::DBusProxy::new(connection).unwrap();
+            bus.get_name_owner(name.try_into().unwrap()).unwrap()
+        };
+        // Throw-away names: the program's own may be in use.
+        let name = format!("org.skyfeather.Test.p{}", std::process::id());
+        let first = own_name(&name).unwrap();
+        assert!(matches!(&own_name(&name), Err(err) if is_name_taken(err)));
+        assert!(matches!(&with_default_flags(&name), Err(err) if is_name_taken(err)));
+        assert_eq!(first.unique_name(), Some(&owner_of(&first, &name)));
+
+        // An older copy allows a replacement: it is not asked for.
+        let name = format!("{name}.older");
+        let older = with_default_flags(&name).unwrap();
+        assert!(matches!(&own_name(&name), Err(err) if is_name_taken(err)));
+        assert_eq!(older.unique_name(), Some(&owner_of(&older, &name)));
     }
 
     #[test]

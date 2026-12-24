@@ -265,7 +265,6 @@ fn run(args: &[String]) -> ExitCode {
     if let Err(err) = named {
         log::write_err("UI", "Application id could not be set", &err);
     }
-    action_executor::init();
     // Keeps the pen->screen mapping current (replaces PenScreenMapper.Invalidate on
     // WM_DISPLAYCHANGE).
     if let Err(err) = output_listener::start() {
@@ -283,17 +282,18 @@ fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // The bus name is taken only now, with the window logic and its threads built: the updater
-    // takes "the name has an owner" for "this copy is fully up". A second launch that comes
-    // earlier waits for the name (see `activate_running`). The name alone says whether another copy
-    // runs: the lock file can differ between two copies (deleted while one runs, another
-    // XDG_RUNTIME_DIR). The lock only tells a second start so before anything is built, and tells
-    // it when the previous copy has ended (`second_start`).
+    // The bus name is taken here, between what can fail and what acts. The updater takes "the name
+    // has an owner" for "the new copy is up", so all that can fail a start is behind us. The name
+    // alone says whether another copy runs (the lock file can differ between two copies: deleted
+    // while one runs, another XDG_RUNTIME_DIR), so the virtual device, the readers and the tray come
+    // only after it: a copy that has to leave never acts on a press. A second launch that comes
+    // earlier waits for the name (see `activate_running`); the lock only tells it so before anything
+    // is built, and tells it when the previous copy has ended (`second_start`).
     match app_service::serve() {
         Ok(()) => {}
         Err(err) if app_service::is_name_taken(&err) => {
             log::write("APP", "Another copy owns the bus name: this one leaves");
-            // The readers, the virtual keys and the tray watch are up already.
+            // The gesture and menu threads are up already.
             window.release_resources();
             // A failure is logged there.
             let _ = app_service::activate_running(&Mutex::new(false));
@@ -301,6 +301,8 @@ fn run(args: &[String]) -> ExitCode {
         }
         Err(err) => log::write_err("APP", "Activation service could not start", &err),
     }
+    action_executor::init();
+    window.start_input();
     if let Some(note) = args.windows(2).find(|pair| pair[0] == "--update-note").map(|pair| &pair[1]) {
         window.show_settings();
         let note = update_note_text(note);
