@@ -73,7 +73,31 @@ pub fn run_worker<T: Send + 'static>(
     on_panic: impl FnOnce(String) -> T + Send + 'static,
     finish: impl FnOnce(&Rc<MainWindowLogic>, T) + Send + 'static,
 ) {
-    std::thread::spawn(move || {
+    start_worker(
+        |body| std::thread::Builder::new().name("worker".into()).spawn(body).map(drop),
+        job,
+        on_panic,
+        move |result| post(move |logic| finish(logic, result)),
+    );
+}
+
+/// `run_worker` with the way a thread is made and the way back. A thread the system refuses is a
+/// failed job like a panicked one: `deliver` gets `on_panic`'s result, so no "busy" state stays.
+fn start_worker<T: Send + 'static, P, D>(
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    job: impl FnOnce() -> T + Send + 'static,
+    on_panic: P,
+    deliver: D,
+) where
+    P: FnOnce(String) -> T + Send + 'static,
+    D: FnOnce(T) + Send + 'static,
+{
+    // Taken by whichever side runs: a refused thread drops its body and leaves them here.
+    let ends = Arc::new(Mutex::new(Some((on_panic, deliver))));
+    let theirs = Arc::clone(&ends);
+    let spawned = spawn(Box::new(move || {
+        let taken = theirs.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some((on_panic, deliver)) = taken else { return };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|payload| {
             let message = payload
                 .downcast_ref::<&str>()
@@ -83,8 +107,15 @@ pub fn run_worker<T: Send + 'static>(
             log::write("APP", &format!("Worker thread panicked: {message}"));
             on_panic(message)
         });
-        post(move |logic| finish(logic, result));
-    });
+        deliver(result);
+    }));
+    if let Err(err) = spawned {
+        log::write("APP", &format!("Worker thread could not be started: {err}"));
+        let taken = ends.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((on_panic, deliver)) = taken {
+            deliver(on_panic(err.to_string()));
+        }
+    }
 }
 
 /// The callback of a confirm dialog, taken out once it fires.
@@ -567,7 +598,22 @@ impl MainWindowLogic {
             log::write_err("PRESSURE", "KWin device watcher failed to start", &err);
         }
         // The answer comes as an event, after this function; until then the session counts as usable.
-        if let Err(err) = session_watch::watch(|usable| post(move |logic| logic.set_session_usable(usable))) {
+        // The gate is closed and the menu taken down on the watcher's own thread: the UI thread may
+        // be stuck, and only follows. Weak: the watcher must not keep the menu's thread alive.
+        let gate = self.reader.borrow().as_ref().map(RawButtonReader::gate);
+        let menu = Arc::downgrade(&radial_menu);
+        let watched = session_watch::watch(move |usable| {
+            if let Some(gate) = &gate {
+                gate.set(usable);
+            }
+            if !usable {
+                if let Some(menu) = menu.upgrade() {
+                    menu.close();
+                }
+            }
+            post(|logic| logic.follow_session());
+        });
+        if let Err(err) = watched {
             log::write_err("SESSION", "Session watcher failed to start, the pen works also behind a lock screen", &err);
         }
         self.rescan_all();
@@ -768,9 +814,12 @@ impl MainWindowLogic {
         }
     }
 
-    /// The session was locked, left or came back. The virtual device stays open.
-    fn set_session_usable(&self, usable: bool) {
-        if !self.pen_reading.set_usable(usable) {
+    /// The session was locked, left or came back: brings the readers to what the gate says now,
+    /// not to what it said when this was posted. The gate already stops every action; closing the
+    /// nodes here is tidiness. The virtual device stays open.
+    fn follow_session(&self) {
+        let Some(usable) = self.reader.borrow().as_ref().map(RawButtonReader::usable) else { return };
+        if self.pen_reading.follows(usable) {
             return;
         }
         if usable {
@@ -778,11 +827,8 @@ impl MainWindowLogic {
             self.rescan_all();
         } else {
             log::write("SESSION", "The session is locked or not active: the pens are not read");
-            // The reader's stop cancels what is held.
             self.configure_active_pens(Vec::new());
-            if let Some(host) = self.radial_menu() {
-                host.close();
-            }
+            self.pen_reading.stopped();
         }
     }
 
@@ -1604,5 +1650,17 @@ mod tests {
             let rules = [problems.clone(), vec![(access, "sudo sh x".to_string())]].concat();
             assert!(compose_status("Settings saved", &rules).starts_with(&format!("⚠ {}; ", access.text("sudo sh x"))));
         }
+    }
+
+    #[test]
+    fn a_worker_the_system_gives_no_thread_ends_as_a_failed_job() {
+        let (sender, receiver) = std::sync::mpsc::channel::<Result<(), String>>();
+        start_worker(
+            |_body| Err(std::io::Error::other("no more threads")),
+            || Ok(()),
+            Err,
+            move |result| sender.send(result).unwrap(),
+        );
+        assert_eq!(receiver.try_recv(), Ok(Err("no more threads".to_owned())));
     }
 }

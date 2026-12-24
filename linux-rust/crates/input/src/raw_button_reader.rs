@@ -23,7 +23,8 @@ use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Read};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -119,6 +120,16 @@ impl DigitizerState {
         self.moved_x = i32::MIN;
         self.moved_y = i32::MIN;
         events.push(Event::InRange(self.id, false));
+    }
+
+    /// Nothing done here counts any more, but the buttons are not forgotten: one still down has to
+    /// be seen up before it can be pressed again.
+    fn mute(&mut self, events: &mut Vec<Event>) {
+        self.held = [false; 2];
+        events.push(Event::Buttons(self.held));
+        self.release_tip(events);
+        self.moved_x = i32::MIN;
+        self.moved_y = i32::MIN;
     }
 
     /// The pen touches no more; this is no tap.
@@ -497,6 +508,9 @@ struct Shared {
     /// One lock for all of it, held while the handlers are called: the order in which it was
     /// decided is the order in which they hear it.
     pen: Mutex<Pen>,
+    /// Whether the pens may be acted on (the session is in front and not locked). Kept where the
+    /// reports are read, so a stuck UI thread does not delay it.
+    usable: AtomicBool,
     /// Per hidraw node: the digitizer's keyword and whether the node reads.
     status: Mutex<NodeStatus>,
 }
@@ -569,6 +583,15 @@ impl Shared {
     ) {
         let mut state = lock(state);
         state.process_report(report, map, events);
+        // Read under the state's lock: who closes the gate takes this lock afterwards, so it
+        // releases whatever a report that still saw it open has pressed.
+        if !self.usable.load(Ordering::SeqCst) {
+            // The buttons are followed, nothing is told but the releases.
+            events.clear();
+            state.mute(events);
+            self.deliver_release(&mut self.pen(), &state, events);
+            return;
+        }
         let mut pen = self.pen();
         Self::arbitrate(&mut pen, state.id, state.last_pen_point, at, events);
         self.dispatch(&mut pen, events, at);
@@ -591,11 +614,25 @@ impl Shared {
                 arbiter.forget(state.id);
             }
         }
+        self.deliver_release(&mut pen, &state, events);
+    }
+
+    /// Releases what the digitizer of `state` holds without forgetting which buttons are down
+    /// (see [`DigitizerState::mute`]).
+    fn take_mute(&self, state: &Mutex<DigitizerState>) {
+        let mut state = lock(state);
+        let mut events = Vec::new();
+        state.mute(&mut events);
+        self.deliver_release(&mut self.pen(), &state, &mut events);
+    }
+
+    /// Delivers a release that no report made; `state` and `pen` are locked by the caller.
+    fn deliver_release(&self, pen: &mut Pen, state: &DigitizerState, events: &mut Vec<Event>) {
         let at = Instant::now();
         for line in pen.put_edges(state.id, Claims::MadeUp, state.last_pen_point.unwrap_or_default(), at, events) {
             log::write("HINGE", &line);
         }
-        self.dispatch(&mut pen, events, at);
+        self.dispatch(pen, events, at);
     }
 
     /// Lets the arbiter, if one is set, drop the events of a report of `id` it rejects, and
@@ -699,6 +736,9 @@ struct Digitizer {
     readers: Vec<(PathBuf, JoinHandle<()>)>,
 }
 
+/// The body of one reader thread.
+type ReadLoop = Box<dyn FnOnce() + Send>;
+
 /// Whether a node's reader thread has to be started: none runs and the node exists (a
 /// node that is gone is removed by udev's event, not read).
 fn needs_reader(running: bool, node_exists: bool) -> bool {
@@ -737,6 +777,11 @@ impl Digitizer {
     /// Starts the reader of every node that has none running. A node that failed to open is
     /// tried again; the readers that run are left alone.
     fn revive(&mut self, shared: &Arc<Shared>) {
+        self.revive_with(shared, |body| std::thread::Builder::new().name("pen-reader".into()).spawn(body));
+    }
+
+    /// [`Digitizer::revive`] with the way a thread is made; a test stands in a refusal.
+    fn revive_with(&mut self, shared: &Arc<Shared>, spawn: impl Fn(ReadLoop) -> io::Result<JoinHandle<()>>) {
         for node in self.binding.nodes.clone() {
             let position = self.readers.iter().position(|(path, _)| *path == node);
             let running = position.is_some_and(|i| !self.readers[i].1.is_finished());
@@ -753,11 +798,17 @@ impl Digitizer {
             if let Some(i) = position {
                 let _ = self.readers.remove(i).1.join();
             }
-            let (shared, state) = (Arc::clone(shared), Arc::clone(&self.state));
+            let (theirs, state) = (Arc::clone(shared), Arc::clone(&self.state));
             let keyword = self.binding.device_keyword.clone();
             let path = node.clone();
-            let thread = std::thread::spawn(move || read_node(&shared, &state, &path, &keyword, stop));
-            self.readers.push((node, thread));
+            let body = Box::new(move || read_node(&theirs, &state, &path, &keyword, stop));
+            match spawn(body) {
+                Ok(thread) => self.readers.push((node, thread)),
+                Err(err) => {
+                    log::write_err("RAW-PEN", &format!("No thread to read {}", node.display()), &err);
+                    shared.set_node_status(&node, &self.binding.device_keyword, Some(false));
+                }
+            }
         }
     }
 
@@ -785,13 +836,44 @@ fn reconcile(current: &[&PenInputBinding], wanted: &[PenInputBinding]) -> (Vec<u
     (stop, start)
 }
 
-/// The running digitizers and the state they share; also reached by the resume watcher.
+/// The running digitizers and the state they share; also reached by the resume watcher and by
+/// the [`UsableGate`].
 struct Inner {
     shared: Arc<Shared>,
     running: Mutex<Vec<Digitizer>>,
 }
 
 impl Inner {
+    /// Opens or closes the gate. Closing releases, on the calling thread, what is pressed or held.
+    fn set_usable(&self, usable: bool) {
+        if self.shared.usable.swap(usable, Ordering::SeqCst) == usable || usable {
+            return;
+        }
+        {
+            let running = self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ids: Vec<TabletId> = running.iter().map(|digitizer| digitizer.binding.id).collect();
+            self.shared.forget_all(&ids);
+            for digitizer in running.iter() {
+                self.shared.take_mute(&digitizer.state);
+            }
+        }
+        // Last: a report that still saw the gate open is through by now.
+        self.shared.reset_range();
+    }
+
+    /// `PrepareForSleep`. Going to sleep cancels what is pending or held, so that no hold runs out
+    /// at waking before the wake-up is heard of.
+    fn sleep_changed(&self, going_to_sleep: bool) {
+        if !going_to_sleep {
+            self.resumed();
+            return;
+        }
+        let running = self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for digitizer in running.iter() {
+            self.shared.take_mute(&digitizer.state);
+        }
+    }
+
     /// The machine woke from suspend. No digitizer owns the pen or sees it any more (one that
     /// went quiet without an out-of-range report would keep both for good), a button let go while
     /// the machine slept is up (no report says so, and its key would stay down), and a reader
@@ -812,26 +894,51 @@ pub struct RawButtonReader {
     inner: Arc<Inner>,
 }
 
+/// Says, from any thread, whether the pens may be acted on. Keeps nothing of the reader alive.
+#[derive(Clone)]
+pub struct UsableGate(Weak<Inner>);
+
+impl UsableGate {
+    /// While not usable no report does anything, and closing releases what is held before this
+    /// returns. A button that is down then presses again only after it was seen up.
+    pub fn set(&self, usable: bool) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.set_usable(usable);
+        }
+    }
+}
+
 impl RawButtonReader {
     pub fn new(handlers: Handlers) -> Self {
         let inner = Arc::new(Inner {
             shared: Arc::new(Shared {
                 handlers,
                 pen: Mutex::default(),
+                usable: AtomicBool::new(true),
                 status: Mutex::new(HashMap::new()),
             }),
             running: Mutex::new(Vec::new()),
         });
         let weak = Arc::downgrade(&inner);
-        let watching = crate::resume_watch::watch(move || {
+        let watching = crate::resume_watch::watch(move |going_to_sleep| {
             if let Some(inner) = weak.upgrade() {
-                inner.resumed();
+                inner.sleep_changed(going_to_sleep);
             }
         });
         if let Err(err) = watching {
             log::write("RAW-PEN", &format!("resume from suspend is not watched ({err}); readers restart on the next device event"));
         }
         Self { inner }
+    }
+
+    /// The handle that opens and closes the gate. Usable until told otherwise.
+    pub fn gate(&self) -> UsableGate {
+        UsableGate(Arc::downgrade(&self.inner))
+    }
+
+    /// What the gate says now.
+    pub fn usable(&self) -> bool {
+        self.inner.shared.usable.load(Ordering::SeqCst)
     }
 
     /// Sets (or with `None` removes) the arbiter that decides which digitizer's
@@ -1111,6 +1218,7 @@ mod tests {
                 status_changed: Box::new(move |text| statuses.lock().unwrap().push(text)),
             },
             pen: Mutex::default(),
+            usable: AtomicBool::new(true),
             status: Mutex::new(HashMap::new()),
         }
     }
@@ -1480,6 +1588,96 @@ mod tests {
         shared.set_node_status(lower, "lower", Some(false));
         shared.prune_status(&HashSet::from([main.to_path_buf()]));
         assert!(health::active().iter().all(|(problem, _)| *problem != Problem::PenReader));
+        a_node_the_system_gives_no_thread_is_reported();
+    }
+
+    /// Part of the test above: the registry is shared.
+    fn a_node_the_system_gives_no_thread_is_reported() {
+        let shared = Arc::new(shared(Arc::default()));
+        // Any path that exists: the refused thread never opens it.
+        let node = std::env::current_exe().unwrap();
+        let mut digitizer = idle_digitizer(Arc::new(state(A)));
+        digitizer.binding.nodes = vec![node.clone()];
+        digitizer.revive_with(&shared, |_| Err(io::Error::from(io::ErrorKind::WouldBlock)));
+        assert!(digitizer.readers.is_empty());
+        assert!(health::active().contains(&(Problem::PenReader, "kw16483".to_owned())));
+        shared.set_node_status(&node, "kw16483", None);
+    }
+
+    /// A reader, its one digitizer's state and the button changes it tells.
+    type Gated = (Arc<Inner>, Arc<Mutex<DigitizerState>>, Calls<(i32, ButtonChange)>);
+
+    /// A reader with one digitizer that reports only what the test feeds, and the changes it tells.
+    fn gated() -> Gated {
+        let mut shared = shared(Arc::default());
+        let buttons = record_buttons(&mut shared);
+        let state = Arc::new(state(A));
+        let digitizer = idle_digitizer(Arc::clone(&state));
+        let inner = Inner { shared: Arc::new(shared), running: Mutex::new(vec![digitizer]) };
+        (Arc::new(inner), state, buttons)
+    }
+
+    const PRESSED_THEN_CANCELLED: [(i32, ButtonChange); 2] = [(0, ButtonChange::Down), (0, ButtonChange::Cancelled)];
+
+    #[test]
+    fn closing_the_gate_from_another_thread_cancels_what_is_held_at_once() {
+        let (inner, state, buttons) = gated();
+        feed(&inner.shared, &state, 0x22);
+        let gate = UsableGate(Arc::downgrade(&inner));
+        std::thread::spawn(move || gate.set(false)).join().unwrap();
+        assert_eq!(*buttons.lock().unwrap(), PRESSED_THEN_CANCELLED);
+        assert!(inner.shared.pen().in_range.is_empty());
+    }
+
+    #[test]
+    fn nothing_is_told_while_the_gate_is_closed() {
+        let (inner, state, buttons) = gated();
+        let inner_shared = &inner.shared;
+        inner.set_usable(false);
+        // Press, touch, lift and release.
+        for bits in [0x20, 0x22, 0x23, 0x22, 0x20] {
+            feed(inner_shared, &state, bits);
+        }
+        assert!(buttons.lock().unwrap().is_empty());
+        assert!(inner_shared.pen().in_range.is_empty());
+        assert!(inner_shared.pen().touching.is_empty());
+        inner.set_usable(true);
+        feed(inner_shared, &state, 0x22);
+        assert_eq!(*buttons.lock().unwrap(), [(0, ButtonChange::Down)]);
+    }
+
+    #[test]
+    fn a_button_that_stays_down_across_a_closed_gate_presses_only_after_a_release() {
+        // Held before the gate closed (with and without a report in between), and pressed while closed.
+        for (before, during) in [(0x22, Some(0x22)), (0x22, None), (0x20, Some(0x22))] {
+            let (inner, state, buttons) = gated();
+            feed(&inner.shared, &state, before);
+            inner.set_usable(false);
+            if let Some(bits) = during {
+                feed(&inner.shared, &state, bits);
+            }
+            inner.set_usable(true);
+            let told = buttons.lock().unwrap().len();
+            feed(&inner.shared, &state, 0x22);
+            assert_eq!(buttons.lock().unwrap().len(), told);
+            feed(&inner.shared, &state, 0x20);
+            feed(&inner.shared, &state, 0x22);
+            assert_eq!(buttons.lock().unwrap()[told..], [(0, ButtonChange::Down)]);
+        }
+    }
+
+    #[test]
+    fn going_to_sleep_cancels_what_is_held_and_waking_reads_the_button_anew() {
+        let (inner, state, buttons) = gated();
+        feed(&inner.shared, &state, 0x22);
+        inner.sleep_changed(true);
+        assert_eq!(*buttons.lock().unwrap(), PRESSED_THEN_CANCELLED);
+        // A report that is still read before the freeze starts no new hold.
+        feed(&inner.shared, &state, 0x22);
+        assert_eq!(buttons.lock().unwrap().len(), 2);
+        inner.sleep_changed(false);
+        feed(&inner.shared, &state, 0x22);
+        assert_eq!(buttons.lock().unwrap()[2..], [(0, ButtonChange::Down)]);
     }
 
     #[test]
@@ -1905,6 +2103,7 @@ mod hinge_random {
                 status_changed: Box::new(|_| {}),
             },
             pen: Mutex::default(),
+            usable: AtomicBool::new(true),
             status: Mutex::new(HashMap::new()),
         }
     }

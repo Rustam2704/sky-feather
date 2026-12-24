@@ -28,7 +28,8 @@ impl DeviceMonitor {
         // The udev socket is not `Send`, so it is created on the monitor thread;
         // the outcome of the set-up comes back over this channel.
         let (ready_tx, ready_rx) = mpsc::channel::<io::Result<()>>();
-        let thread = std::thread::spawn(move || {
+        // A refused thread is a start failure like any other, not a panic.
+        let thread = std::thread::Builder::new().name("device-monitor".into()).spawn(move || {
             let socket = match udev::MonitorBuilder::new()
                 .and_then(|builder| builder.match_subsystem("hidraw"))
                 .and_then(|builder| builder.match_subsystem("misc"))
@@ -66,7 +67,7 @@ impl DeviceMonitor {
                     on_change();
                 }
             }
-        });
+        })?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self { stop: Some(stop_writer), thread: Some(thread) }),
             Ok(Err(err)) => {

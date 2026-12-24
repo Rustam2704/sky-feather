@@ -22,6 +22,8 @@ use crate::PenLine;
 pub(super) trait Reader {
     fn set_arbiter(&self, arbiter: Option<Box<dyn DigitizerArbiter>>);
     fn configure(&self, bindings: Vec<PenInputBinding>);
+    /// Whether the pens may be read now (the session is in front and not locked).
+    fn usable(&self) -> bool;
 }
 
 impl Reader for RawButtonReader {
@@ -32,25 +34,34 @@ impl Reader for RawButtonReader {
     fn configure(&self, bindings: Vec<PenInputBinding>) {
         RawButtonReader::configure(self, bindings);
     }
+
+    fn usable(&self) -> bool {
+        RawButtonReader::usable(self)
+    }
 }
 
-/// Which digitizers are read, and whether any may be.
+/// Which digitizers are read.
 pub(super) struct PenReading {
-    /// The login session is the active one and not locked (`session_watch`): only then the pens are read.
-    usable: Cell<bool>,
+    /// What the reader's gate said at the last `configure`; the gate itself is the reader's.
+    configured_usable: Cell<bool>,
     /// The digitizer topology the reader's arbiter was last set for; `None` before the first rescan.
     topology: Cell<Option<Topology>>,
 }
 
 impl PenReading {
-    /// The session counts as usable until the watch answers.
     pub(super) fn new() -> Self {
-        Self { usable: Cell::new(true), topology: Cell::new(None) }
+        Self { configured_usable: Cell::new(true), topology: Cell::new(None) }
     }
 
-    /// Returns whether that is a change.
-    pub(super) fn set_usable(&self, usable: bool) -> bool {
-        self.usable.replace(usable) != usable
+    /// Whether the readers were last configured for a session that is `usable`.
+    pub(super) fn follows(&self, usable: bool) -> bool {
+        self.configured_usable.get() == usable
+    }
+
+    /// The readers were stopped for a session that is not usable, whatever the gate said while that
+    /// was done: an unlock that came meanwhile finds them not following, and the pens are read again.
+    pub(super) fn stopped(&self) {
+        self.configured_usable.set(false);
     }
 
     // Binds the button reader to every connected digitizer's device + report layout,
@@ -63,7 +74,9 @@ impl PenReading {
     // locked session starts none.
     pub(super) fn configure(&self, bindings: Vec<PenInputBinding>, reader: Option<&impl Reader>) {
         // None is read while the session is locked or not the active one.
-        let bindings = if self.usable.get() { bindings } else { Vec::new() };
+        let usable = reader.is_none_or(|reader| reader.usable());
+        self.configured_usable.set(usable);
+        let bindings = if usable { bindings } else { Vec::new() };
         let topology = multipen::topology(&bindings);
         pen_screen_mapper::set_policy(multipen::policy(topology));
         pen_screen_mapper::set_active_pens(bindings.iter().map(|binding| binding.id).collect());
@@ -276,15 +289,19 @@ mod tests {
 
     use super::*;
 
-    /// Records how many bindings each `configure` got.
+    /// Records how many bindings each `configure` got; the second field closes its gate.
     #[derive(Default)]
-    struct Fake(RefCell<Vec<usize>>);
+    struct Fake(RefCell<Vec<usize>>, Cell<bool>);
 
     impl Reader for Fake {
         fn set_arbiter(&self, _arbiter: Option<Box<dyn DigitizerArbiter>>) {}
 
         fn configure(&self, bindings: Vec<PenInputBinding>) {
             self.0.borrow_mut().push(bindings.len());
+        }
+
+        fn usable(&self) -> bool {
+            !self.1.get()
         }
     }
 
@@ -318,11 +335,19 @@ mod tests {
         let reading = PenReading::new();
         let reader = Fake::default();
         reading.configure(two(), Some(&reader));
-        assert!(reading.set_usable(false));
+        reader.1.set(true);
+        assert!(!reading.follows(false));
         reading.configure(two(), Some(&reader));
-        assert!(reading.set_usable(true));
+        assert!(reading.follows(false));
+        reader.1.set(false);
+        assert!(!reading.follows(true));
         reading.configure(two(), Some(&reader));
         assert_eq!(*reader.0.borrow(), [2, 0, 2]);
+        // The gate opened while the readers were being stopped for a lock: the unlock still has to read the pens.
+        reading.configure(Vec::new(), Some(&reader));
+        assert!(reading.follows(true));
+        reading.stopped();
+        assert!(!reading.follows(true));
         // The screen mapper is process-wide: leave it without pens.
         reading.configure(Vec::new(), Some(&reader));
     }
