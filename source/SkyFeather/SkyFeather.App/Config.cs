@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -27,10 +28,11 @@ public sealed class Config
     /// what gets saved.</summary>
     public static Exception? ReadError { get; private set; }
 
-    // The word in the name under which the first save keeps the file it replaces (unread,
-    // ring or bad); null when there is nothing to keep. Static like ReadError: a flag in
-    // the instance would be cloned and repeat this at every save.
-    private static string? _keepAs;
+    /// <summary>The full path under which the first save keeps the file it replaces (the
+    /// word in the name is unread, ring or bad); null when there is nothing to keep. Fixed
+    /// at the load, so that the window can name it before any save. Static like ReadError:
+    /// a flag in the instance would be cloned and repeat this at every save.</summary>
+    public static string? KeepAs { get; private set; }
 
     public string Language { get; set; } = "EN";
     public int PressurePreset { get; set; } = 3;
@@ -38,6 +40,10 @@ public sealed class Config
     public ButtonBinding UpperButton { get; set; } = new("Radial Menu", ActionKind.RadialMenu, "");
     public ButtonBinding RadialCenter { get; set; } = new("Right Click", ActionKind.RightClick, "");
     public List<RadialBinding> Radial { get; set; } = DefaultRadial();
+
+    /// <summary>Fields this version does not know (the Linux program's, a later version's),
+    /// written back as they were read.</summary>
+    [JsonExtensionData] public Dictionary<string, JsonElement>? Unknown { get; set; }
 
     [JsonIgnore] public static string ConfigPath => AppPaths.Settings;
 
@@ -60,13 +66,13 @@ public sealed class Config
             // first save keeps it under another name.
             Log.Write("CONFIG", "Settings could not be read; defaults in use", ex);
             ReadError = ex;
-            _keepAs = "unread";
+            KeepAs = KeptName("unread");
             return new Config();
         }
         try
         {
             var parsed = Parse(text);
-            if (parsed.IsRingReplaced) _keepAs = "ring";
+            if (parsed.IsRingReplaced) KeepAs = KeptName("ring");
             return parsed;
         }
         catch (Exception ex)
@@ -74,17 +80,19 @@ public sealed class Config
             // The file stays where it is until the first save: without it the next start
             // would count as a first run and switch on what the person had switched off.
             Log.Write("CONFIG", "Invalid settings; defaults in use, the file is kept at the first save", ex);
-            _keepAs = "bad";
+            KeepAs = KeptName("bad");
             return new Config();
         }
     }
+
+    private static string KeptName(string why) => $"{ConfigPath}.{why}-{DateTime.Now:yyyyMMdd-HHmmss}";
 
     /// <summary>The settings in the text of a settings file. Throws when the text is not
     /// valid.</summary>
     public static Config Parse(string text)
     {
         var node = JsonNode.Parse(text);
-        DropNulls(node);
+        DropNulls(node, typeof(Config));
         var loaded = node.Deserialize<Config>(JsonOptions) ?? new();
         if (loaded.Radial.Count != 8)
         {
@@ -97,18 +105,27 @@ public sealed class Config
     }
 
     // A property set to null is read like an absent one, which keeps its default.
+    // Only the properties of the types are followed: a field this version does not know
+    // belongs to whoever wrote it, and is written back with its nulls.
     // Null elements of an array stay: they hold a place.
-    private static void DropNulls(JsonNode? node)
+    private static void DropNulls(JsonNode? node, Type type)
     {
         if (node is JsonObject properties)
         {
-            foreach (var name in properties.Where(property => property.Value is null).Select(property => property.Key).ToList())
-                properties.Remove(name);
-            foreach (var property in properties) DropNulls(property.Value);
+            foreach (var property in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            {
+                // The holder of the unknown fields is not itself a field of the file.
+                if (property.IsDefined(typeof(JsonExtensionDataAttribute), false)) continue;
+                if (!properties.TryGetPropertyValue(property.Name, out var value)) continue;
+                var held = property.PropertyType;
+                if (held.IsGenericType && held.GetGenericTypeDefinition() == typeof(List<>)) held = held.GetGenericArguments()[0];
+                if (value is null) properties.Remove(property.Name);
+                else DropNulls(value, held);
+            }
         }
         else if (node is JsonArray elements)
         {
-            foreach (var element in elements) DropNulls(element);
+            foreach (var element in elements) DropNulls(element, type);
         }
     }
 
@@ -170,7 +187,8 @@ public sealed class Config
             file.Write(Encoding.UTF8.GetBytes(ToJson()));
             file.Flush(true);
         }
-        if (_keepAs is null)
+        var kept = KeepAs;
+        if (kept is null)
         {
             File.Move(temporary, ConfigPath, true);
             return;
@@ -181,7 +199,6 @@ public sealed class Config
         // settings.json (the next start would take that for a first run), and a failure
         // leaves it as it was. File.Replace is not used: it is not promised to be atomic,
         // and one of its failures leaves the old file renamed.
-        var kept = $"{ConfigPath}.{_keepAs}-{DateTime.Now:yyyyMMdd-HHmmss}";
         try
         {
             using (var old = new FileStream(ConfigPath, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -199,7 +216,7 @@ public sealed class Config
         }
         File.Move(temporary, ConfigPath, true);
         // Only now: after a failure the next save tries again.
-        _keepAs = null;
+        KeepAs = null;
         ReadError = null;
     }
 
@@ -234,8 +251,18 @@ public sealed class Config
 }
 
 public enum ActionKind { None, Keys, ScreenClip, RadialMenu, RightClick }
-public sealed record ButtonBinding(string Name, ActionKind Kind, string Value);
-public sealed record RadialBinding(string Position, string Name, ActionKind Kind, string Value);
+public sealed record ButtonBinding(string Name, ActionKind Kind, string Value)
+{
+    /// <summary>Fields this version does not know (the Linux program's, a later version's),
+    /// written back as they were read.</summary>
+    [JsonExtensionData] public Dictionary<string, JsonElement>? Unknown { get; init; }
+}
+public sealed record RadialBinding(string Position, string Name, ActionKind Kind, string Value)
+{
+    /// <summary>Fields this version does not know (the Linux program's, a later version's),
+    /// written back as they were read.</summary>
+    [JsonExtensionData] public Dictionary<string, JsonElement>? Unknown { get; init; }
+}
 
 // An action name this version does not know must not cost the whole file: it becomes a
 // value below None, which does nothing, and is written back as it was read.

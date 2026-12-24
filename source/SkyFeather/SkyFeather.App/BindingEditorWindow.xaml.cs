@@ -76,7 +76,7 @@ public partial class BindingEditorWindow : Window
 
     private void Browse_OnClick(object sender, RoutedEventArgs e)
     {
-        var dialog = new OpenFileDialog { Filter = "Programs (*.exe)|*.exe|All files (*.*)|*.*" };
+        var dialog = new OpenFileDialog { Filter = $"{Localization.T("Programs")} (*.exe)|*.exe|{Localization.T("AllFiles")} (*.*)|*.*" };
         if (dialog.ShowDialog(this) == true) BindingValue.Text = dialog.FileName;
     }
 

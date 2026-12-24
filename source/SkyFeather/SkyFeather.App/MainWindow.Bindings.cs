@@ -14,14 +14,17 @@ public partial class MainWindow
         var current = _config.LowerButton;
         var editor = new BindingEditorWindow(Localization.T("LowerTarget"), current.Name, current.Kind, current.Value) { Owner = this };
         if (editor.ShowDialog() != true) return;
-        PersistBindings(config => config.LowerButton = new ButtonBinding(editor.ResultName, editor.ResultKind, editor.ResultValue));
+        // `with`, not a new record: the fields of this binding that only another program knows stay.
+        PersistBindings(config => config.LowerButton = config.LowerButton with
+            { Name = editor.ResultName, Kind = editor.ResultKind, Value = editor.ResultValue });
     }
     private void UpperBinding_OnClick(object sender, RoutedEventArgs e)
     {
         var current = _config.UpperButton;
         var editor = new BindingEditorWindow(Localization.T("UpperTarget"), current.Name, current.Kind, current.Value) { Owner = this };
         if (editor.ShowDialog() != true) return;
-        PersistBindings(config => config.UpperButton = new ButtonBinding(editor.ResultName, editor.ResultKind, editor.ResultValue));
+        PersistBindings(config => config.UpperButton = config.UpperButton with
+            { Name = editor.ResultName, Kind = editor.ResultKind, Value = editor.ResultValue });
     }
     private void Save_OnClick(object sender, RoutedEventArgs e)
     {
@@ -135,13 +138,15 @@ public partial class MainWindow
         var editor = new BindingEditorWindow($"Radial Menu — {current.Position}", current.Name, current.Kind, current.Value) { Owner = this };
         if (editor.ShowDialog() != true) return;
         PersistBindings(config =>
-            config.Radial[index] = new RadialBinding(current.Position, editor.ResultName, editor.ResultKind, editor.ResultValue));
+            config.Radial[index] = config.Radial[index] with
+            { Name = editor.ResultName, Kind = editor.ResultKind, Value = editor.ResultValue });
     }
     private void EditRadialCenter()
     {
         var current = _config.RadialCenter;
         var editor = new BindingEditorWindow($"Radial Menu — {Localization.T("Center")}", current.Name, current.Kind, current.Value) { Owner = this };
         if (editor.ShowDialog() != true) return;
-        PersistBindings(config => config.RadialCenter = new ButtonBinding(editor.ResultName, editor.ResultKind, editor.ResultValue));
+        PersistBindings(config => config.RadialCenter = config.RadialCenter with
+            { Name = editor.ResultName, Kind = editor.ResultKind, Value = editor.ResultValue });
     }
 }
