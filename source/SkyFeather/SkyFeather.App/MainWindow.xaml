@@ -277,7 +277,7 @@
               FontFamily="Segoe UI Symbol" FontSize="18" ToolTip="Close" Click="CloseWindow_OnClick"/>
       </StackPanel>
     </Grid>
-    <Grid Margin="24">
+    <Grid x:Name="SettingsArea" Margin="24">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <StackPanel>
       <Grid>

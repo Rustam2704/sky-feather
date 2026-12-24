@@ -49,6 +49,10 @@ public partial class MainWindow : Window
         }
         else
         {
+            // Only the installed copy does this at its start: a build or portable folder
+            // that is started once must not take the entry over.
+            try { if (UpdateService.IsInstalledCopy) AutoStartManager.FollowThisCopy(); }
+            catch (Exception ex) { Log.Write("AUTOSTART", "Failed to update the entry at start", ex); }
             _config.AutoStartEnabled = AutoStartManager.IsEnabled();
         }
         // A start that decided nothing must not write: the file may hold more than this

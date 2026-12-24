@@ -34,6 +34,15 @@ public partial class MainWindow
                     return;
             }
 
+            // The update ends the program, and with it what is being typed into an open editor.
+            if (OwnedWindows.OfType<BindingEditorWindow>().FirstOrDefault() is { } editor)
+            {
+                MessageBox.Show(editor, string.Format(Localization.T("UpdateCloseEditor"), check.Version),
+                    Localization.T("UpdateAvailableTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
+                DeviceStatus.Text = Localization.T("UpdatePostponed");
+                return;
+            }
+
             var answer = MessageBox.Show(this,
                 string.Format(Localization.T("UpdateAvailableBody"), UpdateService.CurrentVersion, check.Version),
                 Localization.T("UpdateAvailableTitle"), MessageBoxButton.YesNo, MessageBoxImage.Question);
@@ -43,6 +52,9 @@ public partial class MainWindow
                 return;
             }
 
+            // From here on nothing can be typed that the exit would throw away; when the program ends the
+            // window is gone anyway (Shutdown is already queued ahead of input).
+            SetSettingsEnabled(false);
             var error = await UpdateService.DownloadAndStartUpdaterAsync(
                 check.Info!,
                 percent => Dispatcher.BeginInvoke(() =>
@@ -57,6 +69,15 @@ public partial class MainWindow
         {
             _updating = false;
             UpdatesButton.IsEnabled = true;
+            SetSettingsEnabled(true);
         }
+    }
+
+    // Everything that changes a setting; the title bar's window buttons stay usable.
+    private void SetSettingsEnabled(bool enabled)
+    {
+        SettingsArea.IsEnabled = enabled;
+        PenDatabaseMenuItem.IsEnabled = enabled;
+        LanguageButton.IsEnabled = enabled;
     }
 }

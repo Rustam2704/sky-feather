@@ -79,6 +79,10 @@ internal static class Localization
             "Version {1} is available; you have {0}. Install it now? The application will restart.",
             "Доступна версія {1}, у вас {0}. Встановити зараз? Застосунок перезапуститься.",
             "Доступна версия {1}, у вас {0}. Установить сейчас? Приложение перезапустится.")
+        , ["UpdateCloseEditor"] = L(
+            "Version {0} is available. Close the binding window first, then check for updates again.",
+            "Доступна версія {0}. Спершу закрийте вікно призначення, а потім знову перевірте оновлення.",
+            "Доступна версия {0}. Сначала закройте окно назначения, а потом снова проверьте обновления.")
         , ["UpdateDownloading"] = L("Downloading update:", "Завантаження оновлення:", "Загрузка обновления:")
         , ["UpdatePostponed"] = L("Update postponed", "Оновлення відкладено", "Обновление отложено")
         , ["UpdateFailed"] = L("Update failed: ", "Оновлення не вдалося: ", "Обновление не удалось: ")
