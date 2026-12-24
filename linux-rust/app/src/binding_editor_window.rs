@@ -239,7 +239,9 @@ fn browse_on_click(window: &BindingEditorWindow) {
         let file = dialog.pick_file().await;
         let Some(window) = weak.upgrade() else { return };
         window.set_browse_button_enabled(true);
-        if let Some(file) = file {
+        // The path belongs to the program action: with another one chosen meanwhile the field holds
+        // something else.
+        if let Some(file) = file.filter(|_| window.get_browse_button_visible()) {
             // The field's own change callback judges the new value.
             window.set_binding_value_text(file.path().to_string_lossy().as_ref().into());
             window.invoke_value_edited();
