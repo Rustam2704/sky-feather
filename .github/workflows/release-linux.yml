@@ -4,11 +4,12 @@
 # with Velopack (RELEASES, releases.win.json, *.nupkg, SkyFeather-win-Setup.exe) and uploads it into the same draft.
 # The owner's machine then checks and signs the Linux archives and publishes the release
 # (`cd linux-rust && cargo run -p xtask -- publish --version <V> --key <file>`). The signing key is never on GitHub.
-# What the signature then says: these are the bytes GitHub's runners built from that commit and the owner's machine
-# tried before signing. It does not say more: whoever controls a runner, or a crate the build compiles, controls
-# those bytes — as they would in a build made anywhere else.
+# What the signature then says: these are the bytes GitHub's runners built from that commit. The owner's machine does
+# not try them first: that command starts nothing from the archives, it compares their size and SHA-256 with what
+# `dist` wrote. It does not say more: whoever controls a runner, or a crate the build compiles, controls those bytes —
+# as they would in a build made anywhere else.
 #
-# Run it by hand (Actions → release-linux → Run workflow) on the commit whose linux-rust/Cargo.toml and
+# Run it by hand (Actions → release-linux → Run workflow) on the commit whose linux-rust/Cargo.toml, Cargo.lock and
 # SkyFeather.App.csproj carry the version to release, or push a branch named release/<anything>.
 name: release-linux
 
@@ -45,6 +46,16 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      # Here, because `draft` waits for this job: a draft made from a commit with one version forgotten would refuse the
+      # corrected commit.
+      - name: Windows and Linux versions must agree
+        run: |
+          win=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' "$GITHUB_WORKSPACE/source/SkyFeather/SkyFeather.App/SkyFeather.App.csproj")
+          lin=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [ -z "$win" ] || [ "$win" != "$lin" ]; then
+            echo "SkyFeather.App.csproj has the version '$win', linux-rust/Cargo.toml has '$lin': they must be the same" >&2
+            exit 1
+          fi
       - name: System packages
         working-directory: /
         # dbus: crates/input/tests/session_watch.rs runs the session watch on a private dbus-daemon.
@@ -137,8 +148,9 @@ jobs:
                 "$GITHUB_WORKSPACE"/out/*
               ;;
             true)
-              # A re-run adds what the draft still lacks (a platform that failed the first time). It never replaces an
-              # asset, and never adds one built from another commit than the draft's.
+              # A re-run adds what the draft still lacks (a platform that failed the first time; `windows-upload` does
+              # the same for the Windows half). It never replaces an asset, and never adds one built from another commit
+              # than the draft's.
               target=$(gh api --paginate "$releases" --jq "$this | .target_commitish")
               if [ "$target" != "$GITHUB_SHA" ]; then
                 echo "the draft v$version is of commit $target, this run is of $GITHUB_SHA: delete the draft or run on its commit" >&2
@@ -180,13 +192,11 @@ jobs:
           dotnet-version: 8.0.x
       - name: Velopack tool
         run: dotnet tool install -g vpk --version 1.2.0
-      - name: Windows and Linux versions must agree
+      - name: The version to pack (`test` has compared it with the Linux one)
         run: |
-          win=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' SkyFeather.App.csproj)
-          lin=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$GITHUB_WORKSPACE/linux-rust/Cargo.toml")
-          test -n "$win"
-          test "$win" = "$lin"
-          echo "VERSION=$win" >> "$GITHUB_ENV"
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' SkyFeather.App.csproj)
+          test -n "$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Publish the app (self-contained, win-x64)
         run: dotnet publish SkyFeather.App.csproj -c Release -r win-x64 --self-contained -o publish
       - name: Previous release (for the delta)
@@ -206,9 +216,11 @@ jobs:
 
   # Into the draft that `draft` made (after it, so two jobs never create the release at once). This job holds the write
   # token and builds nothing: it reads the version from the checkout, takes the packed files and uploads them. No
-  # --publish: the draft stays a draft until the owner publishes it. If it fails after a partial upload, delete the stray
-  # Windows assets from the draft before re-running: vpk refuses an existing asset name and a draft that already holds
-  # releases.win.json.
+  # --publish: the draft stays a draft until the owner publishes it. vpk uploads releases.win.json after the packages and
+  # Setup.exe (after it only RELEASES, for Squirrel, which our program does not read), so a draft that has it has the
+  # whole Windows half, and a re-run (for a Linux platform that failed) has nothing to do here. Only an upload that
+  # broke off before releases.win.json needs a hand: GitHub refuses a second file of the same name, so delete the
+  # Windows files of that upload from the draft, then re-run.
   windows-upload:
     needs: windows
     if: ${{ !cancelled() && needs.windows.result == 'success' }}
@@ -238,4 +250,12 @@ jobs:
         run: |
           version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' SkyFeather.App.csproj)
           test -n "$version"
+          # One listing that fails loudly, as in `draft`. A file whose upload broke off is listed too, in another state.
+          this=".[] | select(.tag_name == \"v$version\")"
+          have=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq "$this | .assets[] | select(.state == \"uploaded\") | .name")
+          # This runner is Windows: a carriage return at the end of a line must not hide the name.
+          if tr -d '\r' <<< "$have" | grep -qxF releases.win.json; then
+            echo "the draft v$version already holds the Windows half: nothing to upload"
+            exit 0
+          fi
           vpk upload github --repoUrl "https://github.com/$GITHUB_REPOSITORY" --token "$GH_TOKEN" -o Releases --merge --tag "v$version" --releaseName "Sky Feather $version"
