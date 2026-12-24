@@ -18,10 +18,19 @@ public sealed class Config
     /// is to be written again.</summary>
     [JsonIgnore] public bool IsMigrated { get; private set; }
 
+    /// <summary>True when the file's ring had not 8 sectors and the default one is in
+    /// use.</summary>
+    [JsonIgnore] public bool IsRingReplaced { get; private set; }
+
     /// <summary>Why the settings file could not be read, until a save has put it aside.
     /// Static on purpose: it is a fact about the one file on the disk, and a clone is
     /// what gets saved.</summary>
     public static Exception? ReadError { get; private set; }
+
+    // The word in the name under which the first save keeps the file it would replace;
+    // null when there is nothing to keep. Static like ReadError: a flag in the instance
+    // would be cloned and repeat this at every save.
+    private static string? _keepAs;
 
     public string Language { get; set; } = "EN";
     public int PressurePreset { get; set; } = 3;
@@ -51,11 +60,14 @@ public sealed class Config
             // first save moves it aside instead of replacing it.
             Log.Write("CONFIG", "Settings could not be read; defaults in use", ex);
             ReadError = ex;
+            _keepAs = "unread";
             return new Config();
         }
         try
         {
-            return Parse(text);
+            var parsed = Parse(text);
+            if (parsed.IsRingReplaced) _keepAs = "ring";
+            return parsed;
         }
         catch (Exception ex)
         {
@@ -81,7 +93,11 @@ public sealed class Config
         var node = JsonNode.Parse(text);
         DropNulls(node);
         var loaded = node.Deserialize<Config>(JsonOptions) ?? new();
-        if (loaded.Radial.Count != 8) loaded.Radial = DefaultRadial();
+        if (loaded.Radial.Count != 8)
+        {
+            loaded.Radial = DefaultRadial();
+            loaded.IsRingReplaced = true;
+        }
         loaded.FillMissing();
         loaded.DropLeftOverKeys();
         return loaded;
@@ -161,17 +177,20 @@ public sealed class Config
             file.Write(Encoding.UTF8.GetBytes(ToJson()));
             file.Flush(true);
         }
-        if (ReadError is not null)
+        if (_keepAs is not null)
         {
-            // The file that could not be read is kept under another name. No File.Exists
-            // first, for the same reason as in Load.
+            // A file that could not be read, or whose ring was not taken over, is kept
+            // under another name. No File.Exists first, for the same reason as in Load.
             try
             {
-                File.Move(ConfigPath, $"{ConfigPath}.unread-{DateTime.Now:yyyyMMdd-HHmmss}");
+                var kept = $"{ConfigPath}.{_keepAs}-{DateTime.Now:yyyyMMdd-HHmmss}";
+                File.Move(ConfigPath, kept);
+                Log.Write("CONFIG", $"Previous settings kept as {Path.GetFileName(kept)}");
             }
             catch (FileNotFoundException)
             {
             }
+            _keepAs = null;
             ReadError = null;
         }
         File.Move(temporary, ConfigPath, true);
