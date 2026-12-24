@@ -21,6 +21,9 @@ use zbus::zvariant::Value;
 
 static DEVICE: Mutex<Option<VirtualInput>> = Mutex::new(None);
 
+/// One program's start at a time, from its socket pair to the closing of our ends: see [`spawn_held`].
+static STARTS: Mutex<()> = Mutex::new(());
+
 /// The steps of each of the device's two axes. The compositor spreads them over the whole
 /// desktop, so one step is a small part of a pixel.
 const AXIS_STEPS: i32 = 1 << 16;
@@ -359,7 +362,24 @@ fn run_program(mut command: Command, what: &str, failed: impl FnOnce(io::Error),
 ///
 /// The child is held before it runs the program until the scope is asked for. `spawn` does not
 /// return before the child runs the program, so another thread does the asking.
-fn spawn_in_scope(mut command: Command, what: &str) -> io::Result<Child> {
+fn spawn_in_scope(command: Command, what: &str) -> io::Result<Child> { spawn_held(command, what, join_scope) }
+
+/// [`spawn_in_scope`] with the asking for the scope given by the caller.
+///
+/// The whole start is one exclusive step. Two held children made at once would each hold a copy of
+/// our end of the other's pair (close-on-exec does nothing before an exec): had we died then,
+/// neither would see an end of file, and both would hang for ever with our lock file and
+/// `/dev/uinput` open. No `PR_SET_PDEATHSIG` instead: it follows the forking thread, which may end
+/// first. The price: a program started in the same instant waits for this one's release, at most
+/// connecting to the bus and the 5 s limit of the call. A running program does not hold the lock.
+fn spawn_held(
+    command: Command,
+    what: &str,
+    join: impl FnOnce(u32, &str, &str) -> Result<(), String> + Send,
+) -> io::Result<Child> {
+    // Taken first and declared before the pair and the command, so dropped after both.
+    let _start = STARTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut command = command;
     let program = Path::new(command.get_program()).file_name().unwrap_or_default().to_string_lossy().into_owned();
     let unscoped = |err: &io::Error| log::write_err("ACTION", &format!("\"{what}\" runs in Sky Feather's own unit"), err);
     let (ours, childs) = match UnixStream::pair() {
@@ -372,7 +392,7 @@ fn spawn_in_scope(mut command: Command, what: &str) -> io::Result<Child> {
     std::thread::scope(|scope| {
         let helper = std::thread::Builder::new()
             .name("SkyFeather.Scope".into())
-            .spawn_scoped(scope, || release_after_scope(&ours, &program, what));
+            .spawn_scoped(scope, || release_after_scope(&ours, &program, what, join));
         // Without the helper nothing would release the child: it is not held then.
         match &helper {
             Ok(_) => hold_until_released(&mut command, &ours, childs),
@@ -421,20 +441,26 @@ fn wait_for_release(childs: RawFd, ours: RawFd) {
 }
 
 /// The helper's work: takes the held child's pid, has it moved, lets it go.
-fn release_after_scope(mut ours: &UnixStream, program: &str, what: &str) {
+fn release_after_scope(
+    mut ours: &UnixStream,
+    program: &str,
+    what: &str,
+    join: impl FnOnce(u32, &str, &str) -> Result<(), String>,
+) {
     let mut pid = [0; 4];
     if ours.read_exact(&mut pid).is_err() {
         return; // No child: the fork failed.
     }
     let _release = Release(ours);
-    if let Err(err) = join_scope(u32::from_ne_bytes(pid), program, what) {
+    if let Err(err) = join(u32::from_ne_bytes(pid), program, what) {
         log::write("ACTION", &format!("\"{what}\" runs in Sky Feather's own unit: {err}"));
     }
 }
 
 /// Releases the held child when dropped, so also if the helper panics. By a written byte, not by
-/// closing: a child forked for another program at the same moment holds copies of our ends until
-/// its own exec, so two starts at once could wait for each other for ever.
+/// closing: no other held child can have a copy of our end ([`STARTS`]), but a fork made elsewhere
+/// in this process (a command run by another part of it) has one until its exec, and the end of
+/// file would wait for that.
 struct Release<'a>(&'a UnixStream);
 
 impl Drop for Release<'_> {
@@ -778,6 +804,29 @@ mod tests {
     }
 
     #[test]
+    fn programs_started_at_once_are_held_one_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (inside, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let together = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    together.wait();
+                    let mut child = spawn_held(Command::new("true"), "true", |_, _, _| {
+                        most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert!(child.wait().unwrap().success());
+                });
+            }
+        });
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     #[ignore = "needs a systemd user manager"]
     fn a_started_program_is_in_a_scope_of_its_own() {
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -802,5 +851,306 @@ mod tests {
         assert!(!presses_mouse_button(ActionKind::Keys, "CTRL+Z"));
         assert!(!presses_mouse_button(ActionKind::ScreenClip, "RMB"));
         assert!(!presses_mouse_button(ActionKind::None, "RMB"));
+    }
+}
+
+#[cfg(test)]
+mod chord_random {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize { (self.next() % n as u64) as usize }
+    }
+
+    /// An independent table: upper-case token -> kernel code (numbers of input-event-codes.h).
+    fn model_table() -> HashMap<String, u16> {
+        let mut table = HashMap::new();
+        let letters = [30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44];
+        for (i, code) in letters.iter().enumerate() {
+            table.insert(char::from(b'A' + i as u8).to_string(), *code);
+        }
+        for (d, code) in [11, 2, 3, 4, 5, 6, 7, 8, 9, 10].iter().enumerate() {
+            table.insert(d.to_string(), *code);
+        }
+        for (d, code) in [82, 79, 80, 81, 75, 76, 77, 71, 72, 73].iter().enumerate() {
+            table.insert(format!("NUM{d}"), *code);
+        }
+        let function = [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194];
+        for (i, code) in function.iter().enumerate() {
+            table.insert(format!("F{}", i + 1), *code);
+        }
+        for (name, code) in [
+            ("-", 12), ("=", 13), (";", 39), ("'", 40), ("[", 26), ("]", 27), ("\\", 43), (",", 51), (".", 52), ("/", 53), ("`", 41),
+            ("CTRL", 29), ("SHIFT", 42), ("ALT", 56), ("WIN", 125), ("WINDOWS", 125), ("ESC", 1), ("TAB", 15), ("ENTER", 28),
+            ("RETURN", 28), ("SPACE", 57), ("DELETE", 111), ("BACKSPACE", 14), ("INSERT", 110), ("HOME", 102), ("END", 107),
+            ("PAGEUP", 104), ("PAGEDOWN", 109), ("LEFT", 105), ("UP", 103), ("RIGHT", 106), ("DOWN", 108), ("OEM_PLUS", 13),
+            ("PLUS", 13), ("OEM_MINUS", 12), ("OEM_COMMA", 51), ("OEM_PERIOD", 52), ("NUM_ADD", 78), ("NUM_SUBTRACT", 74),
+            ("NUM_MULTIPLY", 55), ("NUM_DIVIDE", 98), ("PRINT", 99), ("LMB", 272), ("RMB", 273), ("MMB", 274),
+        ] {
+            table.insert(name.to_string(), code);
+        }
+        table
+    }
+
+    fn model_token(table: &HashMap<String, u16>, token: &str) -> Option<u16> {
+        let upper = token.trim().to_uppercase();
+        // F05 is F5: any run of digits after F whose value is 1..=24.
+        if let Some(rest) = upper.strip_prefix('F') {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                let n = rest.trim_start_matches('0');
+                return table.get(&format!("F{n}")).copied().filter(|_| !n.is_empty());
+            }
+        }
+        table.get(&upper).copied()
+    }
+
+    fn model_chord(table: &HashMap<String, u16>, chord: &str) -> Option<Vec<u16>> {
+        if chord.trim().is_empty() {
+            return Some(Vec::new());
+        }
+        chord.split('+').map(|token| model_token(table, token)).collect()
+    }
+
+    fn check_chord(table: &HashMap<String, u16>, declared: &BTreeSet<u16>, chord: &str, what: &str) {
+        let got: Vec<u16> = parse_chord_quiet(chord).iter().map(|k| k.code()).collect();
+        let want = model_chord(table, chord).unwrap_or_default();
+        let short: String = chord.chars().take(200).collect();
+        assert_eq!(got, want, "{what} chord {short:?}");
+        assert_eq!(chord_is_valid(chord), !got.is_empty(), "{what} valid {short:?}");
+        assert!(got.iter().all(|code| declared.contains(code)), "{what} undeclared {short:?}");
+    }
+
+    /// `parse_chord` without its log line.
+    fn parse_chord_quiet(chord: &str) -> Vec<KeyCode> { try_parse_chord(chord).unwrap_or_default() }
+
+    #[test]
+    fn random_chords_parse_as_the_model_says() {
+        let table = model_table();
+        let declared: BTreeSet<u16> = chord_keys().map(|k| k.code()).collect();
+        let good: Vec<String> = {
+            let mut v: Vec<String> = table.keys().cloned().collect();
+            v.sort();
+            v
+        };
+        let odd = [
+            "", " ", "Hyper", "F+5", "F05", "F 5", "F-1", "F0", "F25", "F99999999999", "NUM10", "NUM", "NUM 1", "F", "ı", "ſ",
+            "ß", "ﬁ", "\u{212A}", "ſpace", "rıght", "wın", "ＣＴＲＬ", "Ctrl\u{200B}", "\u{3000}ctrl\u{a0}", "F①", "F٥", "é", "CONTROL",
+            "META", "SUPER", "DEL", "PGUP", "OEM_1", "A B", "AA", "\0", "#", "*",
+        ];
+        for seed in 1..=20_000u64 {
+            let mut rng = Rng(seed * 0x9E37_79B9 + 1);
+            let parts = 1 + rng.below(6);
+            let mut chord = String::new();
+            for i in 0..parts {
+                if i > 0 {
+                    chord.push('+');
+                }
+                let token = if rng.below(10) < 8 { good[rng.below(good.len())].clone() } else { odd[rng.below(odd.len())].to_string() };
+                for _ in 0..rng.below(3).saturating_sub(1) {
+                    chord.push(' ');
+                }
+                chord.extend(token.chars().map(|c| if rng.below(2) == 0 { c.to_ascii_lowercase() } else { c }));
+                for _ in 0..rng.below(3).saturating_sub(1) {
+                    chord.push('\t');
+                }
+            }
+            match rng.below(20) {
+                0 => chord.insert(0, '+'),
+                1 => chord.push('+'),
+                _ => {}
+            }
+            check_chord(&table, &declared, &chord, &format!("seed {seed}"));
+        }
+        for token in odd {
+            check_chord(&table, &declared, token, "odd");
+            check_chord(&table, &declared, &format!("Ctrl+{token}"), "odd");
+        }
+        for token in &good {
+            check_chord(&table, &declared, token, "good");
+        }
+        let long = vec!["ctrl"; 100_000].join("+");
+        assert_eq!(parse_chord_quiet(&long).len(), 100_000);
+        assert!(parse_chord_quiet(&format!("{long}+nope")).is_empty());
+        assert!(parse_chord_quiet(&"+".repeat(100_000)).is_empty());
+        assert!(parse_chord_quiet(&"x".repeat(1_000_000)).is_empty());
+    }
+
+    /// A copy of the editor's table: every token `key_token` and `modifier_tokens` can give, as
+    /// app/src/binding_editor_window.rs has them.
+    #[test]
+    fn every_captured_token_is_accepted() {
+        let mut tokens: Vec<String> = [
+            "CTRL", "SHIFT", "ALT", "WIN", "ESC", "BACKSPACE", "ENTER", "SPACE", "TAB", "PAGEUP", "PAGEDOWN", "DELETE", "INSERT",
+            "HOME", "END", "LEFT", "UP", "RIGHT", "DOWN", "OEM_PLUS", "OEM_MINUS", "OEM_COMMA", "OEM_PERIOD", ";", "'", "[", "]",
+            "\\", "/", "`", "NUM_ADD", "NUM_SUBTRACT", "NUM_MULTIPLY", "NUM_DIVIDE", "PRINT",
+        ]
+        .map(String::from)
+        .to_vec();
+        tokens.extend((b'A'..=b'Z').map(|c| char::from(c).to_string()));
+        tokens.extend((0..10).map(|d| d.to_string()));
+        tokens.extend((0..10).map(|d| format!("NUM{d}")));
+        tokens.extend((1..=24).map(|d| format!("F{d}")));
+        for token in tokens {
+            assert!(chord_is_valid(&token), "{token}");
+            assert!(chord_is_valid(&format!("CTRL+SHIFT+ALT+WIN+{token}")), "{token}");
+        }
+    }
+
+    /// The kernel's key table; counts the events it would drop.
+    #[derive(Default)]
+    struct Kernel {
+        down: BTreeSet<u16>,
+        dropped: usize,
+    }
+    impl Kernel {
+        fn apply(&mut self, events: &[InputEvent]) {
+            for event in events {
+                let changed = if event.value() == 1 { self.down.insert(event.code()) } else { self.down.remove(&event.code()) };
+                if !changed {
+                    self.dropped += 1;
+                }
+            }
+        }
+    }
+
+    const POOL: [KeyCode; 6] = [
+        KeyCode::KEY_LEFTCTRL,
+        KeyCode::KEY_LEFTALT,
+        KeyCode::KEY_LEFTSHIFT,
+        KeyCode::KEY_Z,
+        KeyCode::KEY_SPACE,
+        KeyCode::BTN_RIGHT,
+    ];
+
+    fn random_keys(rng: &mut Rng) -> Vec<KeyCode> { (0..1 + rng.below(4)).map(|_| POOL[rng.below(POOL.len())]).collect() }
+
+    fn union(held: &[Option<Vec<KeyCode>>; 2]) -> BTreeSet<u16> { held.iter().flatten().flatten().map(|k| k.code()).collect() }
+
+    #[test]
+    fn overlapping_holds_and_taps_leave_exactly_the_held_keys_down() {
+        for seed in 1..=20_000u64 {
+            let mut rng = Rng(seed * 0x9E37_79B9 + 7);
+            let mut down = KeysDown::default();
+            let mut kernel = Kernel::default();
+            let mut held: [Option<Vec<KeyCode>>; 2] = [None, None];
+            let mut trace = Vec::new();
+            for _ in 0..5 + rng.below(36) {
+                let slot = rng.below(2);
+                match rng.below(3) {
+                    // hold_chord, also over a hold that was not dropped: new pressed, then old dropped.
+                    0 => {
+                        let keys = random_keys(&mut rng);
+                        trace.push(format!("hold{slot} {keys:?}"));
+                        kernel.apply(&down.press(&keys));
+                        if let Some(old) = held[slot].replace(keys) {
+                            kernel.apply(&down.release(&old));
+                        }
+                    }
+                    1 => {
+                        trace.push(format!("drop{slot}"));
+                        if let Some(old) = held[slot].take() {
+                            kernel.apply(&down.release(&old));
+                        }
+                    }
+                    _ => {
+                        let keys = random_keys(&mut rng);
+                        trace.push(format!("tap {keys:?}"));
+                        let before = union(&held);
+                        let pressed: Vec<u16> = down.press(&keys).iter().map(|e| e.code()).collect();
+                        let mut want = Vec::new();
+                        for k in &keys {
+                            if !before.contains(&k.code()) && !want.contains(&k.code()) {
+                                want.push(k.code());
+                            }
+                        }
+                        assert_eq!(pressed, want, "seed {seed} {trace:?}");
+                        kernel.apply(&want.iter().map(|&c| key_event(KeyCode::new(c), true)).collect::<Vec<_>>());
+                        let released = down.release(&keys);
+                        let distinct = keys.iter().collect::<std::collections::HashSet<_>>().len() == keys.len();
+                        if distinct {
+                            let got: Vec<u16> = released.iter().map(|e| e.code()).collect();
+                            want.reverse();
+                            assert_eq!(got, want, "seed {seed} {trace:?}");
+                        }
+                        kernel.apply(&released);
+                    }
+                }
+                assert_eq!(kernel.down, union(&held), "seed {seed} {trace:?}");
+                assert_eq!(kernel.dropped, 0, "seed {seed} {trace:?}");
+            }
+            let first = rng.below(2);
+            for slot in [first, 1 - first] {
+                if let Some(old) = held[slot].take() {
+                    kernel.apply(&down.release(&old));
+                }
+            }
+            assert!(kernel.down.is_empty() && down.0.is_empty() && kernel.dropped == 0, "seed {seed} {trace:?}");
+        }
+    }
+
+    /// A failed `emit` drops a batch: the counts stay right, and the next use of a key heals it.
+    #[test]
+    fn a_lost_batch_is_healed_by_the_next_use_of_the_key() {
+        for seed in 1..=20_000u64 {
+            let mut rng = Rng(seed * 0x9E37_79B9 + 13);
+            let mut down = KeysDown::default();
+            let mut kernel = Kernel::default();
+            let mut held: [Option<Vec<KeyCode>>; 2] = [None, None];
+            for _ in 0..5 + rng.below(20) {
+                let slot = rng.below(2);
+                let events = match held[slot].take() {
+                    Some(old) => down.release(&old),
+                    None => {
+                        let keys = random_keys(&mut rng);
+                        let events = down.press(&keys);
+                        held[slot] = Some(keys);
+                        events
+                    }
+                };
+                if rng.below(4) != 0 {
+                    kernel.apply(&events);
+                }
+            }
+            for old in held.iter_mut().filter_map(Option::take) {
+                kernel.apply(&down.release(&old));
+            }
+            assert!(down.0.is_empty(), "seed {seed}");
+            kernel.apply(&down.press(&POOL));
+            kernel.apply(&down.release(&POOL));
+            assert!(kernel.down.is_empty(), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn axis_values_are_in_range_new_and_next_to_the_place() {
+        let mut rng = Rng(99);
+        for case in 0..200_000 {
+            let mut fraction = || match rng.below(6) {
+                0 => 0.0,
+                1 => 1.0,
+                _ => (rng.next() >> 11) as f64 / (1u64 << 53) as f64,
+            };
+            let place = (fraction(), fraction());
+            let wanted = |f: f64| ((f * f64::from(AXIS_STEPS)) as i32).min(AXIS_STEPS - 1);
+            let wanted = (wanted(place.0), wanted(place.1));
+            let now = match rng.below(3) {
+                0 => wanted,
+                1 => (wanted.0 ^ 1, wanted.1),
+                _ => (rng.below(AXIS_STEPS as usize) as i32, rng.below(AXIS_STEPS as usize) as i32),
+            };
+            let got = axis_values(place, now);
+            let what = format!("seed 99 case {case} {place:?} {now:?} -> {got:?}");
+            assert!((0..AXIS_STEPS).contains(&got.0) && (0..AXIS_STEPS).contains(&got.1), "{what}");
+            assert_ne!(got, now, "{what}");
+            assert!((got.0 - wanted.0).abs() <= 1 && got.1 == wanted.1, "{what}");
+        }
     }
 }
