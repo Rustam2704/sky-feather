@@ -19,6 +19,7 @@ use zbus::zvariant::Value;
 use zbus::MatchRule;
 
 use crate::app_service::{BUS_NAME, OBJECT_PATH};
+use crate::trial;
 use crate::udev_rules;
 use crate::update_service::POST_UPDATE_ARGUMENT;
 
@@ -343,6 +344,11 @@ pub fn install(dirs: &Dirs, dir: &Path, manager: Option<&mut dyn Manager>, tell:
     tell(Event::Placed { label: placed.label.clone(), fresh: placed.fresh });
     let current = command::make_current(dirs, &lock, &placed.id).map_err(|error| error.to_string())?;
     tell(Event::Current { label: placed.label, changed: current.changed });
+    if current.changed {
+        if let Err(error) = trial::begin(dirs, &placed.id) {
+            tell(Event::Note(format!("the new build could not be put on trial: {error}")));
+        }
+    }
     for step in &current.steps {
         tell(Event::File { path: step.path.clone(), changed: step.changed });
     }
@@ -403,6 +409,12 @@ pub fn go_to(dirs: &Dirs, id: &str, manager: &mut dyn Manager, note_ok: &str, te
             return Err(if running { bring_back(dirs, manager, tell, &why) } else { why });
         }
     };
+    // Before anything starts it: from here the build has to prove itself, whoever starts it and whatever becomes of us.
+    if was.as_deref() != Some(id) {
+        if let Err(error) = trial::begin(dirs, id) {
+            tell(Event::Note(format!("the new build could not be put on trial: {error}")));
+        }
+    }
     let new_label = label(dirs, id);
     tell(Event::Current { label: new_label.clone(), changed: current.changed });
     for step in &current.steps {
@@ -425,6 +437,9 @@ pub fn go_to(dirs: &Dirs, id: &str, manager: &mut dyn Manager, note_ok: &str, te
             // A step that fails here does not keep the previous build from being started.
             let restored = (|| -> Result<(), String> {
                 layout::undo_switch(dirs, &lock, id).map_err(|error| error.to_string())?;
+                if let Err(error) = trial::end(dirs) {
+                    sky_feather_base::log::write("UPDATE", &format!("The trial record could not be removed: {error}"));
+                }
                 // Another copy held the name: the new build never got to run, so it has not failed.
                 if running_instead.is_none() {
                     layout::mark_failed(dirs, &lock, id).map_err(|error| error.to_string())?;
@@ -693,8 +708,9 @@ pub fn main(args: &[String]) -> Option<i32> {
     }
 }
 
+/// Temporary installs and a manager that only records, for the tests of everything that switches builds.
 #[cfg(test)]
-mod tests {
+pub(crate) mod stand {
     use super::*;
     use std::collections::VecDeque;
     use std::fs;
@@ -702,18 +718,89 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    struct Temp(PathBuf);
+    pub(crate) struct Temp(PathBuf);
     impl Temp {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let serial = NEXT.fetch_add(1, Ordering::Relaxed);
             let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
             let path = std::env::temp_dir().join(format!("sky-feather-{name}-{}-{nanos}-{serial}", std::process::id()));
             fs::create_dir(&path).unwrap();
             Self(path)
         }
-        fn path(&self) -> &Path { &self.0 }
+        pub(crate) fn path(&self) -> &Path { &self.0 }
     }
     impl Drop for Temp { fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); } }
+
+    #[derive(Default)]
+    pub(crate) struct Fake {
+        pub(crate) calls: Vec<String>,
+        pub(crate) running: bool,
+        pub(crate) running_error: Option<String>,
+        pub(crate) stops: VecDeque<Result<(), String>>,
+        pub(crate) starts: VecDeque<Result<(), String>>,
+        /// A failed start leaves its copy running (its unit could not be stopped).
+        pub(crate) failed_start_stays: bool,
+        /// A failed start finds this other copy holding the bus name.
+        pub(crate) foreign_owner: Option<PathBuf>,
+        pub(crate) notes: Vec<String>,
+        /// Replaced by a directory when the first start is made: the next `make_true` of the engine then fails.
+        pub(crate) sabotage_on_first_start: Option<PathBuf>,
+    }
+    impl Manager for Fake {
+        fn is_running(&mut self) -> Result<bool, String> {
+            self.calls.push("is_running".into());
+            self.running_error.clone().map_or(Ok(self.running), Err)
+        }
+        fn stop(&mut self) -> Result<(), String> { self.calls.push("stop".into()); self.stops.pop_front().unwrap_or(Ok(())) }
+        fn start(&mut self, note: &str) -> Result<(), StartError> {
+            self.calls.push("start".into());
+            self.notes.push(note.into());
+            if let Some(path) = self.sabotage_on_first_start.take() {
+                fs::remove_file(&path).unwrap();
+                fs::create_dir(&path).unwrap();
+            }
+            self.starts.pop_front().unwrap_or(Ok(())).map_err(|why| StartError {
+                why,
+                left_running: self.failed_start_stays,
+                running_instead: self.foreign_owner.clone(),
+            })
+        }
+    }
+
+    pub(crate) fn sealed(parent: &Path, name: &str, version: &str) -> Package { sealed_with_icons(parent, name, version, &["48x48"]) }
+    pub(crate) fn sealed_with_icons(parent: &Path, name: &str, version: &str, sizes: &[&str]) -> Package {
+        let dir = parent.join(name);
+        fs::create_dir_all(dir.join("share/applications")).unwrap();
+        for size in sizes {
+            let apps = dir.join(format!("share/icons/hicolor/{size}/apps"));
+            fs::create_dir_all(&apps).unwrap();
+            fs::write(apps.join("sky-feather.png"), b"icon").unwrap();
+        }
+        fs::write(dir.join("sky-feather"), name).unwrap();
+        fs::set_permissions(dir.join("sky-feather"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("share/applications/sky-feather.desktop"), "[Desktop Entry]\nName=Sky Feather\n").unwrap();
+        Package::seal(&APP, &dir, &Build { version: version.into(), release: true, commit: None, commit_time: None, dirty: false }).unwrap()
+    }
+    pub(crate) fn add(dirs: &Dirs, package: &Package) {
+        let lock = Lock::take(dirs).unwrap();
+        let _placed = command::place(dirs, &lock, &package.dir).unwrap();
+    }
+    pub(crate) fn setup(temp: &Temp) -> (Dirs, Package, Package) {
+        let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
+        let old = sealed(temp.path(), "old", "1.0");
+        let new = sealed(temp.path(), "new", "2.0");
+        install(&dirs, &old.dir, None, &mut |_| {}).unwrap();
+        add(&dirs, &new);
+        (dirs, old, new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::stand::*;
+    use std::collections::VecDeque;
+    use std::fs;
 
     fn answer(words: &[&str]) -> Option<i32> {
         main(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>())
@@ -749,69 +836,6 @@ mod tests {
         for word in ["--version", "platform", "package", "install", "update", udev_rules::SUBCOMMAND] {
             assert!(USAGE.split_whitespace().any(|part| part == word), "{word}");
         }
-    }
-
-    #[derive(Default)]
-    struct Fake {
-        calls: Vec<String>,
-        running: bool,
-        running_error: Option<String>,
-        stops: VecDeque<Result<(), String>>,
-        starts: VecDeque<Result<(), String>>,
-        /// A failed start leaves its copy running (its unit could not be stopped).
-        failed_start_stays: bool,
-        /// A failed start finds this other copy holding the bus name.
-        foreign_owner: Option<PathBuf>,
-        notes: Vec<String>,
-        /// Replaced by a directory when the first start is made: the next `make_true` of the engine then fails.
-        sabotage_on_first_start: Option<PathBuf>,
-    }
-    impl Manager for Fake {
-        fn is_running(&mut self) -> Result<bool, String> {
-            self.calls.push("is_running".into());
-            self.running_error.clone().map_or(Ok(self.running), Err)
-        }
-        fn stop(&mut self) -> Result<(), String> { self.calls.push("stop".into()); self.stops.pop_front().unwrap_or(Ok(())) }
-        fn start(&mut self, note: &str) -> Result<(), StartError> {
-            self.calls.push("start".into());
-            self.notes.push(note.into());
-            if let Some(path) = self.sabotage_on_first_start.take() {
-                fs::remove_file(&path).unwrap();
-                fs::create_dir(&path).unwrap();
-            }
-            self.starts.pop_front().unwrap_or(Ok(())).map_err(|why| StartError {
-                why,
-                left_running: self.failed_start_stays,
-                running_instead: self.foreign_owner.clone(),
-            })
-        }
-    }
-
-    fn sealed(parent: &Path, name: &str, version: &str) -> Package { sealed_with_icons(parent, name, version, &["48x48"]) }
-    fn sealed_with_icons(parent: &Path, name: &str, version: &str, sizes: &[&str]) -> Package {
-        let dir = parent.join(name);
-        fs::create_dir_all(dir.join("share/applications")).unwrap();
-        for size in sizes {
-            let apps = dir.join(format!("share/icons/hicolor/{size}/apps"));
-            fs::create_dir_all(&apps).unwrap();
-            fs::write(apps.join("sky-feather.png"), b"icon").unwrap();
-        }
-        fs::write(dir.join("sky-feather"), name).unwrap();
-        fs::set_permissions(dir.join("sky-feather"), fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(dir.join("share/applications/sky-feather.desktop"), "[Desktop Entry]\nName=Sky Feather\n").unwrap();
-        Package::seal(&APP, &dir, &Build { version: version.into(), release: true, commit: None, commit_time: None, dirty: false }).unwrap()
-    }
-    fn add(dirs: &Dirs, package: &Package) {
-        let lock = Lock::take(dirs).unwrap();
-        let _placed = command::place(dirs, &lock, &package.dir).unwrap();
-    }
-    fn setup(temp: &Temp) -> (Dirs, Package, Package) {
-        let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
-        let old = sealed(temp.path(), "old", "1.0");
-        let new = sealed(temp.path(), "new", "2.0");
-        install(&dirs, &old.dir, None, &mut |_| {}).unwrap();
-        add(&dirs, &new);
-        (dirs, old, new)
     }
 
     #[test]

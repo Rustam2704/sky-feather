@@ -15,6 +15,7 @@ mod app_service;
 mod binding_editor_window;
 mod main_window;
 mod tray;
+mod trial;
 #[cfg(test)]
 mod ui_tests;
 mod udev_rules;
@@ -283,6 +284,8 @@ fn activate_or_take_over(file: File) -> Result<File, ExitCode> {
 }
 
 fn run(args: &[String]) -> ExitCode {
+    // First: a build that did not come up last time is replaced before it can fail again.
+    let on_trial = trial::guard(args);
     // The Wayland application id: the compositor finds `sky-feather.desktop` by it and takes
     // the window icon from there (the `Icon=` attribute of the original windows).
     // The id belongs to the platform, so the platform is chosen first.
@@ -320,6 +323,9 @@ fn run(args: &[String]) -> ExitCode {
         Ok(()) => {}
         Err(err) if app_service::is_name_taken(&err) => {
             log::write("APP", "Another copy owns the bus name: this one leaves");
+            if let Some((dirs, id)) = &on_trial {
+                trial::uncount(dirs, id);
+            }
             // The gesture and menu threads are up already.
             window.release_resources();
             return ask_running();
@@ -338,6 +344,10 @@ fn run(args: &[String]) -> ExitCode {
     // Without one, starting the program again opens the window, with Exit in its menu.
     if !has_argument(args, auto_start_manager::AUTO_START_ARGUMENT) {
         window.show();
+    }
+    // Run by the loop itself: a build that dies before it gets here stays on trial.
+    if let Some((dirs, id)) = on_trial {
+        main_window::post(move |_| trial::confirm(&dirs, &id));
     }
     // Closing the window only hides it; the application ends with CloseApplication.
     if let Err(err) = slint::run_event_loop_until_quit() {
