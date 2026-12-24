@@ -1,6 +1,7 @@
 //! Translation of `Pens/KnownPenProfiles.cs`.
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -22,6 +23,15 @@ pub struct KnownPenProfiles {
     by_path_keyword: Vec<(String, PenCapabilities)>,
     layout_by_path_keyword: Vec<(String, PenReportLayout)>,
     default_layout: PenReportLayout,
+    persons_own: Vec<String>,
+    refused: Vec<ProfileRefusal>,
+}
+
+/// A profile file (or the person's folder itself) that was found and is not used, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileRefusal {
+    pub file: String,
+    pub reason: String,
 }
 
 static INSTANCE: LazyLock<KnownPenProfiles> = LazyLock::new(KnownPenProfiles::load);
@@ -50,23 +60,39 @@ impl KnownPenProfiles {
         &INSTANCE.default_layout
     }
 
+    /// The keywords whose profile in use is a file of the person's own folder, not a shipped one.
+    pub fn persons_own() -> &'static [String] {
+        &INSTANCE.persons_own
+    }
+
+    /// Every profile file, shipped or own, that was found and is not used, in the order met.
+    pub fn refused() -> &'static [ProfileRefusal] {
+        &INSTANCE.refused
+    }
+
     fn load() -> Self {
+        let (shipped, mut refused) = shipped_profiles();
+        let (own, own_refused) = load_profiles_from(&app_paths::user_profiles_directory());
+        refused.extend(own_refused);
+        Self::from_profiles(shipped, own, refused)
+    }
+
+    // Shipped profiles first, then the person's. An own profile with the same
+    // keyword overwrites the bundled one, and because it lives outside the
+    // installation folder it also survives an update.
+    fn from_profiles(
+        shipped: Vec<DeviceProfileDto>,
+        own: Vec<DeviceProfileDto>,
+        refused: Vec<ProfileRefusal>,
+    ) -> Self {
         let mut caps: Vec<(String, PenCapabilities)> = Vec::new();
         let mut layouts: Vec<(String, PenReportLayout)> = Vec::new();
+        let mut owned: Vec<(String, bool)> = Vec::new();
 
-        for profile in load_profiles() {
-            set_by_keyword(
-                &mut caps,
-                &profile.path_keyword,
-                PenCapabilities::new(
-                    profile.name.clone(),
-                    profile.button_count,
-                    profile.max_x,
-                    profile.max_y,
-                    profile.max_pressure,
-                    PenProfileSource::Builtin,
-                ),
-            );
+        let shipped = shipped.into_iter().map(|profile| (profile, false));
+        for (profile, is_own) in shipped.chain(own.into_iter().map(|profile| (profile, true))) {
+            set_by_keyword(&mut caps, &profile.path_keyword, capabilities_of(&profile));
+            set_by_keyword(&mut owned, &profile.path_keyword, is_own);
 
             let r = &profile.report;
             set_by_keyword(
@@ -111,8 +137,43 @@ impl KnownPenProfiles {
             by_path_keyword: caps,
             layout_by_path_keyword: layouts,
             default_layout,
+            persons_own: owned.into_iter().filter(|(_, is_own)| *is_own).map(|(keyword, _)| keyword).collect(),
+            refused,
         }
     }
+}
+
+/// The profiles of one folder alone, by the rules the program loads the person's folder with,
+/// and the files of it that are refused (for the self test tool).
+pub fn profiles_in(directory: &Path) -> (Vec<(String, PenCapabilities)>, Vec<ProfileRefusal>) {
+    let (profiles, refused) = load_profiles_from(directory);
+    let mut caps = Vec::new();
+    for profile in &profiles {
+        set_by_keyword(&mut caps, &profile.path_keyword, capabilities_of(profile));
+    }
+    (caps, refused)
+}
+
+fn capabilities_of(profile: &DeviceProfileDto) -> PenCapabilities {
+    PenCapabilities::new(
+        profile.name.clone(),
+        profile.button_count,
+        profile.max_x,
+        profile.max_y,
+        profile.max_pressure,
+        PenProfileSource::Builtin,
+    )
+}
+
+#[cfg(test)]
+pub(crate) type ByKeyword<T> = Vec<(String, T)>;
+
+/// What the program ships, without the person's folder: the layouts and capabilities.
+#[cfg(test)]
+pub(crate) fn shipped_only() -> (ByKeyword<PenReportLayout>, ByKeyword<PenCapabilities>) {
+    let (shipped, refused) = shipped_profiles();
+    let known = KnownPenProfiles::from_profiles(shipped, Vec::new(), refused);
+    (known.layout_by_path_keyword, known.by_path_keyword)
 }
 
 /// Insert-or-replace by keyword, case-insensitively; a replaced entry keeps its position.
@@ -124,10 +185,7 @@ fn set_by_keyword<T>(list: &mut Vec<(String, T)>, keyword: &str, value: T) {
     }
 }
 
-// Built-in profiles first, then the user's. A user profile with the same
-// keyword overwrites the bundled one, and because it lives outside the
-// installation folder it also survives an update.
-fn load_profiles() -> Vec<DeviceProfileDto> {
+fn shipped_profiles() -> (Vec<DeviceProfileDto>, Vec<ProfileRefusal>) {
     // Keep the file-name order used by the former directory loader.
     const BUILTIN: &[(&str, &str)] = &[
         ("elan2513.json", include_str!("../../../Profiles/elan2513.json")),
@@ -136,27 +194,38 @@ fn load_profiles() -> Vec<DeviceProfileDto> {
         ("wacf2200.json", include_str!("../../../Profiles/wacf2200.json")),
     ];
     let mut all = Vec::new();
+    let mut refused = Vec::new();
     for (name, text) in BUILTIN {
         match parse_profile(text) {
             Ok(dto) => all.push(dto),
-            Err(err) => log::write_err("PROFILE", &format!("Failed to load profile {name}"), &err),
+            Err(err) => {
+                log::write_err("PROFILE", &format!("Failed to load profile {name}"), &err);
+                refused.push(ProfileRefusal { file: (*name).to_string(), reason: err });
+            }
         }
     }
-    all.extend(load_profiles_from(&app_paths::user_profiles_directory()));
-    all
+    (all, refused)
 }
 
 fn parse_profile(text: &str) -> Result<DeviceProfileDto, String> {
     DeviceProfileDto::from_json(text).and_then(|dto| validate(&dto).map(|()| dto))
 }
 
-fn load_profiles_from(directory: &Path) -> Vec<DeviceProfileDto> {
+fn load_profiles_from(directory: &Path) -> (Vec<DeviceProfileDto>, Vec<ProfileRefusal>) {
     let mut result = Vec::new();
-    if !directory.is_dir() {
-        return result;
-    }
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return result;
+    let mut refused = Vec::new();
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        // No folder (or no folder at that path) means no own profiles, which is not a fault.
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return (result, refused);
+        }
+        Err(err) => {
+            let message = format!("Failed to list the profile folder {}", directory.display());
+            log::write_err("PROFILE", &message, &err);
+            refused.push(ProfileRefusal { file: directory.display().to_string(), reason: err.to_string() });
+            return (result, refused);
+        }
     };
     let mut files: Vec<_> = entries
         .flatten()
@@ -171,10 +240,13 @@ fn load_profiles_from(directory: &Path) -> Vec<DeviceProfileDto> {
         });
         match loaded {
             Ok(dto) => result.push(dto),
-            Err(err) => log::write_err("PROFILE", &format!("Failed to load profile {}", file.display()), &err),
+            Err(err) => {
+                log::write_err("PROFILE", &format!("Failed to load profile {}", file.display()), &err);
+                refused.push(ProfileRefusal { file: file.display().to_string(), reason: err });
+            }
         }
     }
-    result
+    (result, refused)
 }
 
 /// A profile's numbers become report indexes, bit masks and divisors, and its keyword
@@ -230,6 +302,46 @@ mod tests {
             assert_ne!(bad, good, "{from} is not in the profile");
             assert!(parse_profile(&bad).is_err(), "accepted with {to}");
         }
+    }
+
+    #[test]
+    fn a_folder_reports_the_profiles_in_use_and_the_files_it_refuses() {
+        let good = include_str!("../../../Profiles/elan9008.json");
+        let lower = include_str!("../../../Profiles/elan9009.json")
+            .replacen("\"pathKeyword\"", "\"PATHKEYWORD\"", 1)
+            .replacen("\"tipMask\"", "\"TIPMASK\"", 1);
+        let dir = std::env::temp_dir().join(format!("sf-profile-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.json"), good).unwrap();
+        std::fs::write(dir.join("b.json"), lower).unwrap();
+        // The same keyword in another letter case: replaces a.json and keeps its place.
+        let replacing = good.replace("ELAN9008", "elan9008").replacen("main screen eDP-1", "replaced", 1);
+        std::fs::write(dir.join("c.json"), replacing).unwrap();
+        std::fs::write(dir.join("d.json"), good.replacen("\"tipMask\": 2", "\"tipMask\": 0", 1)).unwrap();
+        std::fs::write(dir.join("e.json"), "not JSON").unwrap();
+        let (caps, refused) = profiles_in(&dir);
+        let missing = profiles_in(&dir.join("absent"));
+        let _ = std::fs::remove_dir_all(dir);
+
+        let keywords: Vec<&str> = caps.iter().map(|(keyword, _)| keyword.as_str()).collect();
+        assert_eq!(keywords, ["ELAN9008", "ELAN9009"]);
+        assert!(caps[0].1.name.contains("replaced"), "{}", caps[0].1.name);
+        assert_eq!(refused.len(), 2);
+        assert!(refused[0].file.ends_with("d.json") && refused[0].reason.contains("tipMask"), "{:?}", refused[0]);
+        assert!(refused[1].file.ends_with("e.json") && !refused[1].reason.is_empty(), "{:?}", refused[1]);
+        assert!(missing.0.is_empty() && missing.1.is_empty());
+    }
+
+    #[test]
+    fn only_a_profile_from_the_persons_folder_counts_as_their_own() {
+        let (shipped, refused) = shipped_profiles();
+        let text = include_str!("../../../Profiles/elan9009.json").replace("ELAN9009", "elan9009");
+        let own = vec![parse_profile(&text).unwrap()];
+        let known = KnownPenProfiles::from_profiles(shipped, own, refused);
+        assert_eq!(known.persons_own.len(), 1);
+        assert!(known.persons_own[0].eq_ignore_ascii_case("ELAN9009"));
+        assert!(known.by_path_keyword.iter().any(|(keyword, _)| keyword == "ELAN9008"));
     }
 }
 
@@ -330,7 +442,7 @@ mod profile_random {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("pen.json"), format!("\u{feff}{}", BASES[1])).unwrap();
-        let loaded = load_profiles_from(&dir);
+        let (loaded, _) = load_profiles_from(&dir);
         let _ = std::fs::remove_dir_all(dir);
         assert_eq!(loaded.len(), 1);
     }

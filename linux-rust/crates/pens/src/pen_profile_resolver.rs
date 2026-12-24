@@ -1,12 +1,14 @@
 //! Translation of `Pens/PenProfileResolver.cs`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use sky_feather_base::localization::t;
+use sky_feather_base::log;
 use sky_feather_base::pens::tablet_instance::{instances, physical_device};
 
-use crate::generic_digitizer_probe;
+use crate::generic_digitizer_probe::{self, DeclaredRange};
 use crate::hid::{get_hid_devices, HidDevice};
 use crate::known_pen_profiles::KnownPenProfiles;
 use crate::otd_profile_index::OtdProfileIndex;
@@ -138,7 +140,99 @@ impl PenProfileResolver {
     /// `KnownPenProfiles::layout_by_path_keyword` can have their buttons
     /// captured today.
     pub fn resolve_active_inputs(&self) -> Vec<PenInputBinding> {
-        bindings_from(self.devices(), KnownPenProfiles::layout_by_path_keyword(), KnownPenProfiles::by_path_keyword())
+        let layouts = KnownPenProfiles::layout_by_path_keyword();
+        let bindings = bindings_from(
+            self.devices(),
+            layouts,
+            KnownPenProfiles::by_path_keyword(),
+            KnownPenProfiles::persons_own(),
+        );
+        for (node, note) in range_notes(self.devices(), &bindings, layouts) {
+            log_when_new(node, note);
+        }
+        bindings
+    }
+}
+
+/// What the device's own descriptor declares for this report; an unreadable descriptor declares nothing.
+fn declared_range(device: &HidDevice, report_id: u8) -> Option<DeclaredRange> {
+    device.get_report_descriptor().ok().and_then(|d| generic_digitizer_probe::range_of(&d, report_id))
+}
+
+/// Whose X and Y range is used. A shipped profile is chosen by a controller name that machines with
+/// different panels share, so the range the device itself declares wins over it. The person's own
+/// profile is the way to correct a device that declares a wrong range: its numbers stay. The pressure
+/// maximum is always the profile's: it is the recorded reach of the pen, the descriptor says only how
+/// much the field can carry.
+fn with_range(profile: PenReportLayout, declared: Option<DeclaredRange>, persons_own: bool) -> PenReportLayout {
+    // The reader takes X and Y from two bytes of the report: a larger declared maximum (a 32-bit
+    // field filled with ones) cannot be this field's, and would put every point into one corner.
+    let usable = |maximum: i32| (1..=i32::from(u16::MAX)).contains(&maximum);
+    let mut layout = profile;
+    if let Some(declared) = declared.filter(|_| !persons_own) {
+        if usable(declared.max_x) {
+            layout.max_x = f64::from(declared.max_x);
+        }
+        if usable(declared.max_y) {
+            layout.max_y = f64::from(declared.max_y);
+        }
+    }
+    layout
+}
+
+/// The log line for a node that declares a maximum which is not the profile's; `None` when it agrees.
+fn range_note(node: &Path, declared: DeclaredRange, profile: &PenReportLayout, used: &PenReportLayout) -> Option<String> {
+    let differs = (declared.max_x > 0 && f64::from(declared.max_x) != profile.max_x)
+        || (declared.max_y > 0 && f64::from(declared.max_y) != profile.max_y)
+        || (declared.max_pressure > 0 && declared.max_pressure != profile.max_pressure);
+    differs.then(|| {
+        format!(
+            "{}: the device declares {} x {} pressure {} (0 = nothing), the profile says {} x {} pressure {}; \
+             used: {} x {} pressure {}",
+            node.display(),
+            declared.max_x,
+            declared.max_y,
+            declared.max_pressure,
+            profile.max_x,
+            profile.max_y,
+            profile.max_pressure,
+            used.max_x,
+            used.max_y,
+            used.max_pressure,
+        )
+    })
+}
+
+/// The notes of every node of every binding, against the profile layout of the binding's keyword.
+fn range_notes(
+    devices: &[HidDevice],
+    bindings: &[PenInputBinding],
+    layouts: &[(String, PenReportLayout)],
+) -> Vec<(PathBuf, String)> {
+    let mut notes = Vec::new();
+    for binding in bindings {
+        let Some((_, profile)) = layouts.iter().find(|(k, _)| *k == binding.device_keyword) else { continue };
+        for node in &binding.nodes {
+            let note = devices
+                .iter()
+                .find(|device| device.hidraw_path == *node)
+                .and_then(|device| declared_range(device, profile.report_id))
+                .and_then(|declared| range_note(node, declared, profile, &binding.layout));
+            if let Some(note) = note {
+                notes.push((node.clone(), note));
+            }
+        }
+    }
+    notes
+}
+
+/// Every rescan resolves the bindings again: a node's line is logged only when its text is a new one.
+fn log_when_new(node: PathBuf, note: String) {
+    static SAID: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Mutex::default);
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    if said.get(&node) != Some(&note) {
+        log::write("PEN", &note);
+        said.insert(node, note);
     }
 }
 
@@ -153,6 +247,7 @@ fn bindings_from(
     devices: &[HidDevice],
     layouts: &[(String, PenReportLayout)],
     caps: &[(String, PenCapabilities)],
+    persons_own: &[String],
 ) -> Vec<PenInputBinding> {
     let mut claimed = vec![false; devices.len()];
     let mut bindings = Vec::new();
@@ -179,13 +274,16 @@ fn bindings_from(
                 None => groups.push((device, vec![i])),
             }
         }
+        let own = persons_own.iter().any(|k| k.eq_ignore_ascii_case(keyword));
         for (device, members) in groups {
             let first = members[0];
+            // One layout (and decode state) per binding: the first node that has the report decides.
+            let declared = members.iter().find_map(|&i| declared_range(&devices[i], layout.report_id));
             bindings.push(PenInputBinding {
                 device_keyword: keyword.clone(),
                 id: TabletId::new(devices[first].vendor_id, devices[first].product_id),
                 capabilities: capabilities.clone(),
-                layout: *layout,
+                layout: with_range(*layout, declared, own),
                 nodes: members.iter().map(|&i| devices[i].hidraw_path.clone()).collect(),
             });
             physical.push(device);
@@ -207,7 +305,7 @@ fn first_pen(devices: &[HidDevice], probe: impl Fn(&HidDevice) -> Option<PenCapa
 
 /// A profile keyword names the device itself: it must be inside the device's own name
 /// components (see `HidDevice::name_components`), never anywhere in the whole sysfs path.
-fn path_contains(device: &HidDevice, keyword: &str) -> bool {
+pub fn path_contains(device: &HidDevice, keyword: &str) -> bool {
     let keyword = keyword.to_lowercase();
     device.name_components().iter().any(|component| component.to_lowercase().contains(&keyword))
 }
@@ -228,6 +326,7 @@ fn safe_name(device: &HidDevice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::known_pen_profiles::shipped_only;
     fn device(node: &str, name: &str, vendor_id: i32, product_id: i32) -> HidDevice {
         HidDevice {
             hidraw_path: PathBuf::from(format!("/dev/{node}")),
@@ -297,7 +396,7 @@ mod tests {
         ];
         let layouts = vec![("ELAN9008".to_string(), layout(12032.0)), ("ELAN9009".to_string(), layout(6144.0))];
         let caps = vec![("elan9008".to_string(), caps("main pen")), ("ELAN9009".to_string(), caps("lower pen"))];
-        let bindings = bindings_from(&devices, &layouts, &caps);
+        let bindings = bindings_from(&devices, &layouts, &caps, &[]);
         assert_eq!(bindings.len(), 2);
         assert_eq!(bindings[0].device_keyword, "ELAN9008");
         assert_eq!(bindings[0].nodes, vec![PathBuf::from("/dev/hidraw0")]);
@@ -308,14 +407,14 @@ mod tests {
         assert_eq!(bindings[1].id, TabletId::new(0x04F3, 0x4068));
         assert_eq!(bindings[1].capabilities.name, "lower pen");
         assert_eq!(bindings[1].layout.max_y, 6144.0);
-        assert!(bindings_from(&devices[2..], &layouts, &caps).is_empty());
+        assert!(bindings_from(&devices[2..], &layouts, &caps, &[]).is_empty());
     }
 
     #[test]
     fn device_is_claimed_by_one_profile_only() {
         let devices = vec![device("hidraw0", "ELAN9008:00 04F3:4063", 0x04F3, 0x4063)];
         let layouts = vec![("ELAN9008".to_string(), layout(12032.0)), ("04F3:4063".to_string(), layout(12032.0))];
-        let bindings = bindings_from(&devices, &layouts, &[]);
+        let bindings = bindings_from(&devices, &layouts, &[], &[]);
         assert_eq!(bindings.len(), 1);
         assert_eq!(bindings[0].nodes, vec![PathBuf::from("/dev/hidraw0")]);
         assert_eq!(bindings[0].capabilities.name, "ELAN9008");
@@ -344,7 +443,7 @@ mod tests {
             panel_node("hidraw2", "i2c-1/i2c-ELAN9008:00", 3, 0x04F3, 0x4063),
         ];
         let layouts = vec![("ELAN9008".to_string(), layout(12032.0))];
-        let bindings = bindings_from(&devices, &layouts, &[]);
+        let bindings = bindings_from(&devices, &layouts, &[], &[]);
         assert_eq!(bindings.len(), 2);
         // The first panel keeps both of its collections as nodes of one digitizer.
         assert_eq!(bindings[0].nodes, vec![PathBuf::from("/dev/hidraw4")]);
@@ -352,7 +451,7 @@ mod tests {
         assert_eq!(bindings[1].nodes, vec![PathBuf::from("/dev/hidraw1"), PathBuf::from("/dev/hidraw2")]);
         assert_eq!(bindings[1].id, TabletId::new(0x04F3, 0x4063));
         let reversed: Vec<HidDevice> = devices.into_iter().rev().collect();
-        let again = bindings_from(&reversed, &layouts, &[]);
+        let again = bindings_from(&reversed, &layouts, &[], &[]);
         let instance_of = |bindings: &[PenInputBinding], node: &str| {
             bindings.iter().find(|b| b.nodes.contains(&PathBuf::from(node))).map(|b| b.id.instance)
         };
@@ -368,11 +467,167 @@ mod tests {
             panel_node("hidraw2", "i2c-2/i2c-ELAN9009:00", 3, 0x04F3, 0x4068),
         ];
         let layouts = vec![("ELAN9008".to_string(), layout(12032.0)), ("ELAN9009".to_string(), layout(6144.0))];
-        let bindings = bindings_from(&devices, &layouts, &[]);
+        let bindings = bindings_from(&devices, &layouts, &[], &[]);
         assert_eq!(bindings.len(), 2);
         assert_eq!(bindings[0].nodes.len(), 2);
         assert_eq!(bindings[0].id, TabletId::new(0x04F3, 0x4063));
         assert_eq!(bindings[1].id, TabletId::new(0x04F3, 0x4068));
+    }
+
+    /// A Pen collection (input report 7) declaring these maxima; 0 = none.
+    fn pen_collection(x: u16, y: u16, pressure: u16) -> Vec<u8> {
+        let ([xl, xh], [yl, yh], [pl, ph]) = (x.to_le_bytes(), y.to_le_bytes(), pressure.to_le_bytes());
+        vec![
+            0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x07, 0x09, 0x20, 0xA1, 0x00, 0x09, 0x42, 0x09, 0x44, 0x09,
+            0x45, 0x09, 0x3C, 0x09, 0x32, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x05, 0x81, 0x02, 0x95, 0x03,
+            0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x26, xl, xh, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0x09, 0x31, 0x26,
+            yl, yh, 0x81, 0x02, 0x05, 0x0D, 0x09, 0x30, 0x26, pl, ph, 0x81, 0x02, 0xC0, 0xC0,
+        ]
+    }
+
+    /// A touch screen's collection with X and Y in the input report `report_id`.
+    fn touch_collection(report_id: u8, x: u16, y: u16) -> Vec<u8> {
+        let ([xl, xh], [yl, yh]) = (x.to_le_bytes(), y.to_le_bytes());
+        vec![
+            0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x85, report_id, 0x05, 0x01, 0x15, 0x00, 0x09, 0x30, 0x26, xl, xh,
+            0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0x09, 0x31, 0x26, yl, yh, 0x81, 0x02, 0xC0,
+        ]
+    }
+
+    /// A device whose sysfs folder is a temporary one, removed with it.
+    struct Described(HidDevice);
+
+    impl Described {
+        fn new(node: &str, name: &str, descriptor: Option<&[u8]>) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("sf-range-{}-{number}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(bytes) = descriptor {
+                std::fs::write(dir.join("report_descriptor"), bytes).unwrap();
+            }
+            let mut device = device(node, name, 0x04F3, 0x4063);
+            device.sysfs_path = dir;
+            Self(device)
+        }
+    }
+
+    impl Drop for Described {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0.sysfs_path);
+        }
+    }
+
+    /// The bindings and log notes of these nodes under the shipped profiles; `own` = keywords
+    /// that count as the person's own.
+    fn shipped_bindings(nodes: &[&Described], own: &[String]) -> (Vec<PenInputBinding>, Vec<(PathBuf, String)>) {
+        let (layouts, caps) = shipped_only();
+        let devices: Vec<HidDevice> = nodes.iter().map(|node| node.0.clone()).collect();
+        let bindings = bindings_from(&devices, &layouts, &caps, own);
+        let notes = range_notes(&devices, &bindings, &layouts);
+        (bindings, notes)
+    }
+
+    fn range(layout: &PenReportLayout) -> (f64, f64, i32) {
+        (layout.max_x, layout.max_y, layout.max_pressure)
+    }
+
+    #[test]
+    fn the_measured_panels_declare_what_the_shipped_profiles_say() {
+        // ELAN2513 carries a touch screen (report 1) beside its pen.
+        let mut with_touch = touch_collection(1, 3984, 2256);
+        with_touch.extend(pen_collection(21248, 12032, 4096));
+        for (name, descriptor, y) in [
+            ("ELAN9008:00", pen_collection(21248, 12032, 4096), 12032),
+            ("ELAN9009:00", pen_collection(21248, 6144, 4096), 6144),
+            ("ELAN2513:00", with_touch, 12032),
+        ] {
+            let node = Described::new("hidraw0", name, Some(&descriptor));
+            let declared = declared_range(&node.0, 7);
+            assert_eq!(declared, Some(DeclaredRange { max_x: 21248, max_y: y, max_pressure: 4096 }), "{name}");
+            let (bindings, notes) = shipped_bindings(&[&node], &[]);
+            assert_eq!(range(&bindings[0].layout), (21248.0, f64::from(y), 4096), "{name}");
+            assert!(notes.is_empty(), "{name}: {notes:?}");
+        }
+    }
+
+    #[test]
+    fn a_shipped_profile_takes_the_declared_area_and_keeps_its_pressure() {
+        for pressure in [4096, 8191] {
+            let node = Described::new("hidraw0", "ELAN9009:00", Some(&pen_collection(19200, 11776, pressure)));
+            let (bindings, notes) = shipped_bindings(&[&node], &[]);
+            assert_eq!(range(&bindings[0].layout), (19200.0, 11776.0, 4096));
+            let note = format!(
+                "/dev/hidraw0: the device declares 19200 x 11776 pressure {pressure} (0 = nothing), \
+                 the profile says 21248 x 6144 pressure 4096; used: 19200 x 11776 pressure 4096"
+            );
+            assert_eq!(notes, [(PathBuf::from("/dev/hidraw0"), note)]);
+        }
+    }
+
+    #[test]
+    fn the_persons_own_profile_keeps_its_numbers_and_the_log_says_what_the_device_declares() {
+        let node = Described::new("hidraw0", "ELAN9009:00", Some(&pen_collection(19200, 11776, 4096)));
+        let (bindings, notes) = shipped_bindings(&[&node], &["elan9009".to_string()]);
+        assert_eq!(range(&bindings[0].layout), (21248.0, 6144.0, 4096));
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].1.contains("declares 19200 x 11776"), "{}", notes[0].1);
+        assert!(notes[0].1.ends_with("used: 21248 x 6144 pressure 4096"), "{}", notes[0].1);
+    }
+
+    #[test]
+    fn a_declared_maximum_that_two_bytes_cannot_carry_is_not_taken() {
+        let node = Described::new("hidraw0", "ELAN9009:00", None);
+        let (bindings, _) = shipped_bindings(&[&node], &[]);
+        let profile = bindings[0].layout;
+        let declared = DeclaredRange { max_x: 65536, max_y: i32::MAX, max_pressure: 4096 };
+        assert_eq!(range(&with_range(profile, Some(declared), false)), (21248.0, 6144.0, 4096));
+        let declared = DeclaredRange { max_x: 65535, max_y: 1, max_pressure: 4096 };
+        assert_eq!(range(&with_range(profile, Some(declared), false)), (65535.0, 1.0, 4096));
+    }
+
+    #[test]
+    fn what_a_device_does_not_declare_stays_the_profiles() {
+        let no_pen = touch_collection(7, 3984, 2256);
+        let neither = pen_collection(0, 0, 4096);
+        let x_only = pen_collection(19200, 0, 4096);
+        for (descriptor, expected) in [
+            (Some(&no_pen[..]), (21248.0, 6144.0, 4096)),
+            (Some(&neither[..]), (21248.0, 6144.0, 4096)),
+            (Some(&x_only[..]), (19200.0, 6144.0, 4096)),
+            (None, (21248.0, 6144.0, 4096)),
+        ] {
+            let node = Described::new("hidraw0", "ELAN9009:00", descriptor);
+            let (bindings, _) = shipped_bindings(&[&node], &[]);
+            assert_eq!(range(&bindings[0].layout), expected, "{descriptor:02X?}");
+        }
+    }
+
+    #[test]
+    fn only_the_pen_collections_report_of_the_profile_counts() {
+        // The touch screen's numbers are the greater ones: a maximum taken over both would show.
+        let mut descriptor = touch_collection(7, 32000, 32000);
+        let mut pen = pen_collection(19200, 11776, 4096);
+        // A second report, id 8, inside the Pen collection (before its two End Collections).
+        let end = pen.len() - 2;
+        pen.splice(end..end, [0x85, 0x08, 0x05, 0x01, 0x09, 0x30, 0x26, 0xFF, 0x7F, 0x81, 0x02]);
+        descriptor.extend(pen);
+        let node = Described::new("hidraw0", "ELAN9009:00", Some(&descriptor));
+        let (bindings, _) = shipped_bindings(&[&node], &[]);
+        assert_eq!(range(&bindings[0].layout), (19200.0, 11776.0, 4096));
+    }
+
+    #[test]
+    fn the_first_node_that_has_the_report_decides_for_the_binding() {
+        let touch = Described::new("hidraw0", "ELAN9009:00", Some(&touch_collection(1, 3984, 2256)));
+        let pen = Described::new("hidraw1", "ELAN9009:00", Some(&pen_collection(19200, 11776, 4096)));
+        let (bindings, notes) = shipped_bindings(&[&touch, &pen], &[]);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].nodes.len(), 2);
+        assert_eq!(range(&bindings[0].layout), (19200.0, 11776.0, 4096));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].0, PathBuf::from("/dev/hidraw1"));
     }
 
     /// RB-3 measurement on the real machine (sysfs and files only, no /dev node is opened):
