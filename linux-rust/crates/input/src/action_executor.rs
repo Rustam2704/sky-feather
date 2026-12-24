@@ -9,9 +9,15 @@ use evdev::{AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent, KeyC
 use sky_feather_base::health::{self, Problem};
 use sky_feather_base::{app_paths, log, ActionKind, Point};
 use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+use zbus::zvariant::Value;
 
 static DEVICE: Mutex<Option<VirtualInput>> = Mutex::new(None);
 
@@ -274,9 +280,10 @@ pub fn execute(kind: ActionKind, value: &str, at: Option<Point>) {
                     open.arg(program);
                     open
                 };
-                if let Err(err) = spawn_detached(command) {
-                    log::write_err("ACTION", &format!("Could not start {value}"), &err);
-                }
+                let named = value.to_owned();
+                spawn_detached(command, value, move |err| {
+                    log::write_err("ACTION", &format!("Could not start {named}"), &err);
+                });
             } else {
                 // Never the screenshot instead: that is not what the button was given.
                 log::write("ACTION", &format!("Not started, no such file: {value}"));
@@ -311,18 +318,175 @@ fn is_executable(path: &Path) -> bool {
     path.metadata().is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
 }
 
-/// Starts a program without waiting for it. The child is owned by a thread
-/// that reaps it when it exits, so no zombie is left behind.
+/// Starts a program without waiting for it, and returns at once: a thread of the program's own
+/// starts it, has it put into a unit of its own and waits for its end, so that no zombie is left
+/// behind. The caller may be the radial menu's thread or an action's, which must not wait for D-Bus.
+/// `failed` runs on that thread when the program could not be started; `what` names the program in
+/// the log and in its unit's description.
 ///
 /// The program stands in the home folder, not in ours: its file dialogs begin there, and it
 /// does not keep the drive we were started from busy. Without a home folder it stands in `/`.
-pub(crate) fn spawn_detached(mut command: Command) -> std::io::Result<()> {
+pub(crate) fn spawn_detached(command: Command, what: &str, failed: impl FnOnce(io::Error) + Send + 'static) {
+    let named = what.to_owned();
+    let started = std::thread::Builder::new()
+        .name("SkyFeather.Program".into())
+        .spawn(move || run_program(command, &named, failed, |_| {}));
+    if let Err(err) = started {
+        log::write_err("ACTION", &format!("Could not start {what}: no thread for it"), &err);
+    }
+}
+
+/// The work of the program's thread. `spawned` gets the pid of a program that started.
+fn run_program(mut command: Command, what: &str, failed: impl FnOnce(io::Error), spawned: impl FnOnce(u32)) {
     stand_in_home(&mut command);
-    let mut child = command.spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    let mut child = match spawn_in_scope(command, what) {
+        Ok(child) => child,
+        Err(err) => return failed(err),
+    };
+    spawned(child.id());
+    match child.wait() {
+        Ok(status) => {
+            if let Some(line) = exit_line(what, status) {
+                log::write("ACTION", &line);
+            }
+        }
+        Err(err) => log::write_err("ACTION", &format!("Could not wait for {what}"), &err),
+    }
+}
+
+/// Spawns `command` into a scope of the user manager, as Plasma starts programs: left in our own
+/// unit, one out-of-memory kill in any started program would stop all of them and us with them.
+///
+/// The child is held before it runs the program until the scope is asked for. `spawn` does not
+/// return before the child runs the program, so another thread does the asking.
+fn spawn_in_scope(mut command: Command, what: &str) -> io::Result<Child> {
+    let program = Path::new(command.get_program()).file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let unscoped = |err: &io::Error| log::write_err("ACTION", &format!("\"{what}\" runs in Sky Feather's own unit"), err);
+    let (ours, childs) = match UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(err) => {
+            unscoped(&err);
+            return command.spawn();
+        }
+    };
+    std::thread::scope(|scope| {
+        let helper = std::thread::Builder::new()
+            .name("SkyFeather.Scope".into())
+            .spawn_scoped(scope, || release_after_scope(&ours, &program, what));
+        // Without the helper nothing would release the child: it is not held then.
+        match &helper {
+            Ok(_) => hold_until_released(&mut command, &ours, childs),
+            Err(err) => unscoped(err),
+        }
+        let child = command.spawn();
+        // The command owns the child's end: when the fork failed, the helper gets its end of
+        // file only from this.
+        drop(command);
+        if helper.is_ok_and(|helper| helper.join().is_err()) {
+            log::write("ACTION", &format!("The thread that makes the unit of \"{what}\" panicked"));
+        }
+        child
+    })
+}
+
+/// Makes the child of `command` report its pid on `childs` and wait there before it runs the program.
+fn hold_until_released(command: &mut Command, ours: &UnixStream, childs: UnixStream) {
+    let ours = ours.as_raw_fd();
+    // SAFETY: the closure makes only async-signal-safe calls: no allocation, no lock.
+    unsafe {
+        command.pre_exec(move || {
+            wait_for_release(childs.as_raw_fd(), ours);
+            Ok(())
+        });
+    }
+}
+
+/// Runs in the forked child. Whatever comes back (the byte, an end of file, an error), the
+/// program has to start.
+fn wait_for_release(childs: RawFd, ours: RawFd) {
+    // SAFETY: plain system calls on descriptors this child holds, with buffers on its stack.
+    unsafe {
+        // Our end's copy here would keep the end of file away if Sky Feather died.
+        libc::close(ours);
+        let pid = libc::getpid().to_ne_bytes();
+        // The standard library has reset SIGPIPE in this child already.
+        if libc::send(childs, pid.as_ptr().cast(), pid.len(), libc::MSG_NOSIGNAL) != pid.len() as isize {
+            return;
+        }
+        let mut byte = [0u8; 1];
+        while libc::recv(childs, byte.as_mut_ptr().cast(), 1, 0) == -1
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+    }
+}
+
+/// The helper's work: takes the held child's pid, has it moved, lets it go.
+fn release_after_scope(mut ours: &UnixStream, program: &str, what: &str) {
+    let mut pid = [0; 4];
+    if ours.read_exact(&mut pid).is_err() {
+        return; // No child: the fork failed.
+    }
+    let _release = Release(ours);
+    if let Err(err) = join_scope(u32::from_ne_bytes(pid), program, what) {
+        log::write("ACTION", &format!("\"{what}\" runs in Sky Feather's own unit: {err}"));
+    }
+}
+
+/// Releases the held child when dropped, so also if the helper panics. By a written byte, not by
+/// closing: a child forked for another program at the same moment holds copies of our ends until
+/// its own exec, so two starts at once could wait for each other for ever.
+struct Release<'a>(&'a UnixStream);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        // A failure means the child is gone: nothing is left to release.
+        let _ = self.0.write_all(&[1]);
+    }
+}
+
+/// Asks the user manager for a scope with the process `pid` in it. The answer comes when the job
+/// is queued, which is enough: the move is by pid and takes effect also after the exec.
+fn join_scope(pid: u32, program: &str, what: &str) -> Result<(), String> {
+    // The limit is for a user manager that hangs: it must not keep the program from starting.
+    let connection = zbus::blocking::connection::Builder::session()
+        .and_then(|builder| builder.method_timeout(Duration::from_secs(5)).build())
+        .map_err(|err| err.to_string())?;
+    let properties = vec![
+        ("PIDs", Value::from(vec![pid])),
+        ("Slice", Value::from("app.slice")),
+        ("CollectMode", Value::from("inactive-or-failed")),
+        ("Description", Value::from(format!("Sky Feather: {what}"))),
+    ];
+    let aux: Vec<(&str, Vec<(&str, Value)>)> = Vec::new();
+    connection
+        .call_method(
+            Some("org.freedesktop.systemd1"),
+            "/org/freedesktop/systemd1",
+            Some("org.freedesktop.systemd1.Manager"),
+            "StartTransientUnit",
+            &(scope_name(program, pid), "fail", properties, aux),
+        )
+        .map_err(|err| err.to_string())?;
     Ok(())
+}
+
+/// `app-<launcher>-<program>-<pid>.scope`, the name systemd's convention gives a started program.
+/// A `-` separates its parts, so the program's own become `_`.
+fn scope_name(program: &str, pid: u32) -> String {
+    let mut name: String = program
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '.' { c } else { '_' })
+        .take(100)
+        .collect();
+    if name.is_empty() {
+        name.push_str("program");
+    }
+    format!("app-skyfeather-{name}-{pid}.scope")
+}
+
+/// The log's line about a program that ended badly, with its exit code or signal.
+fn exit_line(what: &str, status: ExitStatus) -> Option<String> {
+    (!status.success()).then(|| format!("\"{what}\" ended with {status}"))
 }
 
 fn stand_in_home(command: &mut Command) {
@@ -566,6 +730,61 @@ mod tests {
             assert_eq!(folder_to_stand_in(&home), Path::new("/"), "{}", home.display());
         }
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_scope_is_named_after_the_program_and_its_pid() {
+        assert_eq!(scope_name("krita", 42), "app-skyfeather-krita-42.scope");
+        assert_eq!(scope_name("My tool-2_v1.5 é@.sh", 7), "app-skyfeather-My_tool_2_v1.5___.sh-7.scope");
+        assert_eq!(scope_name(&"a".repeat(300), 1), format!("app-skyfeather-{}-1.scope", "a".repeat(100)));
+        assert_eq!(scope_name("", 3), "app-skyfeather-program-3.scope");
+    }
+
+    #[test]
+    fn only_a_bad_end_of_a_program_is_logged_with_its_code_or_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(exit_line("tool", ExitStatus::from_raw(0)), None);
+        let code = exit_line("tool", ExitStatus::from_raw(3 << 8)).unwrap();
+        assert!(code.starts_with("\"tool\" ended with ") && code.ends_with("exit status: 3"), "{code}");
+        let signal = exit_line("tool", ExitStatus::from_raw(9)).unwrap();
+        assert!(signal.contains("signal: 9"), "{signal}");
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_started_reaches_the_failure_handler() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let command = Command::new("/nonexistent/sky-feather-no-such-program");
+        spawn_detached(command, "missing", move |err| sender.send(err.kind()).unwrap());
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(30)), Ok(io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn a_held_program_is_released_and_runs_to_its_end() {
+        let folder = test_folder("runs-to-end");
+        let file = folder.join("done");
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo done > \"$1\"", "sh"]).arg(&file);
+        // Passes with and without a user manager: the child is released either way.
+        run_program(command, "sh", |err| panic!("not started: {err}"), |_| {});
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "done\n");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a systemd user manager"]
+    fn a_started_program_is_in_a_scope_of_its_own() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut command = Command::new("sleep");
+        command.arg("2");
+        let program = std::thread::spawn(move || {
+            run_program(command, "sleep", |err| panic!("not started: {err}"), |pid| sender.send(pid).unwrap());
+        });
+        let pid = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+        // The manager answers when the move is queued, not when it is done.
+        std::thread::sleep(Duration::from_millis(500));
+        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        assert!(cgroup.trim_end().ends_with(&format!("/app-skyfeather-sleep-{pid}.scope")), "{cgroup}");
+        program.join().unwrap();
     }
 
     #[test]

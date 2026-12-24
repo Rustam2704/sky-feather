@@ -10,7 +10,8 @@ use std::process::Command;
 pub fn capture() {
     let mut spectacle = Command::new("spectacle");
     spectacle.arg("--region");
-    if action_executor::spawn_detached(spectacle).is_err() {
+    // The fallback runs on the program's thread; a chord may be sent from any thread.
+    action_executor::spawn_detached(spectacle, "spectacle", |_| {
         action_executor::execute(ActionKind::Keys, "WIN+SHIFT+PRINT", None);
-    }
+    });
 }
