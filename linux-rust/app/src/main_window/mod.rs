@@ -498,9 +498,9 @@ impl MainWindowLogic {
                 } else if binding.kind == ActionKind::RadialMenu {
                     radial_menu.show_from(press_stamps[event.button].load(Ordering::SeqCst), event.point);
                 } else if event.gesture == Gesture::HoldStart && binding.kind == ActionKind::Keys {
-                    held[event.button] = action_executor::hold_chord(&binding.value);
+                    held[event.button] = action_executor::hold_chord(&binding.value, event.point);
                 } else {
-                    std::thread::spawn(move || action_executor::execute(binding.kind, &binding.value));
+                    std::thread::spawn(move || action_executor::execute(binding.kind, &binding.value, Some(event.point)));
                 }
             }
         }
@@ -622,10 +622,12 @@ impl MainWindowLogic {
         self.show_settings();
     }
 
-    /// Whether the settings window is shown and has the focus.
+    /// Whether the settings window is shown and has the focus, or is on its way there: one that was
+    /// just shown has no window of the compositor yet (Slint creates it once the desktop has told
+    /// its color scheme) and comes up in front by itself. It has no size to hand to a successor either.
     fn is_in_front(&self) -> bool {
         let window = self.window();
-        window.window().is_visible() && window.window().with_winit_window(|window| window.has_focus()).unwrap_or(false)
+        window.window().is_visible() && window.window().with_winit_window(|window| window.has_focus()).unwrap_or(true)
     }
 
     /// Brings the settings window to the front. A Wayland client can neither restore its minimized

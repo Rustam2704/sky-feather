@@ -235,6 +235,7 @@ fn tap_decision(closing: bool, armed: bool, shown: bool) -> TapDecision {
 
 pub struct RadialWindow {
     config: Config,
+    conn: Connection,
     qh: QueueHandle<RadialWindow>,
     registry_state: RegistryState,
     output_state: OutputState,
@@ -306,6 +307,7 @@ impl RadialWindow {
         let hover_now = latest_hover.load(Ordering::SeqCst);
         let mut window = Self {
             config,
+            conn: conn.clone(),
             qh: qh.clone(),
             registry_state: RegistryState::new(&globals),
             output_state: OutputState::new(&globals, &qh),
@@ -642,13 +644,19 @@ impl RadialWindow {
 
     // --------------------------------------------------------------- actions
 
-    /// Fires the action bound to a region (centre or sector), if any.
-    fn execute_region(&self, region: i32) {
+    /// Fires the action bound to a region (centre or sector), if any, of the menu that was just
+    /// hidden. `pen`: where the pen tapped it; `None` for a click of the mouse.
+    fn execute_region(&self, region: i32, pen: Option<Point>) {
+        // The compositor has to have taken the menu off the screen first: a mouse button pressed
+        // at the same place would still go to the menu instead of the program below it.
+        if let Err(err) = self.conn.roundtrip() {
+            log::write_err("RADIAL", "the compositor did not confirm that the menu is gone", &err);
+        }
         if region == CENTER_REGION {
-            action_executor::execute(self.config.radial_center.kind, &self.config.radial_center.value);
+            action_executor::execute(self.config.radial_center.kind, &self.config.radial_center.value, pen);
         } else if region >= 0 && (region as usize) < self.config.radial.len() {
             let selected = &self.config.radial[region as usize];
-            action_executor::execute(selected.kind, &selected.value);
+            action_executor::execute(selected.kind, &selected.value, pen);
         }
     }
 
@@ -674,7 +682,7 @@ impl RadialWindow {
 
         let region = region_at(x, y);
         self.hide_menu();
-        self.execute_region(region);
+        self.execute_region(region, Some(screen));
     }
 
     /// Mouse path (`Surface_OnMouseLeftButtonDown`), for opening the menu from the
@@ -686,7 +694,7 @@ impl RadialWindow {
         }
         let region = region_at(position.0, position.1);
         self.hide_menu();
-        self.execute_region(region);
+        self.execute_region(region, None);
     }
 
     /// `Surface_OnMouseRightButtonDown`.

@@ -11,6 +11,6 @@ pub fn capture() {
     let mut spectacle = Command::new("spectacle");
     spectacle.arg("--region");
     if action_executor::spawn_detached(spectacle).is_err() {
-        action_executor::execute(ActionKind::Keys, "WIN+SHIFT+PRINT");
+        action_executor::execute(ActionKind::Keys, "WIN+SHIFT+PRINT", None);
     }
 }

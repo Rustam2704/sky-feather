@@ -56,6 +56,12 @@ impl PenMapping {
             self.top + (v * (self.height - 1) as f64).round() as i32,
         )
     }
+
+    /// The middle of the pixel `point` as fractions of this rectangle.
+    fn fractions(&self, point: Point) -> (f64, f64) {
+        let along = |at: i32, start: i32, size: i32| ((f64::from(at - start) + 0.5) / f64::from(size.max(1))).clamp(0.0, 1.0);
+        (along(point.x, self.left, self.width), along(point.y, self.top, self.height))
+    }
 }
 
 /// One output as the compositor describes it.
@@ -287,6 +293,13 @@ pub fn map(pen: TabletId, x: i32, y: i32, max_x: f64, max_y: f64) -> Option<Poin
     }
 }
 
+/// Where `point` lies on the whole desktop, as fractions of its width and height: what an
+/// absolute pointer reports, which the compositor spreads over all outputs. `None` while no
+/// output is known.
+pub fn on_desktop(point: Point) -> Option<(f64, f64)> {
+    state().workspace().map(|desktop| desktop.fractions(point))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +386,16 @@ mod tests {
         assert_eq!((m.left, m.top, m.width, m.height), (0, 0, 2500, 2366));
         let m = mapping(state(vec![binding("DP-1", false, (0.5, 0.0, 0.5, 0.5))]).resolve(PEN));
         assert_eq!((m.left, m.top, m.width, m.height), (960, 0, 960, 540));
+    }
+
+    #[test]
+    fn a_point_of_any_output_is_found_on_the_whole_desktop() {
+        // KWin: the pointer goes to fraction * (width, height) of the box around all outputs.
+        let desktop = state(Vec::new()).workspace().unwrap();
+        for point in [Point::new(0, 0), Point::new(1919, 1079), Point::new(443, 1080), Point::new(2499, 2365)] {
+            let (x, y) = desktop.fractions(point);
+            assert_eq!(((x * 2500.0) as i32, (y * 2366.0) as i32), (point.x, point.y));
+        }
     }
 
     #[test]

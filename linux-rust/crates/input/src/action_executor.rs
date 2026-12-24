@@ -3,11 +3,11 @@
 //! Windows `SendInput` becomes one uinput virtual device, created once (in
 //! [`init`], also lazily on first use) and kept for the life of the process.
 
-use crate::screenshot_service;
+use crate::{pen_screen_mapper, screenshot_service};
 use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode};
+use evdev::{AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent, KeyCode, UinputAbsSetup};
 use sky_feather_base::health::{self, Problem};
-use sky_feather_base::{log, ActionKind};
+use sky_feather_base::{log, ActionKind, Point};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -15,15 +15,29 @@ use std::sync::{Mutex, MutexGuard};
 
 static DEVICE: Mutex<Option<VirtualInput>> = Mutex::new(None);
 
-/// The virtual device and the keys that are down on it.
+/// The steps of each of the device's two axes. The compositor spreads them over the whole
+/// desktop, so one step is a small part of a pixel.
+const AXIS_STEPS: i32 = 1 << 16;
+
+/// The virtual device, the keys that are down on it and where its axes stand.
 struct VirtualInput {
     device: VirtualDevice,
     down: KeysDown,
+    axes: (i32, i32),
 }
 
 impl VirtualInput {
-    fn press(&mut self, keys: &[KeyCode]) {
+    /// Presses `keys`. A mouse button acts at the pointer, and a pen does not take the pointer
+    /// along (KWin keeps the two apart), so the pointer is first put at the pen, `at`. That is
+    /// also how KWin itself presses a mouse button for a pen's button.
+    fn press(&mut self, keys: &[KeyCode], at: Option<Point>) {
         let events = self.down.press(keys);
+        if events.iter().any(|event| is_mouse_button(event.code())) {
+            if let Some(place) = at.and_then(pen_screen_mapper::on_desktop) {
+                self.axes = axis_values(place, self.axes);
+                self.emit(&[axis_event(AbsoluteAxisCode::ABS_X, self.axes.0), axis_event(AbsoluteAxisCode::ABS_Y, self.axes.1)]);
+            }
+        }
         self.emit(&events);
     }
 
@@ -41,6 +55,19 @@ impl VirtualInput {
             log::write_err("ACTION", "uinput write failed", &err);
         }
     }
+}
+
+/// The axis values for a place on the desktop (fractions of its size). The kernel drops a value an
+/// axis already has, although the mouse may have taken the pointer away since: the same place
+/// again is one step aside.
+fn axis_values((x, y): (f64, f64), now: (i32, i32)) -> (i32, i32) {
+    let step = |fraction: f64| ((fraction * f64::from(AXIS_STEPS)) as i32).min(AXIS_STEPS - 1);
+    let next = (step(x), step(y));
+    if next == now { (next.0 ^ 1, next.1) } else { next }
+}
+
+fn is_mouse_button(code: u16) -> bool {
+    [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE].iter().any(|button| button.code() == code)
 }
 
 /// How many chords hold each key. Two bindings may name the same key (a held `Alt+RMB` and a
@@ -184,7 +211,7 @@ fn ensure_device(slot: &mut Option<VirtualInput>) -> bool {
     // once per failure, cleared by the first success.
     match create_device() {
         Ok(created) => {
-            *slot = Some(VirtualInput { device: created, down: KeysDown::default() });
+            *slot = Some(VirtualInput { device: created, down: KeysDown::default(), axes: (0, 0) });
             health::clear(Problem::VirtualInput);
             true
         }
@@ -216,19 +243,20 @@ fn create_device() -> std::io::Result<VirtualDevice> {
     for key in chord_keys() {
         keys.insert(key);
     }
-    let mut axes = AttributeSet::<RelativeAxisCode>::new();
-    axes.insert(RelativeAxisCode::REL_X);
-    axes.insert(RelativeAxisCode::REL_Y);
+    let axis = |code| UinputAbsSetup::new(code, AbsInfo::new(0, 0, AXIS_STEPS - 1, 0, 0, 0));
     VirtualDevice::builder()?
         .name(VIRTUAL_DEVICE_NAME)
         .with_keys(&keys)?
-        .with_relative_axes(&axes)?
+        .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_X))?
+        .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_Y))?
         .build()
 }
 
-pub fn execute(kind: ActionKind, value: &str) {
+/// Runs an action. `at` is the pen's point, where a mouse button has to land; `None` for an
+/// action the mouse asked for, whose pointer is there already.
+pub fn execute(kind: ActionKind, value: &str, at: Option<Point>) {
     match kind {
-        ActionKind::Keys => send_chord(value),
+        ActionKind::Keys => send_chord(value, at),
         ActionKind::ScreenClip => {
             // A user may point this at a specific screenshot app; otherwise
             // fall back to the built-in region capture.
@@ -254,7 +282,7 @@ pub fn execute(kind: ActionKind, value: &str) {
                 log::write("ACTION", &format!("Not started, no such file: {value}"));
             }
         }
-        ActionKind::RightClick => mouse_right_click(),
+        ActionKind::RightClick => press_and_release(&[KeyCode::BTN_RIGHT], at),
         _ => {}
     }
 }
@@ -283,24 +311,28 @@ fn key_event(key: KeyCode, down: bool) -> InputEvent {
     InputEvent::new(EventType::KEY.0, key.code(), i32::from(down))
 }
 
+fn axis_event(axis: AbsoluteAxisCode, value: i32) -> InputEvent {
+    InputEvent::new(EventType::ABSOLUTE.0, axis.0, value)
+}
+
 /// Presses `keys` and releases them. The device stays locked across both, so no other
 /// action's events can land between them (one `SendInput` call in the original), and the
 /// release is written even when the press write failed.
-fn press_and_release(keys: &[KeyCode]) {
+fn press_and_release(keys: &[KeyCode], at: Option<Point>) {
     let mut slot = device();
     if !ensure_device(&mut slot) {
         return;
     }
     if let Some(input) = slot.as_mut() {
-        input.press(keys);
+        input.press(keys, at);
         input.release(keys);
     }
 }
 
-fn send_chord(chord: &str) {
+fn send_chord(chord: &str, at: Option<Point>) {
     let keys = parse_chord(chord);
     if !keys.is_empty() {
-        press_and_release(&keys);
+        press_and_release(&keys, at);
     }
 }
 
@@ -338,7 +370,8 @@ pub struct HeldChord {
     keys: Vec<KeyCode>,
 }
 
-pub fn hold_chord(chord: &str) -> Option<HeldChord> {
+/// Presses `chord` until the value is dropped; a mouse button of it lands at `at`, the pen's point.
+pub fn hold_chord(chord: &str, at: Point) -> Option<HeldChord> {
     let keys = parse_chord(chord);
     if keys.is_empty() {
         return None;
@@ -348,7 +381,7 @@ pub fn hold_chord(chord: &str) -> Option<HeldChord> {
         return None;
     }
     if let Some(input) = slot.as_mut() {
-        input.press(&keys);
+        input.press(&keys, Some(at));
     }
     Some(HeldChord { keys })
 }
@@ -391,10 +424,6 @@ fn to_key_code(value: &str) -> Option<KeyCode> {
     NAMED_KEYS.iter().find(|(name, _)| *name == value).map(|(_, key)| *key)
 }
 
-fn mouse_right_click() {
-    press_and_release(&[KeyCode::BTN_RIGHT]);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +447,16 @@ mod tests {
         assert!(down.0.is_empty());
         // A release without a press lifts nothing.
         assert!(down.release(&[alt]).is_empty());
+    }
+
+    #[test]
+    fn the_pointer_is_put_at_the_pen_each_time() {
+        assert_eq!(axis_values((0.5, 0.25), (0, 0)), (32768, 16384));
+        assert_eq!(axis_values((1.0, 1.0), (0, 0)), (65535, 65535));
+        // The same place again: the kernel would drop the values it has already.
+        assert_eq!(axis_values((0.5, 0.25), (32768, 16384)), (32769, 16384));
+        assert_eq!(axis_values((0.5, 0.25), (32769, 16384)), (32768, 16384));
+        assert!(is_mouse_button(KeyCode::BTN_RIGHT.code()) && !is_mouse_button(KeyCode::KEY_LEFTALT.code()));
     }
 
     #[test]
