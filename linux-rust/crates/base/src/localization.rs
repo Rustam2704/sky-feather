@@ -133,6 +133,7 @@ static TEXT: &[(&str, [&str; 3])] = &[
     ("UpdateFailed", ["Update failed: ", "Оновлення не вдалося: ", "Обновление не удалось: "]),
     ("UpdateNotInstalled", ["This copy is not installed, so it does not update itself. Install it from its folder: ./sky-feather install .", "Цю копію не встановлено, тому вона не оновлюється сама. Встановіть її з її теки: ./sky-feather install .", "Эта копия не установлена, поэтому сама не обновляется. Установите её из её папки: ./sky-feather install ."]),
     ("UpdateAhead", ["{0}-dev is newer than release {1}", "{0}-dev новіша за реліз {1}", "{0}-dev новее релиза {1}"]),
+    ("Restore", ["Restore", "Відновити розмір", "Восстановить размер"]),
     ("Maximize", ["Maximize", "Розгорнути", "Развернуть"]),
     ("Close", ["Close", "Закрити", "Закрыть"]),
 

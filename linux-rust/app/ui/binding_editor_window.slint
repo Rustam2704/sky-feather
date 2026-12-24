@@ -11,6 +11,8 @@ export component BindingEditorWindow inherits Window {
     default-font-size: 13px;
 
     in property <string> target-title-text;
+    /// What this binding does differently from the others; empty when there is nothing to say.
+    in property <string> hint-text;
     in property <string> name-label-text: "Name";
     in property <string> action-label-text: "Action";
     in property <string> value-label-text: "Parameter";
@@ -22,6 +24,8 @@ export component BindingEditorWindow inherits Window {
     in-out property <string> binding-value-text;
     in property <bool> binding-value-enabled: true;
     in property <bool> browse-button-visible: true;
+    /// False while the file dialog is open.
+    in property <bool> browse-button-enabled: true;
     in property <bool> capture-button-visible: false;
     in property <[string]> action-type-items;
     in-out property <int> action-type-index: -1;
@@ -84,6 +88,14 @@ export component BindingEditorWindow inherits Window {
             font-weight: 600;
             color: Sf.header;
             overflow: elide;
+        }
+
+        if root.hint-text != "": Text {
+            text: root.hint-text;
+            font-family: Sf.mono;
+            font-size: 12px;
+            color: Sf.text;
+            wrap: word-wrap;
         }
 
         HorizontalLayout {
@@ -174,6 +186,7 @@ export component BindingEditorWindow inherits Window {
                 SfButton {
                     height: 28px;
                     text: root.browse-button-text;
+                    enabled: root.browse-button-enabled;
                     pad-x: 14px;
                     clicked => {
                         root.browse-clicked();

@@ -84,6 +84,7 @@ internal static class Localization
             "Updates are only available in an installed copy (this one runs from a build folder)",
             "Оновлення доступні лише у встановленій копії (ця запущена з теки збірки)",
             "Обновления доступны только в установленной копии (эта запущена из папки сборки)")
+        , ["Restore"] = L("Restore", "Відновити розмір", "Восстановить размер")
         , ["Maximize"] = L("Maximize", "Розгорнути", "Развернуть")
         , ["Close"] = L("Close", "Закрити", "Закрыть")
     };

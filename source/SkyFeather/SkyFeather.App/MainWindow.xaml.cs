@@ -219,8 +219,15 @@ public partial class MainWindow : Window
 
     private void Window_OnStateChanged(object? sender, EventArgs e)
     {
-        if (MaximizeWindowButton is not null)
-            MaximizeWindowButton.Content = WindowState == WindowState.Maximized ? "❐" : "□";
+        UpdateMaximizeButton();
+    }
+
+    private void UpdateMaximizeButton()
+    {
+        if (MaximizeWindowButton is null) return;
+        var maximized = WindowState == WindowState.Maximized;
+        MaximizeWindowButton.Content = maximized ? "❐" : "□";
+        MaximizeWindowButton.ToolTip = Localization.T(maximized ? "Restore" : "Maximize");
     }
     private void PressurePreset_OnValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
@@ -300,6 +307,8 @@ public partial class MainWindow : Window
         RefreshPenList(new PenProfileResolver(_otdIndex));
         UpdateSyncStatus();
         DrawPressureCurve((int)PressurePreset.Value);
+        // The last message was written in the old language, and this change was just saved.
+        DeviceStatus.Text = Localization.T("SettingsSaved") + Config.ConfigPath;
     }
 
     private void LanguageButton_OnClick(object sender, RoutedEventArgs e)
@@ -349,7 +358,7 @@ public partial class MainWindow : Window
         HideButton.Content = Localization.T("Minimize");
         UpdatesButton.Content = Localization.T("CheckUpdates");
         MinimizeWindowButton.ToolTip = Localization.T("Minimize");
-        MaximizeWindowButton.ToolTip = Localization.T("Maximize");
+        UpdateMaximizeButton();
         CloseWindowButton.ToolTip = Localization.T("Close");
         // The first call comes from the constructor, before the tray menu is made.
         if (_traySettings is not null) _traySettings.Text = Localization.T("TraySettings");

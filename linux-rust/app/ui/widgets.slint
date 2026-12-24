@@ -696,6 +696,28 @@ export component SfComboBox inherits Rectangle {
     }
 }
 
+/// The content of a tooltip with a short text. The default one wraps its text at exactly the
+/// width it asked for, and a rounded pixel then breaks a line there is no room for.
+export component SfTip inherits Rectangle {
+    in property <string> text;
+    max-width: 520px;
+    background: Sf.panel;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Sf.border;
+    VerticalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        Text {
+            text: root.text;
+            color: #CCCCCC;
+            overflow: elide;
+        }
+    }
+}
+
 /// One line of text that is cut with "…" where it is wider than its place: the whole text is its tooltip then.
 export component SfElidedText inherits Rectangle {
     in property <string> text;

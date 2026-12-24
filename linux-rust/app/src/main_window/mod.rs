@@ -815,6 +815,8 @@ impl MainWindowLogic {
         self.config().language = snapshot.language;
         localization::set_language(&language);
         self.apply_localization();
+        // The last message was written in the old language, and this change was just saved.
+        self.set_device_status(format!("{}{}", t("SettingsSaved"), Config::config_path().display()));
         // The problem part of the status line is composed from the registry in the new language.
         self.set_problems(health::active());
         self.refresh_binding_ui();
@@ -868,6 +870,7 @@ impl MainWindowLogic {
         window.set_back_button_text(t("UpdateBackButton").into());
         window.set_minimize_window_button_tooltip(t("Minimize").into());
         window.set_maximize_window_button_tooltip(t("Maximize").into());
+        window.set_restore_window_button_tooltip(t("Restore").into());
         window.set_close_window_button_tooltip(t("Close").into());
     }
 

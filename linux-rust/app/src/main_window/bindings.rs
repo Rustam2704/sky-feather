@@ -14,7 +14,7 @@ impl MainWindowLogic {
     pub(super) fn lower_binding_on_click(self: &Rc<Self>) {
         let current = self.config().lower_button.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window(), &t("LowerTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), &t("LowerTarget"), "", &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
             logic.persist_bindings(|config| config.lower_button = ButtonBinding::new(&name, kind, &value));
         });
@@ -23,7 +23,7 @@ impl MainWindowLogic {
     pub(super) fn upper_binding_on_click(self: &Rc<Self>) {
         let current = self.config().upper_button.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window(), &t("UpperTarget"), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), &t("UpperTarget"), "", &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
             logic.persist_bindings(|config| config.upper_button = ButtonBinding::new(&name, kind, &value));
         });
@@ -32,7 +32,7 @@ impl MainWindowLogic {
     pub(super) fn lower_hold_on_click(self: &Rc<Self>) {
         let current = self.config().lower_button_hold.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window(), &format!("{} — {}", t("LowerHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), &t("LowerHoldTarget"), &t("HoldHint"), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
             logic.persist_bindings(|config| config.lower_button_hold = ButtonBinding::new(&name, kind, &value));
         });
@@ -41,7 +41,7 @@ impl MainWindowLogic {
     pub(super) fn upper_hold_on_click(self: &Rc<Self>) {
         let current = self.config().upper_button_hold.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window(), &format!("{} — {}", t("UpperHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), &t("UpperHoldTarget"), &t("HoldHint"), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return };
             logic.persist_bindings(|config| config.upper_button_hold = ButtonBinding::new(&name, kind, &value));
         });
@@ -105,10 +105,10 @@ impl MainWindowLogic {
     pub(super) fn refresh_binding_ui(&self) {
         {
             let config = self.config();
-            self.window().set_lower_binding_button_text(format!("{} · {}: {}", t("Lower"), t("Tap"), config.lower_button.name).into());
-            self.window().set_upper_binding_button_text(format!("{} · {}: {}", t("Upper"), t("Tap"), config.upper_button.name).into());
-            self.window().set_lower_hold_button_text(format!("{} · {}: {}", t("Lower"), t("Hold"), config.lower_button_hold.name).into());
-            self.window().set_upper_hold_button_text(format!("{} · {}: {}", t("Upper"), t("Hold"), config.upper_button_hold.name).into());
+            self.window().set_lower_binding_button_text(format!("{} · {}:\n{}", t("Lower"), t("Tap"), config.lower_button.name).into());
+            self.window().set_upper_binding_button_text(format!("{} · {}:\n{}", t("Upper"), t("Tap"), config.upper_button.name).into());
+            self.window().set_lower_hold_button_text(format!("{} · {}:\n{}", t("Lower"), t("Hold"), config.lower_button_hold.name).into());
+            self.window().set_upper_hold_button_text(format!("{} · {}:\n{}", t("Upper"), t("Hold"), config.upper_button_hold.name).into());
         }
         // The bindings or the language may have changed: every drawn state of the editor is
         // stale, and so is the text of the tooltip under a pointer that has not moved.
@@ -197,6 +197,7 @@ impl MainWindowLogic {
         binding_editor_window::show(
             &self.window(),
             &format!("{} — {}", t("RadialMenu"), current.position),
+            "",
             &current.name,
             current.kind,
             &current.value,
@@ -217,6 +218,7 @@ impl MainWindowLogic {
         binding_editor_window::show(
             &self.window(),
             &format!("{} — {}", t("RadialMenu"), t("Center")),
+            "",
             &current.name,
             current.kind,
             &current.value,

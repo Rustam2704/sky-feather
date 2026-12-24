@@ -24,6 +24,7 @@ carried! {
         get_system_title_bar set_system_title_bar,
         get_minimize_window_button_tooltip set_minimize_window_button_tooltip,
         get_maximize_window_button_tooltip set_maximize_window_button_tooltip,
+        get_restore_window_button_tooltip set_restore_window_button_tooltip,
         get_close_window_button_tooltip set_close_window_button_tooltip,
         get_pen_database_menu_item_text set_pen_database_menu_item_text,
         get_settings_button_tooltip set_settings_button_tooltip,

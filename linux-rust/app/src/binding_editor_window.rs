@@ -81,6 +81,7 @@ pub fn follow(owner: &MainWindow) {
 pub fn show(
     owner: &MainWindow,
     target: &str,
+    hint: &str,
     name: &str,
     kind: ActionKind,
     value: &str,
@@ -107,6 +108,7 @@ pub fn show(
     window.set_cancel_button_text(t("Cancel").into());
     window.set_save_button_text(t("Save").into());
     window.set_target_title_text(target.into());
+    window.set_hint_text(hint.into());
 
     let choices = Rc::new(vec![
         Choice { label: t("Disabled"), kind: ActionKind::None },
@@ -223,22 +225,28 @@ fn action_type_on_selection_changed(window: &BindingEditorWindow, choice: &Choic
     window.set_capturing(false);
 }
 
-/// The file dialog is the desktop portal's own window and `pick_file` blocks until it is
-/// closed, so it waits on a thread of its own and the answer comes back to the UI loop.
+/// The file dialog is the desktop portal's own window. It names the editor as its parent, so it
+/// stays above it, and one is open at a time.
 /// No filter: a program on Linux has no extension to filter by.
 fn browse_on_click(window: &BindingEditorWindow) {
     let weak = window.as_weak();
-    let spawned = std::thread::Builder::new().name("SkyFeather.Browse".to_string()).spawn(move || {
-        if let Some(path) = rfd::FileDialog::new().pick_file() {
-            let text: SharedString = path.to_string_lossy().as_ref().into();
-            // Through the field's own callback, so its problem line is judged again.
-            let _ = weak.upgrade_in_event_loop(move |window| {
-                window.set_binding_value_text(text);
-                window.invoke_value_edited();
-            });
+    let dialog = window
+        .window()
+        .with_winit_window(|editor| rfd::AsyncFileDialog::new().set_parent(editor))
+        .unwrap_or_default();
+    window.set_browse_button_enabled(false);
+    let spawned = slint::spawn_local(async move {
+        let file = dialog.pick_file().await;
+        let Some(window) = weak.upgrade() else { return };
+        window.set_browse_button_enabled(true);
+        if let Some(file) = file {
+            // The field's own change callback judges the new value.
+            window.set_binding_value_text(file.path().to_string_lossy().as_ref().into());
+            window.invoke_value_edited();
         }
     });
     if let Err(err) = spawned {
+        window.set_browse_button_enabled(true);
         log::write_err("UI", "File dialog could not be opened", &err);
     }
 }

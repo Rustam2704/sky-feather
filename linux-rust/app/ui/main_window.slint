@@ -1,7 +1,7 @@
 // MainWindow.xaml translated to Slint. Naming: every x:Name element's dynamic facet is a root
 // property `<name>-<facet>`, every XAML event handler is a root callback (see the brief).
 import { Slider, Palette } from "std-widgets.slint";
-import { Sf, SfButton, SfGroupBox, SfToggle, SfMenu, SfScrollArea, SfElidedText } from "widgets.slint";
+import { Sf, SfButton, SfGroupBox, SfToggle, SfMenu, SfScrollArea, SfElidedText, SfTip } from "widgets.slint";
 
 export struct PenLine {
     text: string,
@@ -33,6 +33,7 @@ export component MainWindow inherits Window {
     callback close-window-clicked();
     in property <string> minimize-window-button-tooltip: "Minimize";
     in property <string> maximize-window-button-tooltip: "Maximize";
+    in property <string> restore-window-button-tooltip: "Restore";
     in property <string> close-window-button-tooltip: "Close";
 
     // ---- settings menu (gear in the content) and updates ---------------------
@@ -164,7 +165,7 @@ export component MainWindow inherits Window {
                         root.minimize-window-clicked();
                     }
                     Tooltip {
-                        text: @markdown("\{root.minimize-window-button-tooltip}");
+                        SfTip { text: root.minimize-window-button-tooltip; }
                     }
                 }
 
@@ -180,7 +181,7 @@ export component MainWindow inherits Window {
                         root.maximize-window-clicked();
                     }
                     Tooltip {
-                        text: @markdown("\{root.maximize-window-button-tooltip}");
+                        SfTip { text: root.window-maximized ? root.restore-window-button-tooltip : root.maximize-window-button-tooltip; }
                     }
                 }
 
@@ -196,7 +197,7 @@ export component MainWindow inherits Window {
                         root.close-window-clicked();
                     }
                     Tooltip {
-                        text: @markdown("\{root.close-window-button-tooltip}");
+                        SfTip { text: root.close-window-button-tooltip; }
                     }
                 }
             }
@@ -251,11 +252,9 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             VerticalLayout {
                                 alignment: start;
-                                for line in root.pen-list: Text {
+                                for line in root.pen-list: SfElidedText {
                                     text: line.text;
-                                    font-family: Sf.mono;
-                                    color: line.color;
-                                    overflow: elide;
+                                    text-color: line.color;
                                 }
                             }
                         }
@@ -481,7 +480,7 @@ export component MainWindow inherits Window {
                                             root.lower-binding-clicked();
                                         }
                                         Tooltip {
-                                            text: @markdown("\{root.lower-binding-button-text}");
+                                            SfTip { text: root.lower-binding-button-text; }
                                         }
                                     }
                                     SfButton {
@@ -496,7 +495,7 @@ export component MainWindow inherits Window {
                                             root.lower-hold-clicked();
                                         }
                                         Tooltip {
-                                            text: @markdown("\{root.lower-hold-button-text}");
+                                            SfTip { text: root.lower-hold-button-text; }
                                         }
                                     }
                                 }
@@ -514,7 +513,7 @@ export component MainWindow inherits Window {
                                             root.upper-binding-clicked();
                                         }
                                         Tooltip {
-                                            text: @markdown("\{root.upper-binding-button-text}");
+                                            SfTip { text: root.upper-binding-button-text; }
                                         }
                                     }
                                     SfButton {
@@ -529,7 +528,7 @@ export component MainWindow inherits Window {
                                             root.upper-hold-clicked();
                                         }
                                         Tooltip {
-                                            text: @markdown("\{root.upper-hold-button-text}");
+                                            SfTip { text: root.upper-hold-button-text; }
                                         }
                                     }
                                 }
@@ -611,7 +610,7 @@ export component MainWindow inherits Window {
                                     // One tooltip for the whole editor: its text follows the hovered
                                     // region and the popup exists only while there is a region.
                                     if root.radial-editor-tooltip != "": Tooltip {
-                                        text: @markdown("\{root.radial-editor-tooltip}");
+                                        SfTip { text: root.radial-editor-tooltip; }
                                     }
 
                                     // pointer left the surface
@@ -665,7 +664,7 @@ export component MainWindow inherits Window {
                                 colorize: gear-button.has-hover ? #FFFFFF : Sf.text;
                             }
                             Tooltip {
-                                text: @markdown("\{root.settings-button-tooltip}");
+                                SfTip { text: root.settings-button-tooltip; }
                             }
                         }
                     }
