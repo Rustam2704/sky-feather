@@ -116,7 +116,8 @@ public sealed class PenProfileResolver
     /// Finds the input binding (device-match keyword + report layout) for the
     /// connected pen we know how to parse, or null if none is connected. Only
     /// devices with a layout in <see cref="KnownPenProfiles.LayoutByPathKeyword"/>
-    /// can have their buttons captured today.
+    /// can have their buttons captured today. The layout's X/Y/pressure maxima are the
+    /// ones the device declares, where it declares them.
     /// </summary>
     public PenInputBinding? ResolveActiveInput()
     {
@@ -125,9 +126,20 @@ public sealed class PenProfileResolver
             var path = SafePath(device);
             foreach (var (keyword, layout) in KnownPenProfiles.LayoutByPathKeyword)
                 if (path.Contains(keyword, StringComparison.OrdinalIgnoreCase))
-                    return new PenInputBinding(keyword, layout);
+                    return new PenInputBinding(keyword, WithDeviceRange(keyword, layout));
         }
         return null;
+    }
+
+    // On Windows one pen is several HidDevices, one per top-level collection, all with the keyword
+    // in their path, so the one that matched first need not be the one that describes the pen.
+    private PenReportLayout WithDeviceRange(string keyword, PenReportLayout layout)
+    {
+        foreach (var device in Devices)
+            if (SafePath(device).Contains(keyword, StringComparison.OrdinalIgnoreCase)
+                && GenericDigitizerProbe.RangeOf(device, layout.ReportId) is { } range)
+                return layout.WithRange(range);
+        return layout;
     }
 
     private static string SafePath(HidDevice device)

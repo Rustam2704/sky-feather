@@ -1,4 +1,5 @@
 using HidSharp;
+using HidSharp.Reports;
 
 namespace SkyFeather.Pens;
 
@@ -35,11 +36,7 @@ public static class GenericDigitizerProbe
             // Only a real pen counts. Require a top-level Pen collection
             // (Digitizer/Pen = 0x000D0002); this rejects touch screens (0x04),
             // touchpads (0x05) and vendor digitizers that merely report X/Y.
-            var isPen = false;
-            foreach (var deviceItem in descriptor.DeviceItems)
-                foreach (var usage in deviceItem.Usages.GetAllValues())
-                    if (usage == UsagePenCollection) isPen = true;
-            if (!isPen) return null;
+            if (!descriptor.DeviceItems.Any(IsPenCollection)) return null;
 
             var buttons = new HashSet<uint>();
             int maxX = 0, maxY = 0, maxPressure = 0;
@@ -68,6 +65,41 @@ public static class GenericDigitizerProbe
             return null;
         }
     }
+
+    /// <summary>
+    /// The X, Y and tip-pressure maxima the device's Pen collection declares for the input report
+    /// with this id; null if it has no such report or its descriptor cannot be read.
+    /// </summary>
+    public static DeclaredRange? RangeOf(HidDevice device, byte reportId)
+    {
+        try
+        {
+            var reports = device.GetReportDescriptor().DeviceItems
+                .Where(IsPenCollection)
+                .SelectMany(item => item.InputReports)
+                .Where(report => report.ReportID == reportId)
+                .ToList();
+            if (reports.Count == 0) return null;
+
+            int maxX = 0, maxY = 0, maxPressure = 0;
+            foreach (var report in reports)
+                foreach (var item in report.DataItems)
+                    foreach (var usage in item.Usages.GetAllValues())
+                        switch (usage)
+                        {
+                            case UsageX: maxX = Math.Max(maxX, item.LogicalMaximum); break;
+                            case UsageY: maxY = Math.Max(maxY, item.LogicalMaximum); break;
+                            case UsageTipPressure: maxPressure = Math.Max(maxPressure, item.LogicalMaximum); break;
+                        }
+            return new DeclaredRange(maxX, maxY, maxPressure);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool IsPenCollection(DeviceItem item) => item.Usages.GetAllValues().Contains(UsagePenCollection);
 
     private static string SafeName(HidDevice device)
     {

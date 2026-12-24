@@ -212,7 +212,7 @@ public sealed class RawButtonReader : IDisposable
                     _inRange = inRange;
                 }
                 // A touch encloses the button changes of its first and last report.
-                var tip = (bits & layout.TipMask) != 0;
+                var tip = layout.IsTouch(bits);
                 if (tip) UpdateTip(true);
                 UpdateButtons((bits & layout.Button0Mask) != 0, (bits & layout.Button1Mask) != 0);
                 if (!tip) UpdateTip(false);

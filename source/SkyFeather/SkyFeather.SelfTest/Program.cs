@@ -79,13 +79,17 @@ Check("text that is no JSON is refused", refused);
 
 // --- pen profiles read from disk --------------------------------------------
 
+// A refused file is not in the lists below, so it has to fail here.
+foreach (var refusal in KnownPenProfiles.Refused)
+    Check($"profile {refusal.File} is used", false, refusal.Reason);
+if (KnownPenProfiles.Refused.Count == 0) Check("every profile file is used", true);
+
 var layouts = KnownPenProfiles.LayoutByPathKeyword;
 Check("at least one pen profile loaded", layouts.Count > 0,
     "Profiles/*.json must sit next to the executable");
 
 foreach (var (keyword, layout) in layouts)
 {
-    Check($"[{keyword}] report id is set", layout.ReportId != 0);
     Check($"[{keyword}] coordinate range is positive",
         layout.MaxX > 0 && layout.MaxY > 0, $"maxX={layout.MaxX} maxY={layout.MaxY}");
     Check($"[{keyword}] tip mask is set", layout.TipMask != 0);
@@ -112,8 +116,6 @@ foreach (var (keyword, capabilities) in KnownPenProfiles.ByPathKeyword)
 {
     Check($"[{keyword}] declares at least one side button",
         capabilities.ButtonCount >= 1, $"got {capabilities.ButtonCount}");
-    Check($"[{keyword}] full-scale pressure is positive",
-        capabilities.MaxPressure > 0, $"got {capabilities.MaxPressure}");
     Check($"[{keyword}] resolves as a built-in profile",
         capabilities.Source == PenProfileSource.Builtin);
 }
@@ -168,6 +170,28 @@ var tabletListed = new OtdProfileIndex
 var listed = Resolver(tabletListed, unlistedPen, tablet).ResolveConnected();
 Check("with no pen read, a listed device wins over an unlisted pen",
     listed is { Source: PenProfileSource.Otd, Name: "Listed tablet" }, $"got {listed.Name}");
+
+// --- the range the device declares -------------------------------------------
+
+// The pen above with the profile's report id, X up to 34468, Y up to 21542 and tip pressure up to 4095.
+var profileLayout = KnownPenProfiles.LayoutByPathKeyword[penKeyword];
+var rangedDescriptor = Convert.FromHexString(
+    "050D0902A10185010920A10009420944095A150025017501950381029505810305010930" +
+    "27A4860000751095018102" + "09312626548102" + "050D093026FF0F8102C0C0");
+rangedDescriptor[7] = profileLayout.ReportId;
+// The same keyword and report id on a touch screen (usage 0x04), whose range must not be taken.
+var touchDescriptor = (byte[])penDescriptor.Clone();
+touchDescriptor[3] = 0x04;
+touchDescriptor[7] = profileLayout.ReportId;
+
+var touchFirst = new FakeHidDevice($@"\\?\hid#{penKeyword}&col01", 0x1111, 0x0001, "Touch", touchDescriptor);
+var rangedPen = new FakeHidDevice($@"\\?\hid#{penKeyword}&col02", 0x1111, 0x0001, "Ranged pen", rangedDescriptor);
+var declared = Resolver(new OtdProfileIndex(), touchFirst, rangedPen).ResolveActiveInput()?.Layout;
+Check("the range the pen declares replaces the profile's",
+    declared == profileLayout with { MaxX = 34468, MaxY = 21542, MaxPressure = 4095 }, $"got {declared}");
+
+var undeclared = Resolver(new OtdProfileIndex(), builtinPen).ResolveActiveInput()?.Layout;
+Check("a pen with another report id leaves the profile's layout", undeclared == profileLayout, $"got {undeclared}");
 
 // --- key capture -------------------------------------------------------------
 

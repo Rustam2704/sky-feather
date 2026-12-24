@@ -2,6 +2,9 @@ using System.Text.Json;
 
 namespace SkyFeather.Pens;
 
+/// <summary>A profile file that was found and is not used, and why.</summary>
+public sealed record ProfileRefusal(string File, string Reason);
+
 /// <summary>
 /// Our own hand-tuned pen profiles, taking priority over the OTD database. Each
 /// profile is a JSON file in the <c>Profiles/</c> folder next to the exe, loaded
@@ -30,12 +33,17 @@ public static class KnownPenProfiles
     /// resolved. Just needs to be non-null; the real one is set on connect.</summary>
     public static readonly PenReportLayout DefaultLayout;
 
+    /// <summary>The profile files that were found and are not used, in the order met.</summary>
+    public static readonly IReadOnlyList<ProfileRefusal> Refused;
+
     static KnownPenProfiles()
     {
         var caps = new Dictionary<string, PenCapabilities>(StringComparer.OrdinalIgnoreCase);
         var layouts = new Dictionary<string, PenReportLayout>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var profile in LoadProfiles())
+        var refused = new List<ProfileRefusal>();
+
+        foreach (var profile in LoadProfiles(refused))
         {
             // Problem has refused a profile without one of these numbers.
             var maxPressure = profile.MaxPressure.GetValueOrDefault();
@@ -46,11 +54,14 @@ public static class KnownPenProfiles
             layouts[profile.PathKeyword] = new PenReportLayout(
                 r.ReportId.GetValueOrDefault(), r.StatusByteOffset, r.Button0Mask.GetValueOrDefault(),
                 r.Button1Mask.GetValueOrDefault(), r.TipMask.GetValueOrDefault(),
-                r.XOffset, r.YOffset, profile.MaxX, profile.MaxY, r.PressureOffset, maxPressure, r.InRangeMask);
+                r.XOffset, r.YOffset, profile.MaxX, profile.MaxY, r.PressureOffset, maxPressure, r.InRangeMask,
+                r.EraserMask);
         }
 
         ByPathKeyword = caps;
         LayoutByPathKeyword = layouts;
+        // Complete only here: the loader is lazy and adds to it while the loop above runs.
+        Refused = refused;
         DefaultLayout = layouts.Values.FirstOrDefault()
             ?? new PenReportLayout(0, 1, 0, 0, 0, 2, 4, 1, 1, -1, 0);
     }
@@ -58,15 +69,16 @@ public static class KnownPenProfiles
     // Shipped profiles first, then the user's. A user profile with the same
     // keyword overwrites the bundled one, and because it lives outside the
     // installation folder it also survives an update.
-    private static IEnumerable<DeviceProfileDto> LoadProfiles()
+    private static IEnumerable<DeviceProfileDto> LoadProfiles(List<ProfileRefusal> refused)
     {
-        foreach (var profile in LoadProfilesFrom(AppPaths.ProfilesDirectory, shipped: true))
+        foreach (var profile in LoadProfilesFrom(AppPaths.ProfilesDirectory, shipped: true, refused))
             yield return profile;
-        foreach (var profile in LoadProfilesFrom(AppPaths.UserProfilesDirectory, shipped: false))
+        foreach (var profile in LoadProfilesFrom(AppPaths.UserProfilesDirectory, shipped: false, refused))
             yield return profile;
     }
 
-    private static IEnumerable<DeviceProfileDto> LoadProfilesFrom(string directory, bool shipped)
+    private static IEnumerable<DeviceProfileDto> LoadProfilesFrom(
+        string directory, bool shipped, List<ProfileRefusal> refused)
     {
         var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
         if (!Directory.Exists(directory))
@@ -84,12 +96,14 @@ public static class KnownPenProfiles
                 if (Problem(dto) is { } problem)
                 {
                     Log.Write("PROFILE", $"Profile {file} is not used: {problem}");
+                    refused.Add(new ProfileRefusal(file, problem));
                     dto = null;
                 }
             }
             catch (Exception ex)
             {
                 Log.Write("PROFILE", $"Failed to load profile {file}", ex);
+                refused.Add(new ProfileRefusal(file, ex.Message));
             }
             if (dto is not null) yield return dto;
         }
