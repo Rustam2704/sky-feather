@@ -32,6 +32,7 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="ButtonProbe" />
+    <InternalsVisibleTo Include="SkyFeather.SelfTest" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Velopack" Version="1.2.0" />

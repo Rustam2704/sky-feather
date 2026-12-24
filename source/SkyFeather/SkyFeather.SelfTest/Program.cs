@@ -5,6 +5,14 @@ using SkyFeather;
 using SkyFeather.Pens;
 using Key = System.Windows.Input.Key;
 
+// The cases for a GitHub Actions runner (CiCases.cs), one per process.
+if (args is ["--ci-list"])
+{
+    foreach (var name in CiCases.Names) Console.WriteLine(name);
+    return 0;
+}
+if (args is ["--ci-case", var ciCase]) return CiCases.Run(ciCase);
+
 // Standalone sanity checks for the parts of Sky Feather that need no hardware:
 // the configuration defaults and the pen profiles loaded from Profiles/*.json.
 // This project is deliberately NOT part of the application build — run it by

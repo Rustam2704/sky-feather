@@ -199,6 +199,13 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Publish the app (self-contained, win-x64)
         run: dotnet publish SkyFeather.App.csproj -c Release -r win-x64 --self-contained -o publish
+      # Both before anything is packed or installed: they use this account's Sky Feather folders and leave them empty.
+      - name: The logic checks pass on a real Windows
+        shell: pwsh
+        run: ../scripts/Test-Logic.ps1
+      - name: The scripts work under Windows PowerShell 5.1
+        shell: powershell
+        run: ../scripts/Test-Scripts.ps1 -Build publish
       - name: Previous release (for the delta)
         run: vpk download github --repoUrl "https://github.com/$GITHUB_REPOSITORY" -o Releases
       - name: Pack
