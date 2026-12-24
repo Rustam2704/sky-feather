@@ -82,9 +82,22 @@ if ($PSCmdlet.ShouldProcess($installedExe, 'Install Sky Feather and start it')) 
         Where-Object State -NE 'Disabled').Count -gt 0
     Unregister-ScheduledTask -TaskName 'SkyFeather' -Confirm:$false -ErrorAction SilentlyContinue
 
-    # The same value as AutoStartManager writes. An entry that the person removed must not come back.
+    # The same value as AutoStartManager writes. An entry that the person removed must not come back, and a
+    # command of the person's own stays. As AutoStartManager.IsPersonsCommand tells them: a command whose
+    # program is a sky-feather.exe, of any copy, is ours.
     $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-    if ($firstInstall -or $taskWasOn -or ((Get-Item -LiteralPath $runKey).GetValueNames() -contains 'SkyFeather')) {
+    $key = Get-Item -LiteralPath $runKey
+    $hasEntry = $key.GetValueNames() -contains 'SkyFeather'
+    $entry = [string]$key.GetValue('SkyFeather')
+    $program = $entry.Trim()
+    if ($program.StartsWith('"')) { $program = ($program.Substring(1) -split '"', 2)[0] }
+    elseif ($program -match '^(.*?\.exe)(\s|$)') { $program = $Matches[1] }
+    else { $program = ($program -split '\s+', 2)[0] }
+    $ownEntry = (($program -split '[\\/]')[-1]) -ieq 'sky-feather.exe'
+    # An empty value is nobody's command (IsPersonsCommand).
+    if ($hasEntry -and -not $ownEntry -and -not [string]::IsNullOrWhiteSpace($entry)) {
+        Write-Output "The autostart entry is your own command and was not changed: $entry"
+    } elseif ($firstInstall -or $taskWasOn -or $hasEntry) {
         New-ItemProperty -Path $runKey -Name 'SkyFeather' -PropertyType String -Value ('"' + $installedExe + '" --autostart') -Force | Out-Null
     }
     if ($firstInstall) {
