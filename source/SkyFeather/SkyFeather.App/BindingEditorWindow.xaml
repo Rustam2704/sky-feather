@@ -23,7 +23,7 @@
       <Grid.ColumnDefinitions><ColumnDefinition Width="115"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
       <TextBlock x:Name="ValueLabel" Text="Parameter" VerticalAlignment="Top" Margin="0,7,0,0"/>
       <TextBox x:Name="BindingValue" Grid.Column="1" Padding="7,5" VerticalAlignment="Top"
-               PreviewKeyDown="BindingValue_OnPreviewKeyDown"/>
+               PreviewKeyDown="BindingValue_OnPreviewKeyDown" PreviewKeyUp="BindingValue_OnPreviewKeyUp"/>
       <Button x:Name="BrowseButton" Grid.Column="2" Content="Browse…" Padding="12,5" Margin="8,0,0,0" VerticalAlignment="Top" Click="Browse_OnClick"/>
       <Button x:Name="CaptureButton" Grid.Column="2" Content="Capture" Padding="12,5" Margin="8,0,0,0"
               VerticalAlignment="Top" Visibility="Collapsed" Click="Capture_OnClick"/>

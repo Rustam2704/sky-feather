@@ -196,7 +196,13 @@ public partial class MainWindow : Window
     }
 
 
-    private void ShowSettings() { Show(); WindowState = WindowState.Normal; Activate(); }
+    internal void ShowSettings()
+    {
+        ReadAutoStart();
+        Show();
+        WindowState = WindowState.Normal;
+        Activate();
+    }
 
     // The window is borderless (transparent), so the top bar acts as the title bar.
     private void TopBar_OnMouseDown(object sender, MouseButtonEventArgs e)
@@ -287,9 +293,8 @@ public partial class MainWindow : Window
     private void Language_OnClick(object sender, RoutedEventArgs e)
     {
         if (sender is not MenuItem { Tag: string language }) return;
-        _config.Language = language;
+        if (!TrySave(config => config.Language = language)) return;
         Localization.SetLanguage(language);
-        _config.Save();
         ApplyLocalization();
         RefreshBindingUi();
         RefreshPenList(new PenProfileResolver(_otdIndex));
@@ -372,6 +377,25 @@ public partial class MainWindow : Window
     {
         UpdateAutoStartUi();
         MarkDirty();
+    }
+
+    // Shows the autostart entry as it is now: Task Manager can switch it too. Not while
+    // the toggle holds a change that is not saved yet; returns whether it does.
+    private bool ReadAutoStart()
+    {
+        if ((AutoStartToggle.IsChecked == true) != _config.AutoStartEnabled) return true;
+        _config.AutoStartEnabled = AutoStartManager.IsEnabled();
+        ShowAutoStart(_config.AutoStartEnabled);
+        return false;
+    }
+
+    // Sets the toggle without marking a change of the person's.
+    private void ShowAutoStart(bool enabled)
+    {
+        var ready = _settingsReady;
+        _settingsReady = false;
+        AutoStartToggle.IsChecked = enabled;
+        _settingsReady = ready;
     }
 
     private void UpdateAutoStartUi()

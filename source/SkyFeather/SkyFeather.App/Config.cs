@@ -63,6 +63,14 @@ public sealed class Config
             if (LeftOver(Radial[i].Kind, Radial[i].Value)) Radial[i] = Radial[i] with { Value = "" };
     }
 
+    /// <summary>A copy that can be changed without the pen threads seeing it.</summary>
+    public Config Clone()
+    {
+        var copy = (Config)MemberwiseClone();
+        copy.Radial = [.. Radial];
+        return copy;
+    }
+
     public void Save()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);

@@ -8,6 +8,9 @@ namespace SkyFeather;
 public partial class BindingEditorWindow : Window
 {
     private bool _capturing;
+    // The last key pressed during capture was a modifier: its release ends the capture
+    // with the modifiers alone.
+    private bool _modifiersAlone;
     private string _beforeCapture = "";
     private ActionKind _shownKind;
     private sealed record Choice(string Label, ActionKind Kind) { public override string ToString() => Label; }
@@ -76,6 +79,7 @@ public partial class BindingEditorWindow : Window
     {
         if (!_capturing) _beforeCapture = BindingValue.Text;
         _capturing = true;
+        _modifiersAlone = false;
         BindingValue.Text = Localization.T("PressShortcut");
         BindingValue.Focus();
     }
@@ -86,15 +90,48 @@ public partial class BindingEditorWindow : Window
         e.Handled = true;
 
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
-        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift or
-            Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin) return;
+        _modifiersAlone = ModifierOf(key) != ModifierKeys.None;
+        if (!_modifiersAlone) EndCapture(Keyboard.Modifiers, KeyToken(key));
+    }
 
+    private void BindingValue_OnPreviewKeyUp(object sender, KeyEventArgs e)
+    {
+        if (!_capturing) return;
+        e.Handled = true;
+
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        // Windows announces only the release of Print Screen.
+        if (key == Key.PrintScreen)
+        {
+            EndCapture(Keyboard.Modifiers, KeyToken(key));
+            return;
+        }
+        var released = ModifierOf(key);
+        if (released == ModifierKeys.None || !_modifiersAlone) return;
+        _modifiersAlone = false;
+        var held = Keyboard.Modifiers | released;
+        // Windows keeps many Win shortcuts to itself and only the Win key arrives here:
+        // a lone WIN would be a chord nobody meant.
+        if (!held.HasFlag(ModifierKeys.Windows)) EndCapture(held, null);
+    }
+
+    private static ModifierKeys ModifierOf(Key key) => key switch
+    {
+        Key.LeftCtrl or Key.RightCtrl => ModifierKeys.Control,
+        Key.LeftShift or Key.RightShift => ModifierKeys.Shift,
+        Key.LeftAlt or Key.RightAlt => ModifierKeys.Alt,
+        Key.LWin or Key.RWin => ModifierKeys.Windows,
+        _ => ModifierKeys.None
+    };
+
+    private void EndCapture(ModifierKeys held, string? token)
+    {
         var parts = new List<string>();
-        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) parts.Add("CTRL");
-        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)) parts.Add("SHIFT");
-        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)) parts.Add("ALT");
-        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Windows)) parts.Add("WIN");
-        parts.Add(KeyToken(key));
+        if (held.HasFlag(ModifierKeys.Control)) parts.Add("CTRL");
+        if (held.HasFlag(ModifierKeys.Shift)) parts.Add("SHIFT");
+        if (held.HasFlag(ModifierKeys.Alt)) parts.Add("ALT");
+        if (held.HasFlag(ModifierKeys.Windows)) parts.Add("WIN");
+        if (token is not null) parts.Add(token);
         BindingValue.Text = string.Join('+', parts);
         BindingValue.CaretIndex = BindingValue.Text.Length;
         _capturing = false;
@@ -127,9 +164,18 @@ public partial class BindingEditorWindow : Window
             MessageBox.Show(this, Localization.T("ChordInvalid"), Title, MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
+        // "Copy as path" in Explorer puts the path in quotes.
+        var value = BindingValue.Text.Trim();
+        if (choice.Kind == ActionKind.ScreenClip) value = value.Trim('"');
+        // Only a full path can be checked: Windows itself finds "calc" or opens a link.
+        if (choice.Kind == ActionKind.ScreenClip && Path.IsPathRooted(value) && !File.Exists(value) && !Directory.Exists(value))
+        {
+            MessageBox.Show(this, Localization.T("ProgramMissing"), Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         ResultName = string.IsNullOrWhiteSpace(BindingName.Text) ? choice.Label : BindingName.Text.Trim();
         ResultKind = choice.Kind;
-        ResultValue = BindingValue.Text.Trim();
+        ResultValue = value;
         DialogResult = true;
     }
 }

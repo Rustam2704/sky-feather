@@ -8,6 +8,15 @@ $install = Join-Path $env:LOCALAPPDATA 'SkyFeather'
 $data = Join-Path $env:APPDATA 'SkyFeather'
 $exe = Join-Path $install 'current\sky-feather.exe'
 
+Add-Type -Namespace Native -Name User32 -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string className, string title);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+'@
+function Test-SettingsShown {
+    # NullString: a plain $null reaches the function as an empty class name.
+    $window = [Native.User32]::FindWindow([NullString]::Value, 'Sky Feather')
+    return $window -ne [IntPtr]::Zero -and [Native.User32]::IsWindowVisible($window)
+}
 function Write-OldData {
     New-Item -ItemType Directory -Force (Join-Path $install 'Profiles') | Out-Null
     Set-Content (Join-Path $install 'settings.json') '{ "Language": "RU", "AutoStartEnabled": false }'
@@ -40,6 +49,14 @@ try {
     $app = Start-Process $exe '--autostart' -PassThru
     if ($app.WaitForExit(20000)) { throw "the application ended at start: $($app.ExitCode)" }
     Assert-Data 'the first start after an update'
+
+    # A second start shows the window of the copy in the tray and ends.
+    if (Test-SettingsShown) { throw 'an autostarted copy shows its window' }
+    $second = Start-Process $exe -PassThru
+    if (-not $second.WaitForExit(20000)) { throw 'the second copy keeps running' }
+    for ($i = 0; $i -lt 20 -and -not (Test-SettingsShown); $i++) { Start-Sleep -Milliseconds 500 }
+    if ($app.HasExited -or -not (Test-SettingsShown)) { throw 'the second start did not show the settings window' }
+    Write-Output 'ok: a second start shows the settings window'
     Stop-Process $app
 }
 finally {

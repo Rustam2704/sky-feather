@@ -14,32 +14,67 @@ public partial class MainWindow
         var current = _config.LowerButton;
         var editor = new BindingEditorWindow(Localization.T("LowerTarget"), current.Name, current.Kind, current.Value) { Owner = this };
         if (editor.ShowDialog() != true) return;
-        _config.LowerButton = new ButtonBinding(editor.ResultName, editor.ResultKind, editor.ResultValue);
-        PersistBindings();
+        PersistBindings(config => config.LowerButton = new ButtonBinding(editor.ResultName, editor.ResultKind, editor.ResultValue));
     }
     private void UpperBinding_OnClick(object sender, RoutedEventArgs e)
     {
         var current = _config.UpperButton;
         var editor = new BindingEditorWindow(Localization.T("UpperTarget"), current.Name, current.Kind, current.Value) { Owner = this };
         if (editor.ShowDialog() != true) return;
-        _config.UpperButton = new ButtonBinding(editor.ResultName, editor.ResultKind, editor.ResultValue);
-        PersistBindings();
+        PersistBindings(config => config.UpperButton = new ButtonBinding(editor.ResultName, editor.ResultKind, editor.ResultValue));
     }
     private void Save_OnClick(object sender, RoutedEventArgs e)
     {
-        _config.PressurePreset = (int)PressurePreset.Value;
-        _config.AutoStartEnabled = AutoStartToggle.IsChecked == true;
-        try { AutoStartManager.SetEnabled(_config.AutoStartEnabled); }
-        catch (Exception ex) { Log.Write("AUTOSTART", "Failed to apply autostart on save", ex); }
-        _config.Save();
+        // Without a change here the autostart entry stays as it is: it may have been
+        // switched in Task Manager.
+        Exception? autoStartError = null;
+        if (ReadAutoStart())
+        {
+            try { AutoStartManager.SetEnabled(AutoStartToggle.IsChecked == true); }
+            catch (Exception ex)
+            {
+                Log.Write("AUTOSTART", "Failed to apply autostart on save", ex);
+                autoStartError = ex;
+            }
+        }
+        var enabled = AutoStartManager.IsEnabled();
+        if (!TrySave(config =>
+            {
+                config.PressurePreset = (int)PressurePreset.Value;
+                config.AutoStartEnabled = enabled;
+            })) return;
+        // An autostart that could not be applied is shown as it really is.
+        ShowAutoStart(enabled);
         _radialMenu.Refresh();
         SaveButton.IsEnabled = false;
-        DeviceStatus.Text = Localization.T("SettingsSaved") + Config.ConfigPath;
+        DeviceStatus.Text = autoStartError is null
+            ? Localization.T("SettingsSaved") + Config.ConfigPath
+            : Localization.T("AutostartFailed") + autoStartError.Message;
     }
 
-    private void PersistBindings()
+    // The shared settings change only after the file is written: the pen and the menu
+    // read them, and must not act on settings that a restart would lose.
+    private bool TrySave(Action<Config> change)
     {
-        _config.Save();
+        var copy = _config.Clone();
+        change(copy);
+        try
+        {
+            copy.Save();
+        }
+        catch (Exception ex)
+        {
+            Log.Write("CONFIG", "Settings save failed", ex);
+            DeviceStatus.Text = Localization.T("SettingsSaveFailed") + ex.Message;
+            return false;
+        }
+        change(_config);
+        return true;
+    }
+
+    private void PersistBindings(Action<Config> change)
+    {
+        if (!TrySave(change)) return;
         RefreshBindingUi();
         _radialMenu.Refresh();
         DeviceStatus.Text = Localization.T("BindingSaved");
@@ -97,15 +132,14 @@ public partial class MainWindow
         var current = _config.Radial[index];
         var editor = new BindingEditorWindow($"Radial Menu — {current.Position}", current.Name, current.Kind, current.Value) { Owner = this };
         if (editor.ShowDialog() != true) return;
-        _config.Radial[index] = new RadialBinding(current.Position, editor.ResultName, editor.ResultKind, editor.ResultValue);
-        PersistBindings();
+        PersistBindings(config =>
+            config.Radial[index] = new RadialBinding(current.Position, editor.ResultName, editor.ResultKind, editor.ResultValue));
     }
     private void EditRadialCenter()
     {
         var current = _config.RadialCenter;
         var editor = new BindingEditorWindow($"Radial Menu — {Localization.T("Center")}", current.Name, current.Kind, current.Value) { Owner = this };
         if (editor.ShowDialog() != true) return;
-        _config.RadialCenter = new ButtonBinding(editor.ResultName, editor.ResultKind, editor.ResultValue);
-        PersistBindings();
+        PersistBindings(config => config.RadialCenter = new ButtonBinding(editor.ResultName, editor.ResultKind, editor.ResultValue));
     }
 }

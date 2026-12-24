@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Windows;
 
 namespace SkyFeather;
@@ -6,6 +7,10 @@ public partial class App : System.Windows.Application
 {
     private Mutex? _singleInstance;
     private bool _ownsMutex;
+    // Set by a second launch: the running copy shows its settings window.
+    private const string ShowSettingsEvent = @"Local\SkyFeather.ShowSettings";
+    private EventWaitHandle? _showSettings;
+    private RegisteredWaitHandle? _showSettingsWait;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -18,8 +23,18 @@ public partial class App : System.Windows.Application
             // exiting at once, which would leave the user with nothing running.
             _ownsMutex = _singleInstance.WaitOne(TimeSpan.FromSeconds(15));
         }
+        var autoStarted = Array.Exists(e.Args,
+            argument => argument.Equals(AutoStartManager.AutoStartArgument, StringComparison.OrdinalIgnoreCase));
         if (!_ownsMutex)
         {
+            if (!autoStarted && EventWaitHandle.TryOpenExisting(ShowSettingsEvent, out var running))
+            {
+                // This process was just started by the person, so it may give the right
+                // to come to the front to the copy that is running.
+                AllowSetForegroundWindow(-1);
+                running.Set();
+                running.Dispose();
+            }
             Shutdown();
             return;
         }
@@ -42,12 +57,19 @@ public partial class App : System.Windows.Application
 
         var window = new MainWindow();
         MainWindow = window;
-        if (!Array.Exists(e.Args, argument => argument.Equals(AutoStartManager.AutoStartArgument, StringComparison.OrdinalIgnoreCase))) window.Show();
+        _showSettings = new EventWaitHandle(false, EventResetMode.AutoReset, ShowSettingsEvent);
+        _showSettingsWait = ThreadPool.RegisterWaitForSingleObject(_showSettings,
+            (_, _) => Dispatcher.BeginInvoke(window.ShowSettings), null, Timeout.Infinite, executeOnlyOnce: false);
+        if (!autoStarted) window.Show();
     }
+
+    [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(int processId);
 
     protected override void OnExit(ExitEventArgs e)
     {
         Log.Write("APP", "Stopped");
+        _showSettingsWait?.Unregister(null);
+        _showSettings?.Dispose();
         if (_ownsMutex) _singleInstance?.ReleaseMutex();
         _singleInstance?.Dispose();
         base.OnExit(e);
