@@ -31,11 +31,6 @@ internal static class UpdateService
 
     private const string RepositoryUrl = "https://github.com/Rustam2704/sky-feather";
 
-    // HttpClient's own timeout covers only the time up to the headers: a download whose connection
-    // died silently would never end, and the settings would stay locked. Velopack 1.2.0 reports
-    // progress only every 3 % of the package, so this is the limit for each 3 %, not for each byte.
-    private static readonly TimeSpan SilenceLimit = TimeSpan.FromSeconds(60);
-
     public static string CurrentVersion =>
         typeof(UpdateService).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
 
@@ -72,32 +67,34 @@ internal static class UpdateService
     /// the updater is waiting: the caller must then close the application. On an
     /// error message nothing is installed and the application goes on; a package that
     /// is already downloaded waits for the next check.
+    /// The download has no time limit, the person ends it: after <paramref name="cancel"/>
+    /// is cancelled the method throws OperationCanceledException and starts no updater.
+    /// A cancel that comes once the updater is being started has no effect.
     /// </summary>
-    public static async Task<string?> DownloadAndStartUpdaterAsync(UpdateInfo info, Action<int> progress)
+    public static async Task<string?> DownloadAndStartUpdaterAsync(UpdateInfo info, Action<int> progress,
+        CancellationToken cancel)
     {
-        using var silence = new CancellationTokenSource(SilenceLimit);
         try
         {
             var manager = CreateManager();
-            // Every report renews the deadline. While Velopack applies delta packages locally it does
-            // not look at the token.
-            await manager.DownloadUpdatesAsync(info, percent =>
-            {
-                silence.CancelAfter(SilenceLimit);
-                progress(percent);
-            }, silence.Token).ConfigureAwait(false);
+            await manager.DownloadUpdatesAsync(info, progress, cancel).ConfigureAwait(false);
+            // While Velopack applies delta packages locally it does not look at the token, and may
+            // finish successfully after a cancel.
+            cancel.ThrowIfCancellationRequested();
             manager.WaitExitThenApplyUpdates(info.TargetFullRelease, silent: false, restart: true, [PostUpdateArgument]);
             return null;
         }
-        catch (OperationCanceledException ex) when (silence.IsCancellationRequested)
+        catch (Exception ex) when (!cancel.IsCancellationRequested)
         {
+            // Includes an OperationCanceledException of Velopack's own, such as an HTTP timeout.
             Log.Write("UPDATE", "Update download or apply failed", ex);
-            return "The download made no progress for 60 seconds. Check the connection and try again.";
+            return ex.Message;
         }
         catch (Exception ex)
         {
-            Log.Write("UPDATE", "Update download or apply failed", ex);
-            return ex.Message;
+            // Whatever comes after the person's cancel is the cancel: Velopack may wrap it.
+            Log.Write("UPDATE", "Update download cancelled");
+            throw new OperationCanceledException("Update download cancelled", ex, cancel);
         }
     }
 }

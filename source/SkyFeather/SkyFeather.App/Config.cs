@@ -199,25 +199,68 @@ public sealed class Config
         // settings.json (the next start would take that for a first run), and a failure
         // leaves it as it was. File.Replace is not used: it is not promised to be atomic,
         // and one of its failures leaves the old file renamed.
+        FileStream? old = null;
+        var mayNotRead = false;
         try
         {
-            using (var old = new FileStream(ConfigPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-            using (var copy = File.Create(kept))
-            {
-                old.CopyTo(copy);
-                copy.Flush(true);
-            }
-            Log.Write("CONFIG", $"Previous settings kept as {Path.GetFileName(kept)}");
+            old = new FileStream(ConfigPath, FileMode.Open, FileAccess.Read, FileShare.Read);
         }
         catch (FileNotFoundException)
         {
             // There is no settings.json any more, so there is nothing to keep. No
             // File.Exists first, for the same reason as in Load.
         }
-        File.Move(temporary, ConfigPath, true);
+        catch (UnauthorizedAccessException)
+        {
+            // No right to read it, now or later. An IOException is not caught: another
+            // program holds the file for a moment, and the next save tries again.
+            mayNotRead = true;
+        }
+        if (mayNotRead) ReplaceUnreadable(temporary, kept);
+        else
+        {
+            if (old is not null)
+            {
+                using (old)
+                using (var copy = File.Create(kept))
+                {
+                    old.CopyTo(copy);
+                    copy.Flush(true);
+                }
+                Log.Write("CONFIG", $"Previous settings kept as {Path.GetFileName(kept)}");
+            }
+            File.Move(temporary, ConfigPath, true);
+        }
         // Only now: after a failure the next save tries again.
         KeepAs = null;
         ReadError = null;
+    }
+
+    private static void ReplaceUnreadable(string temporary, string kept)
+    {
+        // Here there IS a moment without settings.json. It is accepted because there is
+        // no other way to keep a file one may not read: a rename needs no right to read.
+        // Overwriting is safe: the name can hold an earlier attempt's copy of this file.
+        File.Move(ConfigPath, kept, true);
+        try
+        {
+            File.Move(temporary, ConfigPath, true);
+        }
+        catch
+        {
+            try
+            {
+                File.Move(kept, ConfigPath);
+            }
+            catch (Exception back)
+            {
+                // The old file stays under the kept name; the next save finds no
+                // settings.json and moves the new one in.
+                Log.Write("CONFIG", $"Previous settings stay as {Path.GetFileName(kept)}", back);
+            }
+            throw;
+        }
+        Log.Write("CONFIG", $"Previous settings kept as {Path.GetFileName(kept)}");
     }
 
     /// <summary>The text that Save writes and Parse reads.</summary>
