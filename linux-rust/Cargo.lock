@@ -4498,7 +4498,7 @@ dependencies = [
 
 [[package]]
 name = "sky-feather"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "blocking",
  "chrono",
@@ -4523,7 +4523,7 @@ dependencies = [
 
 [[package]]
 name = "sky-feather-base"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "chrono",
  "serde",
@@ -4532,7 +4532,7 @@ dependencies = [
 
 [[package]]
 name = "sky-feather-input"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "evdev",
  "libc",
@@ -4547,7 +4547,7 @@ dependencies = [
 
 [[package]]
 name = "sky-feather-multipen"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "sky-feather-base",
  "sky-feather-input",
@@ -4555,7 +4555,7 @@ dependencies = [
 
 [[package]]
 name = "sky-feather-pens"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "chrono",
  "flate2",
@@ -4568,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "sky-feather-radial"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "cosmic-text",
  "sky-feather-base",
@@ -4580,7 +4580,7 @@ dependencies = [
 
 [[package]]
 name = "sky-feather-tools"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "chrono",
  "sky-feather-base",
