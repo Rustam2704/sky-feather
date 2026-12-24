@@ -37,6 +37,8 @@ internal static class Program
 
     private static void Setup()
     {
+        Log($"Every key pressed anywhere while this window is open is written, with the time, to the file {LogPath}");
+        Log("Do not type passwords. Delete the file when the diagnosis is done.");
         Log("=== Raw input device inventory ===");
         var pairs = new HashSet<(ushort Page, ushort Usage)>();
 
