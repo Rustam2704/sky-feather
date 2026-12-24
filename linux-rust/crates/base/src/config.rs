@@ -1,10 +1,11 @@
 //! Translation of `Config.cs`. The JSON keeps the original's shape (PascalCase
 //! keys, enums as strings, unknown fields ignored, every field defaulted), so
 //! the compatibility contract in `docs/updates.md` holds here too. What this build does not
-//! know (a newer build's fields and action names) is kept and written back.
+//! know (a newer build's fields and action names) is kept and written back. A known field
+//! with an unusable value costs that field only, which takes its default.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -27,9 +28,9 @@ pub struct Config {
     /// fresh install. Used to apply on-by-default preferences exactly once.
     #[serde(skip)]
     pub is_fresh_install: bool,
-    /// Set when a settings file existed but could not be read: the file was renamed to
-    /// this backup and defaults are in use. NOT a fresh install (`is_fresh_install` stays
-    /// false), so on-by-default preferences are not applied again.
+    /// Set when a settings file did not parse and was renamed to this backup: defaults are
+    /// in use. NOT a fresh install (`is_fresh_install` stays false), so on-by-default
+    /// preferences are not applied again.
     #[serde(skip)]
     pub recovered_from: Option<PathBuf>,
     pub language: String,
@@ -51,12 +52,15 @@ pub struct Config {
 }
 
 /// What is still to be kept or named of the settings file of this start. It lasts until a save has succeeded.
+/// The paths are named at the load, so that what is told then is what the save does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Keep {
-    /// The file could not be read: it is moved aside.
-    Unread,
-    /// Its ring has another number of sectors, which memory does not hold: it is copied.
-    Ring,
+    /// The file could not be read: it is moved aside to here.
+    Unread(PathBuf),
+    /// The file does not parse and could not be renamed at the load: it is moved aside to here.
+    Bad(PathBuf),
+    /// Its ring has another number of sectors, which memory does not hold: it is copied to here.
+    Ring(PathBuf),
     /// The unread file was moved here by a save that then failed: still to be named.
     MovedTo(PathBuf),
 }
@@ -97,20 +101,26 @@ impl Config {
 
     /// Loads the settings. No file: a fresh install (`is_fresh_install`). A file that cannot be
     /// read is left where it is: defaults are used, `Problem::ConfigUnread` is reported and the
-    /// first save moves it to `<name>.unread-<YYYYMMDD-HHMMSS>`. A file that was read and does
-    /// not parse is renamed to `<name>.bad-<YYYYMMDD-HHMMSS>`, defaults are used,
-    /// `recovered_from` holds the backup path and `Problem::Config` is reported. Neither of the
-    /// two is a fresh install. A ring of another number of sectors (a newer build's) is replaced by
-    /// the default one in memory only; the first save copies the file to `<name>.ring-<YYYYMMDD-HHMMSS>`.
+    /// first save moves it to `<name>.unread-<YYYYMMDD-HHMMSS>`. A file that is no JSON object
+    /// is renamed to `<name>.bad-<YYYYMMDD-HHMMSS>`, defaults are used, `recovered_from` holds
+    /// the backup path and `Problem::Config` is reported; if the rename fails,
+    /// `Problem::ConfigBad` is reported and the first save moves the file there. None of these
+    /// is a fresh install. A known field with an unusable value takes its default. A ring of
+    /// another number of sectors (a newer build's) is replaced by the default one in memory
+    /// only: `Problem::ConfigRing` is reported and the first save copies the file to
+    /// `<name>.ring-<YYYYMMDD-HHMMSS>`. The reported names are those the save uses.
     pub fn load() -> Config {
-        let (config, unread) = Self::load_from(&Self::config_path(), &mut keep_state());
+        let mut keep = keep_state();
+        let (config, unread) = Self::load_from(&Self::config_path(), &mut keep);
         match &config.recovered_from {
             Some(backup) => health::report(Problem::Config, backup.display().to_string()),
             None => health::clear(Problem::Config),
         }
-        match unread {
-            Some(error) => health::report(Problem::ConfigUnread, error),
-            None => health::clear(Problem::ConfigUnread),
+        for (problem, detail) in told(keep.as_ref(), unread) {
+            match detail {
+                Some(detail) => health::report(problem, detail),
+                None => health::clear(problem),
+            }
         }
         config
     }
@@ -126,21 +136,27 @@ impl Config {
             }
             Err(error) => {
                 crate::log::write_err("CONFIG", "Settings could not be read; defaults loaded", &error);
-                *keep = Some(Keep::Unread);
+                *keep = Some(Keep::Unread(dated_path(path, "unread", chrono::Local::now())));
                 (Config::default(), Some(error.to_string()))
             }
         }
     }
 
-    /// The settings in `bytes`, read from `path`; bytes that do not parse are set aside.
+    /// The settings in `bytes`, read from `path`; bytes that are no JSON object are set aside.
     fn parse(path: &Path, bytes: &[u8], keep: &mut Option<Keep>) -> Config {
-        match serde_json::from_slice::<Config>(json_file::text(bytes)) {
+        let read = serde_json::from_slice::<Map<String, Value>>(json_file::text(bytes)).and_then(|mut file| {
+            for field in mend(&mut file) {
+                crate::log::write("CONFIG", &format!("{field} has an unusable value; the default is used"));
+            }
+            serde_json::from_value::<Config>(Value::Object(file))
+        });
+        match read {
             Ok(mut loaded) => {
                 let defaults = default_radial();
                 if loaded.radial.len() != defaults.len() {
                     // A file without a ring has the default one here already; an empty one holds nothing.
                     if !loaded.radial.is_empty() {
-                        *keep = Some(Keep::Ring);
+                        *keep = Some(Keep::Ring(dated_path(path, "ring", chrono::Local::now())));
                     }
                     loaded.radial = defaults;
                 } else {
@@ -158,9 +174,10 @@ impl Config {
                 match fs::rename(path, &backup) {
                     Ok(()) => Config { recovered_from: Some(backup), ..Config::default() },
                     Err(rename_error) => {
-                        // The file stays where it is, so the next save would replace it: say so.
+                        // The file stays where it is: the first save moves it, or fails.
                         crate::log::write_err("CONFIG", "Could not set the bad settings aside", &rename_error);
-                        Config { recovered_from: Some(path.to_path_buf()), ..Config::default() }
+                        *keep = Some(Keep::Bad(backup));
+                        Config::default()
                     }
                 }
             }
@@ -176,6 +193,8 @@ impl Config {
     fn save_to(&self, path: &Path, keep: &mut Option<Keep>) -> std::io::Result<()> {
         let kept = self.write_to(path, keep)?;
         health::clear(Problem::ConfigUnread);
+        health::clear(Problem::ConfigBad);
+        health::clear(Problem::ConfigRing);
         if let Some(kept) = kept {
             health::report(Problem::Config, kept.display().to_string());
         }
@@ -183,7 +202,7 @@ impl Config {
         Ok(())
     }
 
-    /// Returns where an unread file was moved to, from the one save that succeeded, also when an earlier,
+    /// Returns where an unread or bad file was moved to, from the one save that succeeded, also when an earlier,
     /// failed one moved it. The new one is complete under its temporary name before the old one is moved or
     /// copied, so a full disk leaves what was there in its place.
     fn write_to(&self, path: &Path, keep: &mut Option<Keep>) -> std::io::Result<Option<PathBuf>> {
@@ -207,25 +226,34 @@ impl Config {
     }
 }
 
-/// Before a write over a file of which something must be kept: moves an unread file aside and returns
+/// What the load says of a file that is still to be kept: for each problem its detail, `None` to clear it.
+fn told(keep: Option<&Keep>, unread: Option<String>) -> [(Problem, Option<String>); 3] {
+    let (mut not_read, mut bad, mut ring) = (None, None, None);
+    match keep {
+        Some(Keep::Unread(name)) => not_read = unread.map(|error| format!("{}; {error}", name.display())),
+        Some(Keep::Bad(name)) => bad = Some(name.display().to_string()),
+        Some(Keep::Ring(name)) => ring = Some(name.display().to_string()),
+        Some(Keep::MovedTo(_)) | None => {}
+    }
+    [(Problem::ConfigUnread, not_read), (Problem::ConfigBad, bad), (Problem::ConfigRing, ring)]
+}
+
+/// Before a write over a file of which something must be kept: moves an unread or bad file aside and returns
 /// where to (again if an earlier save moved it and then failed), or copies one with another ring. A move or
 /// copy that fails fails the save, so the file is never written over. A file that is gone needs neither.
 fn keep_old(path: &Path, keep: &mut Option<Keep>) -> std::io::Result<Option<PathBuf>> {
-    let now = chrono::Local::now();
     let done = match keep {
         None => return Ok(None),
         Some(Keep::MovedTo(aside)) => return Ok(Some(aside.clone())),
-        Some(Keep::Unread) => {
-            let aside = dated_path(path, "unread", now);
-            fs::rename(path, &aside).map(|()| Some(aside))
+        Some(Keep::Unread(aside) | Keep::Bad(aside)) => {
+            fs::rename(path, aside.as_path()).map(|()| Some(aside.clone()))
         }
-        Some(Keep::Ring) => {
-            let copy = dated_path(path, "ring", now);
-            match fs::copy(path, &copy) {
+        Some(Keep::Ring(copy)) => {
+            match fs::copy(path, copy.as_path()) {
                 Ok(_) => {
                     // On the disk before the rename over the original: a power cut must not leave an empty copy
                     // next to the new file. Its errors never mean "the original is gone", so they leave here.
-                    sync_with_folder(&copy)?;
+                    sync_with_folder(copy)?;
                     let message = format!("The ring of another length is kept in {}", copy.display());
                     crate::log::write("CONFIG", &message);
                     Ok(None)
@@ -261,6 +289,95 @@ fn dated_path(path: &Path, mark: &str, now: chrono::DateTime<chrono::Local>) -> 
     path.with_file_name(name)
 }
 
+/// Makes every known field of the file one the program can take: a number is rounded, an unusable value is
+/// removed, so that its default applies. Returns the names of those removed or replaced. Unknown fields stay.
+fn mend(file: &mut Map<String, Value>) -> Vec<String> {
+    let mut mended = Vec::new();
+    for key in ["AutoStartEnabled", "AutoStartDefaultOwed", "SystemTitleBar", "PressureCustom"] {
+        mend_field(file, "", key, usable_switch, &mut mended);
+    }
+    for key in ["Version", "PressurePreset"] {
+        mend_field(file, "", key, usable_i32, &mut mended);
+    }
+    mend_field(file, "", "Language", usable_text, &mut mended);
+    mend_field(file, "", "HoldDelayMs", usable_delay, &mut mended);
+    for key in ["LowerButton", "UpperButton", "LowerButtonHold", "UpperButtonHold", "RadialCenter"] {
+        mend_field(file, "", key, usable_object, &mut mended);
+        if let Some(Value::Object(binding)) = file.get_mut(key) {
+            mend_binding(binding, &format!("{key}."), &mut mended);
+        }
+    }
+    mend_field(file, "", "Radial", usable_array, &mut mended);
+    let Some(Value::Array(ring)) = file.get_mut("Radial") else { return mended };
+    let defaults = default_radial();
+    if ring.len() != defaults.len() {
+        // Replaced as a whole and kept in its copy: only its length counts.
+        ring.fill(Value::Object(Map::new()));
+        return mended;
+    }
+    for (index, (sector, default)) in ring.iter_mut().zip(defaults).enumerate() {
+        if let Value::Object(fields) = sector {
+            let at = format!("Radial[{index}].");
+            mend_field(fields, &at, "Position", usable_text, &mut mended);
+            mend_binding(fields, &at, &mut mended);
+        } else {
+            *sector = serde_json::json!({
+                "Position": default.position, "Name": default.name,
+                "Kind": default.kind.name(), "Value": default.value,
+            });
+            mended.push(format!("Radial[{index}]"));
+        }
+    }
+    mended
+}
+
+fn mend_binding(binding: &mut Map<String, Value>, at: &str, mended: &mut Vec<String>) {
+    mend_field(binding, at, "Name", usable_text, mended);
+    mend_field(binding, at, "Kind", usable_kind, mended);
+    mend_field(binding, at, "Value", usable_text, mended);
+}
+
+/// `usable` gives the value to read for the one in the file, or `None` if there is none.
+fn mend_field(
+    object: &mut Map<String, Value>,
+    at: &str,
+    key: &str,
+    usable: fn(&Value) -> Option<Value>,
+    mended: &mut Vec<String>,
+) {
+    let Some(value) = object.get_mut(key) else { return };
+    match usable(value) {
+        Some(read) => *value = read,
+        None => {
+            object.remove(key);
+            mended.push(format!("{at}{key}"));
+        }
+    }
+}
+
+fn usable_switch(value: &Value) -> Option<Value> { value.is_boolean().then(|| value.clone()) }
+
+fn usable_text(value: &Value) -> Option<Value> { value.is_string().then(|| value.clone()) }
+
+fn usable_object(value: &Value) -> Option<Value> { value.is_object().then(|| value.clone()) }
+
+fn usable_array(value: &Value) -> Option<Value> { value.is_array().then(|| value.clone()) }
+
+/// A name, or a whole number as the Windows program's enum counts.
+fn usable_kind(value: &Value) -> Option<Value> {
+    (value.is_string() || value.as_f64().is_some_and(|n| n.fract() == 0.0)).then(|| value.clone())
+}
+
+fn usable_i32(value: &Value) -> Option<Value> {
+    let number = value.as_f64()?.round();
+    (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&number).then(|| Value::from(number as i32))
+}
+
+/// Any number: the clamp of the load bounds it.
+fn usable_delay(value: &Value) -> Option<Value> {
+    value.as_f64().map(|n| Value::from(n.round().clamp(0.0, f64::from(u32::MAX)) as u32))
+}
+
 fn default_radial() -> Vec<RadialBinding> {
     vec![
         RadialBinding::new("North", "Screenshot", ActionKind::ScreenClip, ""),
@@ -274,8 +391,8 @@ fn default_radial() -> Vec<RadialBinding> {
     ]
 }
 
-/// An action name this build does not know (written by a newer build) reads as `None`, so one
-/// new action does not make the whole file unreadable. A binding keeps the name it did not know.
+/// An action this build does not know (written by a newer build) reads as `None`, so one new
+/// action does not make the whole file unreadable. A binding keeps the name or number it did not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(from = "String")]
 pub enum ActionKind {
@@ -289,17 +406,23 @@ pub enum ActionKind {
 
 impl From<String> for ActionKind {
     fn from(name: String) -> Self {
-        match name.as_str() {
-            "Keys" => Self::Keys,
-            "ScreenClip" => Self::ScreenClip,
-            "RadialMenu" => Self::RadialMenu,
-            "RightClick" => Self::RightClick,
-            _ => Self::None,
-        }
+        Self::named(&name).unwrap_or_default()
     }
 }
 
 impl ActionKind {
+    /// In the order of the Windows program's enum: a number in the file is an index here.
+    const ALL: [Self; 5] = [Self::None, Self::Keys, Self::ScreenClip, Self::RadialMenu, Self::RightClick];
+
+    /// The action of a name, in any ASCII case.
+    fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name().eq_ignore_ascii_case(name))
+    }
+
+    fn numbered(number: f64) -> Option<Self> {
+        Self::ALL.into_iter().zip(0_u8..).find(|(_, index)| f64::from(*index) == number).map(|(kind, _)| kind)
+    }
+
     /// The name in the file.
     fn name(self) -> &'static str {
         match self {
@@ -312,22 +435,26 @@ impl ActionKind {
     }
 }
 
-/// What a binding holds of a newer build: an action name this one does not know, and fields.
+/// What a binding holds of a newer build: an action name or number this one does not know, and fields.
 #[derive(Debug, Clone, PartialEq, Default)]
 struct Kept {
-    kind: Option<String>,
+    kind: Option<Value>,
     fields: BTreeMap<String, Value>,
 }
 
 impl Kept {
-    fn read(kind: String, fields: BTreeMap<String, Value>) -> (ActionKind, Self) {
-        let known = ActionKind::from(kind.clone());
-        let unknown = (!kind.is_empty() && kind != known.name()).then_some(kind);
-        (known, Self { kind: unknown, fields })
+    fn read(kind: Value, fields: BTreeMap<String, Value>) -> (ActionKind, Self) {
+        let (known, holds_a_name) = match &kind {
+            Value::String(name) => (ActionKind::named(name), !name.is_empty()),
+            Value::Number(number) => (number.as_f64().and_then(ActionKind::numbered), true),
+            _ => (None, false),
+        };
+        let unknown = (known.is_none() && holds_a_name).then_some(kind);
+        (known.unwrap_or_default(), Self { kind: unknown, fields })
     }
 
-    /// The action name to write for a binding that acts as `kind`.
-    fn kind_name(&self, kind: ActionKind) -> String {
+    /// The action to write for a binding that acts as `kind`.
+    fn written_kind(&self, kind: ActionKind) -> Value {
         match &self.kind {
             Some(unknown) if kind == ActionKind::None => unknown.clone(),
             _ => kind.name().into(),
@@ -367,7 +494,7 @@ impl ButtonBinding {
 #[serde(rename_all = "PascalCase", default)]
 struct ButtonShape {
     name: String,
-    kind: String,
+    kind: Value,
     value: String,
     #[serde(flatten)]
     fields: BTreeMap<String, Value>,
@@ -382,7 +509,7 @@ impl From<ButtonShape> for ButtonBinding {
 
 impl From<ButtonBinding> for ButtonShape {
     fn from(binding: ButtonBinding) -> Self {
-        let kind = binding.kept.kind_name(binding.kind);
+        let kind = binding.kept.written_kind(binding.kind);
         Self { name: binding.name, kind, value: binding.value, fields: binding.kept.fields }
     }
 }
@@ -421,7 +548,7 @@ impl RadialBinding {
 struct RadialShape {
     position: String,
     name: String,
-    kind: String,
+    kind: Value,
     value: String,
     #[serde(flatten)]
     fields: BTreeMap<String, Value>,
@@ -436,7 +563,7 @@ impl From<RadialShape> for RadialBinding {
 
 impl From<RadialBinding> for RadialShape {
     fn from(binding: RadialBinding) -> Self {
-        let kind = binding.kept.kind_name(binding.kind);
+        let kind = binding.kept.written_kind(binding.kind);
         Self { position: binding.position, name: binding.name, kind, value: binding.value, fields: binding.kept.fields }
     }
 }
@@ -555,7 +682,7 @@ mod tests {
         fs::write(path.join("inside"), "old").unwrap();
         let mut keep = None;
         let (config, error) = Config::load_from(&path, &mut keep);
-        assert!(keep == Some(Keep::Unread) && error.is_some());
+        assert!(matches!(keep, Some(Keep::Unread(_))) && error.is_some());
         assert!(!config.is_fresh_install && config.recovered_from.is_none());
         assert!(path.is_dir(), "not set aside at load");
 
@@ -576,9 +703,9 @@ mod tests {
         fs::write(&path, "old").unwrap();
         // The temporary file cannot be created, as on a full disk.
         fs::create_dir(dir.join("settings.json.tmp")).unwrap();
-        let mut keep = Some(Keep::Unread);
+        let mut keep = Some(Keep::Unread(dir.join("aside")));
         assert!(Config::default().write_to(&path, &mut keep).is_err());
-        assert_eq!(keep, Some(Keep::Unread));
+        assert_eq!(keep, Some(Keep::Unread(dir.join("aside"))));
         assert_eq!(fs::read_to_string(&path).unwrap(), "old");
         let _ = fs::remove_dir_all(dir);
     }
@@ -587,9 +714,12 @@ mod tests {
     fn a_move_that_fails_fails_the_save() {
         let dir = dir("stuck");
         fs::write(dir.join("file"), "").unwrap();
-        let mut keep = Some(Keep::Unread);
-        assert!(keep_old(&dir.join("file").join("settings.json"), &mut keep).is_err());
-        assert_eq!(keep, Some(Keep::Unread));
+        let path = dir.join("file").join("settings.json");
+        for before in [Keep::Unread(dir.join("aside")), Keep::Bad(dir.join("aside"))] {
+            let mut keep = Some(before.clone());
+            assert!(keep_old(&path, &mut keep).is_err());
+            assert_eq!(keep, Some(before));
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -634,7 +764,7 @@ mod tests {
         let path = dir.join("settings.json");
         for text in ["{}", r#"{"Radial":[]}"#] {
             fs::write(&path, text).unwrap();
-            let mut keep = Some(Keep::Ring);
+            let mut keep = Some(Keep::Ring(dir.join("stale")));
             let (config, _) = Config::load_from(&path, &mut keep);
             assert_eq!(config.radial, default_radial());
             assert_eq!(keep, None, "{text}");
@@ -681,15 +811,19 @@ mod tests {
         let named = |file: &Path| health::active().contains(&(Problem::Config, file.display().to_string()));
 
         // The person removed the file that could not be read.
-        let mut keep = Some(Keep::Unread);
+        let mut keep = Some(Keep::Unread(dir.join("gone")));
         health::report(Problem::ConfigUnread, "denied");
+        health::report(Problem::ConfigBad, "name");
+        health::report(Problem::ConfigRing, "name");
         config.save_to(&path, &mut keep).unwrap();
         assert!(!unread());
+        let ended = [Problem::ConfigBad, Problem::ConfigRing];
+        assert!(health::active().iter().all(|(problem, _)| !ended.contains(problem)));
         assert_eq!(keep, None);
 
         // An earlier save moved the file and then failed at its last rename.
         fs::write(&path, "old").unwrap();
-        keep = Some(Keep::Unread);
+        keep = Some(Keep::Unread(dir.join("moved")));
         health::report(Problem::ConfigUnread, "denied");
         let aside = keep_old(&path, &mut keep).unwrap().expect("moved aside");
         assert!(!path.exists());
@@ -702,6 +836,161 @@ mod tests {
         assert_eq!(fs::read_to_string(&aside).unwrap(), "old");
 
         health::clear(Problem::Config);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn loaded(name: &str, text: &str) -> Config {
+        let dir = dir(name);
+        let path = dir.join("settings.json");
+        fs::write(&path, text).unwrap();
+        let (config, _) = Config::load_from(&path, &mut None);
+        let _ = fs::remove_dir_all(dir);
+        config
+    }
+
+    fn mended(file: &Value) -> Vec<String> {
+        mend(&mut file.as_object().unwrap().clone())
+    }
+
+    #[test]
+    fn a_wrong_type_costs_only_that_field() {
+        let own = Config {
+            version: 7,
+            auto_start_enabled: false,
+            auto_start_default_owed: true,
+            language: "DE".into(),
+            system_title_bar: false,
+            pressure_preset: 5,
+            pressure_custom: true,
+            lower_button: ButtonBinding::new("a", ActionKind::Keys, "A"),
+            upper_button: ButtonBinding::new("b", ActionKind::Keys, "B"),
+            lower_button_hold: ButtonBinding::new("c", ActionKind::Keys, "C"),
+            upper_button_hold: ButtonBinding::new("d", ActionKind::Keys, "D"),
+            hold_delay_ms: 700,
+            radial_center: ButtonBinding::new("e", ActionKind::Keys, "E"),
+            radial: default_radial().into_iter().map(|d| RadialBinding { name: "own".into(), ..d }).collect(),
+            ..Config::default()
+        };
+        let own = serde_json::to_value(own).unwrap();
+        let default = serde_json::to_value(Config::default()).unwrap();
+        let cases = [
+            ("Version", "\"1\""), ("Version", "3000000000"), ("AutoStartEnabled", "1"),
+            ("AutoStartDefaultOwed", "null"), ("Language", "null"), ("Language", "3"), ("SystemTitleBar", "\"true\""),
+            ("PressurePreset", "null"), ("PressurePreset", "1e300"), ("PressureCustom", "[]"), ("LowerButton", "null"),
+            ("UpperButton", "3"), ("LowerButtonHold", "[]"), ("UpperButtonHold", "\"x\""), ("HoldDelayMs", "\"250\""),
+            ("RadialCenter", "null"), ("Radial", "null"), ("Radial", "{}"),
+        ];
+        for (key, wrong) in cases {
+            let mut file = own.clone();
+            file[key] = serde_json::from_str(wrong).unwrap();
+            assert_eq!(mended(&file), [key], "{key}: {wrong}");
+            let config = loaded("wrong", &file.to_string());
+            assert!(config.recovered_from.is_none(), "{key}: {wrong}");
+            let mut expected = own.clone();
+            match default.get(key) {
+                Some(value) => expected[key] = value.clone(),
+                // In the file only while it is owed.
+                None => drop(expected.as_object_mut().unwrap().remove(key)),
+            }
+            assert_eq!(serde_json::to_value(&config).unwrap(), expected, "{key}: {wrong}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_field_of_a_binding_and_a_null_sector_cost_only_themselves() {
+        let mut file = serde_json::to_value(Config::default()).unwrap();
+        file["LowerButton"] = serde_json::json!({ "Name": null, "Kind": true, "Value": 5, "Own": null });
+        file["Radial"][1] = Value::Null;
+        file["Radial"][2]["Position"] = serde_json::json!(4);
+        file["Radial"][3]["Value"] = Value::Null;
+        file["Radial"][4] = serde_json::json!("x");
+        assert_eq!(
+            mended(&file),
+            [
+                "LowerButton.Name", "LowerButton.Kind", "LowerButton.Value", "Radial[1]", "Radial[2].Position",
+                "Radial[3].Value", "Radial[4]",
+            ]
+        );
+        let config = loaded("sector", &file.to_string());
+        assert!(config.recovered_from.is_none());
+        let mut expected = Config::default();
+        expected.radial[3].value.clear();
+        assert_eq!(config.radial, expected.radial);
+        let lower = serde_json::to_value(&config.lower_button).unwrap();
+        assert_eq!(lower, serde_json::json!({ "Name": "", "Kind": "None", "Value": "", "Own": null }));
+    }
+
+    #[test]
+    fn any_number_is_a_hold_delay_and_a_fraction_is_rounded() {
+        for (written, read) in [("-1", 100), ("250.5", 251), ("1e12", 2000)] {
+            assert_eq!(loaded("delay", &format!(r#"{{"HoldDelayMs":{written}}}"#)).hold_delay_ms, read, "{written}");
+        }
+        let config = loaded("rounded", r#"{"Version":1.6,"PressurePreset":4.4}"#);
+        assert_eq!((config.version, config.pressure_preset), (2, 4));
+    }
+
+    #[test]
+    fn a_kind_is_read_in_any_case_and_as_the_windows_number() {
+        let read = |kind: Value| {
+            let file = serde_json::json!({ "LowerButton": { "Kind": kind } });
+            let config = loaded("kind", &file.to_string());
+            let written = serde_json::to_value(&config).unwrap()["LowerButton"]["Kind"].clone();
+            (config.lower_button.kind, written)
+        };
+        assert_eq!(read("keys".into()), (ActionKind::Keys, "Keys".into()));
+        assert_eq!(read("SCREENCLIP".into()), (ActionKind::ScreenClip, "ScreenClip".into()));
+        for (number, kind) in ActionKind::ALL.into_iter().enumerate() {
+            assert_eq!(read(number.into()), (kind, kind.name().into()));
+        }
+        for unknown in [Value::from(9), Value::from(-1), Value::from("FutureAction")] {
+            assert_eq!(read(unknown.clone()), (ActionKind::None, unknown));
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_no_object_is_set_aside() {
+        for text in ["[]", r#""text""#, "3", "null"] {
+            let config = loaded("notobject", text);
+            assert!(config.recovered_from.is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_bad_file_that_stays_is_not_named_as_kept_and_the_first_save_moves_it() {
+        let dir = dir("badstays");
+        let path = dir.join("settings.json");
+        let mut keep = None;
+        // Nothing at the path, so the rename of the load fails.
+        let config = Config::parse(&path, b"{ not json", &mut keep);
+        assert!(config.recovered_from.is_none() && !config.is_fresh_install);
+        let Some(Keep::Bad(name)) = keep.clone() else { panic!("{keep:?}") };
+        assert_eq!(told(keep.as_ref(), None)[1], (Problem::ConfigBad, Some(name.display().to_string())));
+
+        fs::write(&path, "{ not json").unwrap();
+        assert_eq!(config.write_to(&path, &mut keep).unwrap(), Some(name.clone()));
+        assert_eq!(fs::read_to_string(name).unwrap(), "{ not json");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_name_told_at_the_load_is_the_name_the_file_has_after_the_save() {
+        let dir = dir("told");
+        let ring = dir.join("ring.json");
+        fs::write(&ring, r#"{"Radial":[null,3]}"#).unwrap();
+        let unread = dir.join("unread.json");
+        fs::create_dir(&unread).unwrap();
+        for (path, which) in [(&ring, 2), (&unread, 0)] {
+            let mut keep = None;
+            let (config, error) = Config::load_from(path, &mut keep);
+            assert!(config.recovered_from.is_none());
+            let detail = told(keep.as_ref(), error.clone())[which].1.clone().expect("told");
+            let name = match &error {
+                Some(error) => detail.strip_suffix(&format!("; {error}")).expect("the read error"),
+                None => detail.as_str(),
+            };
+            config.write_to(path, &mut keep).unwrap();
+            assert!(Path::new(name).exists(), "{detail}");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -864,6 +1153,8 @@ mod config_random {
             fs::write(&path, &text).unwrap();
             let (c, _) = Config::load_from(&path, &mut None);
             assert!(c.radial.len() == 8 && (100..=2000).contains(&c.hold_delay_ms), "case {case}: {text}");
+            let object = serde_json::from_slice::<Map<String, Value>>(json_file::text(text.as_bytes())).is_ok();
+            assert_eq!(c.recovered_from.is_none(), object, "only what is no object is set aside, case {case}: {text}");
             match &c.recovered_from {
                 Some(backup) => {
                     set_aside += 1;

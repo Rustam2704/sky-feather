@@ -196,6 +196,22 @@ const NAMED_KEYS: &[(&str, KeyCode)] = &[
     ("NUM_SUBTRACT", KeyCode::KEY_KPMINUS),
     ("NUM_MULTIPLY", KeyCode::KEY_KPASTERISK),
     ("NUM_DIVIDE", KeyCode::KEY_KPSLASH),
+    ("DECIMAL", KeyCode::KEY_KPDOT),
+    // How earlier versions of the Windows program saved the punctuation keys; `settings.json` is shared.
+    ("OEM1", KeyCode::KEY_SEMICOLON),
+    ("OEMSEMICOLON", KeyCode::KEY_SEMICOLON),
+    ("OEM2", KeyCode::KEY_SLASH),
+    ("OEMQUESTION", KeyCode::KEY_SLASH),
+    ("OEM3", KeyCode::KEY_GRAVE),
+    ("OEMTILDE", KeyCode::KEY_GRAVE),
+    ("OEM4", KeyCode::KEY_LEFTBRACE),
+    ("OEMOPENBRACKETS", KeyCode::KEY_LEFTBRACE),
+    ("OEM5", KeyCode::KEY_BACKSLASH),
+    ("OEMPIPE", KeyCode::KEY_BACKSLASH),
+    ("OEM6", KeyCode::KEY_RIGHTBRACE),
+    ("OEMCLOSEBRACKETS", KeyCode::KEY_RIGHTBRACE),
+    ("OEM7", KeyCode::KEY_APOSTROPHE),
+    ("OEMQUOTES", KeyCode::KEY_APOSTROPHE),
     ("PRINT", KeyCode::KEY_SYSRQ),
     ("LMB", KeyCode::BTN_LEFT),
     ("RMB", KeyCode::BTN_RIGHT),
@@ -646,6 +662,12 @@ fn to_key_code(value: &str) -> Option<KeyCode> {
             return Some(KEYPAD_DIGITS[usize::from(digit - b'0')]);
         }
     }
+    // `D1` is how earlier versions of the Windows program saved the digit keys.
+    if let Some(rest) = value.strip_prefix('D') {
+        if let [digit @ b'0'..=b'9'] = rest.as_bytes() {
+            return Some(DIGITS[usize::from(digit - b'0')]);
+        }
+    }
     NAMED_KEYS.iter().find(|(name, _)| *name == value).map(|(_, key)| *key)
 }
 
@@ -708,6 +730,27 @@ mod tests {
         assert!(!chord_is_valid(""));
         assert!(!chord_is_valid("Ctrl++") && !chord_is_valid("Win+"));
         assert!(chord_is_valid("Alt+RMB"));
+    }
+
+    #[test]
+    fn names_the_windows_program_saves_send_the_key_it_means() {
+        use KeyCode as K;
+        let digits = DIGITS.iter().enumerate().map(|(digit, key)| (format!("D{digit}"), *key));
+        let names = [
+            ("DECIMAL", K::KEY_KPDOT),
+            ("OEM1", K::KEY_SEMICOLON), ("OEMSEMICOLON", K::KEY_SEMICOLON),
+            ("OEM2", K::KEY_SLASH), ("OEMQUESTION", K::KEY_SLASH),
+            ("OEM3", K::KEY_GRAVE), ("OEMTILDE", K::KEY_GRAVE),
+            ("OEM4", K::KEY_LEFTBRACE), ("OEMOPENBRACKETS", K::KEY_LEFTBRACE),
+            ("OEM5", K::KEY_BACKSLASH), ("OEMPIPE", K::KEY_BACKSLASH),
+            ("OEM6", K::KEY_RIGHTBRACE), ("OEMCLOSEBRACKETS", K::KEY_RIGHTBRACE),
+            ("OEM7", K::KEY_APOSTROPHE), ("OEMQUOTES", K::KEY_APOSTROPHE),
+        ];
+        let declared: Vec<KeyCode> = chord_keys().collect();
+        for (name, key) in names.map(|(name, key)| (name.to_string(), key)).into_iter().chain(digits) {
+            assert_eq!(parse_chord(&format!("Ctrl+{name}")), vec![K::KEY_LEFTCTRL, key], "{name}");
+            assert!(declared.contains(&key), "{name}");
+        }
     }
 
     /// An empty folder of this test's own.
@@ -894,6 +937,10 @@ mod chord_random {
             ("PAGEUP", 104), ("PAGEDOWN", 109), ("LEFT", 105), ("UP", 103), ("RIGHT", 106), ("DOWN", 108), ("OEM_PLUS", 13),
             ("PLUS", 13), ("OEM_MINUS", 12), ("OEM_COMMA", 51), ("OEM_PERIOD", 52), ("NUM_ADD", 78), ("NUM_SUBTRACT", 74),
             ("NUM_MULTIPLY", 55), ("NUM_DIVIDE", 98), ("PRINT", 99), ("LMB", 272), ("RMB", 273), ("MMB", 274),
+            ("DECIMAL", 83), ("OEM1", 39), ("OEMSEMICOLON", 39), ("OEM2", 53), ("OEMQUESTION", 53), ("OEM3", 41), ("OEMTILDE", 41),
+            ("OEM4", 26), ("OEMOPENBRACKETS", 26), ("OEM5", 43), ("OEMPIPE", 43), ("OEM6", 27), ("OEMCLOSEBRACKETS", 27),
+            ("OEM7", 40), ("OEMQUOTES", 40), ("D0", 11), ("D1", 2), ("D2", 3), ("D3", 4), ("D4", 5), ("D5", 6), ("D6", 7),
+            ("D7", 8), ("D8", 9), ("D9", 10),
         ] {
             table.insert(name.to_string(), code);
         }
@@ -990,7 +1037,7 @@ mod chord_random {
         let mut tokens: Vec<String> = [
             "CTRL", "SHIFT", "ALT", "WIN", "ESC", "BACKSPACE", "ENTER", "SPACE", "TAB", "PAGEUP", "PAGEDOWN", "DELETE", "INSERT",
             "HOME", "END", "LEFT", "UP", "RIGHT", "DOWN", "OEM_PLUS", "OEM_MINUS", "OEM_COMMA", "OEM_PERIOD", ";", "'", "[", "]",
-            "\\", "/", "`", "NUM_ADD", "NUM_SUBTRACT", "NUM_MULTIPLY", "NUM_DIVIDE", "PRINT",
+            "\\", "/", "`", "NUM_ADD", "NUM_SUBTRACT", "NUM_MULTIPLY", "NUM_DIVIDE", "PRINT", "DECIMAL",
         ]
         .map(String::from)
         .to_vec();

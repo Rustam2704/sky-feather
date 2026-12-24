@@ -27,6 +27,10 @@ pub enum Problem {
     Config,
     /// The settings file could not be read; it is left alone and defaults are in use (crates/base).
     ConfigUnread,
+    /// The settings file does not parse and could not be set aside yet; defaults are in use (crates/base).
+    ConfigBad,
+    /// The ring of the settings file has another number of sectors; the default one is in use (crates/base).
+    ConfigRing,
     /// The settings could not be saved at the start (app).
     ConfigSave,
     /// The installed udev rules are not the ones this version ships (app).
@@ -50,6 +54,8 @@ impl Problem {
             Problem::OutsideClick => "HealthOutsideClick",
             Problem::Config => "HealthConfig",
             Problem::ConfigUnread => "HealthConfigUnread",
+            Problem::ConfigBad => "HealthConfigBad",
+            Problem::ConfigRing => "HealthConfigRing",
             Problem::ConfigSave => "HealthConfigSave",
             Problem::UdevRules => "HealthUdevRules",
             Problem::BindingWatch => "HealthBindingWatch",
