@@ -23,6 +23,9 @@
     <Content Include="Profiles\*.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <!-- Tells a shipped profile beside the exe from a person's own. WithCulture: a name like
+         pen.de.json must not become a German satellite assembly. -->
+    <EmbeddedResource Include="Profiles\*.json" LogicalName="Profiles/%(Filename)%(Extension)" WithCulture="false" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\upstream\HidSharp\HidSharp\HidSharp.NETStandard.csproj" />

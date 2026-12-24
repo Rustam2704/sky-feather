@@ -97,9 +97,15 @@ public partial class MainWindow : Window
         // Raised on the menu's own thread.
         _radialMenu.BuildFailed += error => Dispatcher.BeginInvoke(() => DeviceStatus.Text = Localization.T("MenuFailed") + error.Message);
         _rawButtons.Start();
+        // A refused profile of the person's own is said here: they would not look for it in the log.
+        var notices = KnownPenProfiles.Refused.Where(refusal => refusal.PersonsOwn)
+            .Select(refusal => string.Format(Localization.T("ProfileRefused"),
+                System.IO.Path.GetFileName(refusal.File), refusal.Reason))
+            .ToList();
+        if (settingsNotice is not null) notices.Insert(0, settingsNotice);
         // Queued behind the status that Start has just queued, so that this one stays.
-        if (settingsNotice is not null)
-            Dispatcher.BeginInvoke(() => DeviceStatus.Text = settingsNotice);
+        if (notices.Count > 0)
+            Dispatcher.BeginInvoke(() => DeviceStatus.Text = string.Join("; ", notices));
 
         _trayIcon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!)
             ?? System.Drawing.SystemIcons.Application;

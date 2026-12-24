@@ -2,13 +2,15 @@ using System.Text.Json;
 
 namespace SkyFeather.Pens;
 
-/// <summary>A profile file that was found and is not used, and why.</summary>
-public sealed record ProfileRefusal(string File, string Reason);
+/// <summary>A profile file that was found and is not used, why, and whether it is the person's own.</summary>
+public sealed record ProfileRefusal(string File, string Reason, bool PersonsOwn);
 
 /// <summary>
 /// Our own hand-tuned pen profiles, taking priority over the OTD database. Each
 /// profile is a JSON file in the <c>Profiles/</c> folder next to the exe, loaded
 /// from disk at runtime, so adding or tuning a stylus is a file edit — no rebuild.
+/// A file there is a shipped one only while its bytes equal a profile the build
+/// embedded; any other, and every file in the data folder, is the person's own.
 ///
 /// Integrated AES/I2C pens (like the WACF2200) are not enumerated with a normal
 /// VID/PID — their hardware id is a bare name — so profiles are matched by a
@@ -47,9 +49,9 @@ public static class KnownPenProfiles
         var refused = new List<ProfileRefusal>();
         var own = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var (profile, shipped) in LoadProfiles(refused))
+        foreach (var (profile, eraserMask, personsOwn) in LoadProfiles(refused))
         {
-            if (!shipped) own.Add(profile.PathKeyword);
+            if (personsOwn) own.Add(profile.PathKeyword);
             // Problem has refused a profile without one of these numbers.
             var maxPressure = profile.MaxPressure.GetValueOrDefault();
             caps[profile.PathKeyword] = new PenCapabilities(
@@ -60,7 +62,7 @@ public static class KnownPenProfiles
                 r.ReportId.GetValueOrDefault(), r.StatusByteOffset, r.Button0Mask.GetValueOrDefault(),
                 r.Button1Mask.GetValueOrDefault(), r.TipMask.GetValueOrDefault(),
                 r.XOffset, r.YOffset, profile.MaxX, profile.MaxY, r.PressureOffset, maxPressure, r.InRangeMask,
-                r.EraserMask);
+                eraserMask);
         }
 
         ByPathKeyword = caps;
@@ -72,47 +74,91 @@ public static class KnownPenProfiles
             ?? new PenReportLayout(0, 1, 0, 0, 0, 2, 4, 1, 1, -1, 0);
     }
 
-    // Shipped profiles first, then the user's. A user profile with the same
-    // keyword overwrites the bundled one, and because it lives outside the
-    // installation folder it also survives an update.
-    private static IEnumerable<(DeviceProfileDto Profile, bool Shipped)> LoadProfiles(List<ProfileRefusal> refused)
-    {
-        foreach (var profile in LoadProfilesFrom(AppPaths.ProfilesDirectory, shipped: true, refused))
-            yield return (profile, true);
-        foreach (var profile in LoadProfilesFrom(AppPaths.UserProfilesDirectory, shipped: false, refused))
-            yield return (profile, false);
-    }
+    private sealed record LoadedProfile(DeviceProfileDto Profile, byte EraserMask, bool PersonsOwn);
 
-    private static IEnumerable<DeviceProfileDto> LoadProfilesFrom(
-        string directory, bool shipped, List<ProfileRefusal> refused)
+    // A later profile with the same keyword replaces an earlier one, so the order is: the shipped
+    // ones, then the person's beside the exe whatever their file names (a shipped file met after one
+    // would win while the keyword stays in PersonsOwn), then the data folder, which also survives
+    // an update.
+    private static IEnumerable<LoadedProfile> LoadProfiles(List<ProfileRefusal> refused) =>
+        LoadProfilesFrom(AppPaths.ProfilesDirectory, besideExe: true, refused)
+            .OrderBy(p => p.PersonsOwn)
+            .Concat(LoadProfilesFrom(AppPaths.UserProfilesDirectory, besideExe: false, refused));
+
+    private static IEnumerable<LoadedProfile> LoadProfilesFrom(
+        string directory, bool besideExe, List<ProfileRefusal> refused)
     {
         var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
         if (!Directory.Exists(directory))
         {
-            // The shipped folder must be there; the user one is optional.
-            if (shipped) Log.Write("PROFILE", $"Profiles folder not found: {directory}");
+            // The folder beside the exe must be there; the user one is optional.
+            if (besideExe) Log.Write("PROFILE", $"Profiles folder not found: {directory}");
             yield break;
         }
+        // The folder alone does not tell: the person may have put a file of their own beside the exe.
+        var shipped = besideExe ? EmbeddedProfiles() : [];
         foreach (var file in Directory.EnumerateFiles(directory, "*.json"))
         {
-            DeviceProfileDto? dto = null;
+            LoadedProfile? loaded = null;
+            // A file that cannot be read is not known to be a shipped one.
+            var personsOwn = true;
             try
             {
-                dto = JsonSerializer.Deserialize<DeviceProfileDto>(File.ReadAllText(file), options);
+                var bytes = File.ReadAllBytes(file);
+                personsOwn = !shipped.Any(embedded => bytes.AsSpan().SequenceEqual(embedded));
+                // Decoded as File.ReadAllText does it, which honours a byte order mark.
+                using var reader = new StreamReader(new MemoryStream(bytes));
+                var dto = JsonSerializer.Deserialize<DeviceProfileDto>(reader.ReadToEnd(), options);
                 if (Problem(dto) is { } problem)
                 {
                     Log.Write("PROFILE", $"Profile {file} is not used: {problem}");
-                    refused.Add(new ProfileRefusal(file, problem));
-                    dto = null;
+                    refused.Add(new ProfileRefusal(file, problem, personsOwn));
+                }
+                else
+                {
+                    loaded = new LoadedProfile(dto!, EraserMaskOf(file, dto!.Report), personsOwn);
                 }
             }
             catch (Exception ex)
             {
                 Log.Write("PROFILE", $"Failed to load profile {file}", ex);
-                refused.Add(new ProfileRefusal(file, ex.Message));
+                refused.Add(new ProfileRefusal(file, ex.Message, personsOwn));
             }
-            if (dto is not null) yield return dto;
+            if (loaded is not null) yield return loaded;
         }
+    }
+
+    private static List<byte[]> EmbeddedProfiles()
+    {
+        var assembly = typeof(KnownPenProfiles).Assembly;
+        var profiles = new List<byte[]>();
+        foreach (var name in assembly.GetManifestResourceNames())
+        {
+            if (!name.StartsWith("Profiles/", StringComparison.Ordinal)) continue;
+            using var stream = assembly.GetManifestResourceStream(name)!;
+            using var bytes = new MemoryStream();
+            stream.CopyTo(bytes);
+            profiles.Add(bytes.ToArray());
+        }
+        return profiles;
+    }
+
+    // eraserMask is optional and newer than the other fields: a bad one is dropped by itself, the rest
+    // of the profile still works. A bit of a side button or of the range flag would count as a touch.
+    private static byte EraserMaskOf(string file, DeviceReportDto report)
+    {
+        var value = report.EraserMask;
+        if (value.ValueKind == JsonValueKind.Undefined) return 0;
+        string why;
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetByte(out var mask))
+            why = "it is not a whole number from 0 to 255";
+        else if ((mask & (report.Button0Mask.GetValueOrDefault() | report.Button1Mask.GetValueOrDefault()
+                     | report.InRangeMask)) != 0)
+            why = "it shares a bit with button0Mask, button1Mask or inRangeMask";
+        else
+            return mask;
+        Log.Write("PROFILE", $"Profile {file}: eraserMask {value.GetRawText()} is not used: {why}");
+        return 0;
     }
 
     // A profile's numbers become report indexes, bit masks and divisors, and its keyword
