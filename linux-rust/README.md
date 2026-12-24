@@ -35,6 +35,8 @@ version needs are compiled into it; `sky-feather udev-rules` prints them. When t
 refuses access to the pen or to `/dev/uinput`, the program saves its rules in `~/.local/share/SkyFeather`
 and the settings window shows the command that installs them (this replaces the file, so add your own
 lines again afterwards): `sudo sh ~/.local/share/SkyFeather/udev.sh`.
+One rule tags the program's virtual input device so that KWin does not count it as a mouse and can still enter
+tablet mode; a file that lacks only this line is not reported, so run the `sudo install` line above to get it.
 
 Processes cargo starts (tests, `cargo run`) log into `target/logs`: `.cargo/config.toml` sets `SKY_FEATHER_LOG_DIR`. The installed app logs into `~/.local/share/SkyFeather/logs`.
 
@@ -53,9 +55,10 @@ signs and publishes it.
 
 - Dismissing the radial menu on any key press (the Windows keyboard hook): left out on purpose.
   A Wayland client has no global hooks, so it would need read access to the keyboard, which is
-  keylogger-grade. An outside mouse or touchpad press does dismiss it: those devices are read
-  passively (never grabbed, the click still reaches the app) only while the menu is shown, with
-  access from the mouse/touchpad lines of `udev/70-sky-feather.rules`.
+  keylogger-grade. An outside mouse or touchpad press does dismiss it: Sky Feather reads those devices
+  passively (read-only, never grabbed, the click still reaches the app) and only while the menu is shown.
+  The mouse/touchpad lines of `udev/70-sky-feather.rules` grant more than that: every program of the
+  logged-in user may read and write their whole event nodes, at any time.
 - `Profiles/elan2513.json` is derived from the device's HID descriptor; which bit is the lower and
   which the upper side button has not been measured with `button_probe` yet.
 

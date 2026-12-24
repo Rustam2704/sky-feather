@@ -19,6 +19,8 @@ use sky_feather_base::{app_paths, log};
 pub const SUBCOMMAND: &str = "udev-rules";
 const RULES: &str = include_str!("../../udev/70-sky-feather.rules");
 const INSTALLED: &str = "/etc/udev/rules.d/70-sky-feather.rules";
+/// The tag that keeps our virtual device from counting as a mouse for KWin's tablet mode.
+const TABLET_MODE_TAG: &str = "TAG+=\"kwin-ignore-tablet-mode\"";
 
 /// `sky-feather udev-rules`.
 pub fn print() -> std::io::Result<()> {
@@ -79,10 +81,13 @@ fn command(script: &Path, home: &Path) -> String {
 
 /// Whether `installed` exists and lacks a rule of `shipped`. A missing file is no problem by itself:
 /// the rules may be packaged elsewhere (see `refused`). Neither are extra rules: a pen without a built-in
-/// profile needs a line added by hand.
+/// profile needs a line added by hand. Nor is a missing [`TABLET_MODE_TAG`] line: the pen works without
+/// it, so it arrives with the saved file when another rule is missing.
 fn outdated(installed: &Path, shipped: &str) -> bool {
     match std::fs::read_to_string(installed) {
-        Ok(text) => rules(shipped).any(|rule| !rules(&text).any(|line| line == rule)),
+        Ok(text) => rules(shipped)
+            .filter(|rule| !rule.contains(TABLET_MODE_TAG))
+            .any(|rule| !rules(&text).any(|line| line == rule)),
         Err(err) => {
             if err.kind() != ErrorKind::NotFound {
                 log::write_err("APP", "Installed udev rules could not be read", &err);
@@ -130,6 +135,25 @@ mod tests {
     fn a_missing_or_different_rule_is_a_problem() {
         assert!(check_file("changed", Some("A==\"1\"\nB==\"3\"\n")));
         assert!(check_file("fewer", Some("A==\"1\"\n")));
+    }
+
+    #[test]
+    fn the_tablet_mode_tag_alone_does_not_make_the_installed_rules_outdated() {
+        let shipped = format!("A==\"1\"\nB==\"2\"\nC==\"3\", {TABLET_MODE_TAG}\n");
+        let path = std::env::temp_dir().join(format!("sky-feather-udev-{}-tag", std::process::id()));
+        std::fs::write(&path, "A==\"1\"\nB==\"2\"\n").unwrap();
+        assert!(!outdated(&path, &shipped));
+        std::fs::write(&path, "A==\"1\"\n").unwrap();
+        assert!(outdated(&path, &shipped));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn one_shipped_rule_has_the_tablet_mode_tag_and_names_the_virtual_device() {
+        let tagged: Vec<&str> = rules(RULES).filter(|rule| rule.contains(TABLET_MODE_TAG)).collect();
+        assert_eq!(tagged.len(), 1);
+        let name = sky_feather_input::action_executor::VIRTUAL_DEVICE_NAME;
+        assert!(tagged[0].contains(&format!("ATTRS{{name}}==\"{name}\"")));
     }
 
     /// Runs the suggested command with `sudo`, `udevadm` and `modprobe` replaced by harmless ones.
