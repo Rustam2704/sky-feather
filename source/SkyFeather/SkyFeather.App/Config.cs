@@ -231,7 +231,7 @@ public sealed class Config
             }
             File.Move(temporary, ConfigPath, true);
         }
-        // Only now: after a failure the next save tries again.
+        // Only now: after a failure with the file still to keep, the next save tries again.
         KeepAs = null;
         ReadError = null;
     }
@@ -246,7 +246,7 @@ public sealed class Config
         {
             File.Move(temporary, ConfigPath, true);
         }
-        catch
+        catch (Exception moving)
         {
             try
             {
@@ -254,9 +254,15 @@ public sealed class Config
             }
             catch (Exception back)
             {
-                // The old file stays under the kept name; the next save finds no
-                // settings.json and moves the new one in.
+                // The old file stays under the kept name, so nothing is left to keep:
+                // with the name still set, a later save would write another file over
+                // the only copy. What stands at settings.json by then is an ordinary
+                // file, or there is none and the new one is moved in.
+                KeepAs = null;
+                ReadError = null;
                 Log.Write("CONFIG", $"Previous settings stay as {Path.GetFileName(kept)}", back);
+                throw new IOException(
+                    string.Format(Localization.T("SettingsKept"), kept, moving.Message), moving);
             }
             throw;
         }
