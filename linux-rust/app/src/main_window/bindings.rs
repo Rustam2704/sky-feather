@@ -7,7 +7,7 @@ use sky_feather_base::{ButtonBinding, RadialBinding, log};
 use sky_feather_input::auto_start_manager;
 use sky_feather_radial::radial_renderer::{CENTER_REGION, region_at, render_editor};
 
-use super::MainWindowLogic;
+use super::{MainWindowLogic, auto_start_chosen};
 use crate::binding_editor_window;
 
 impl MainWindowLogic {
@@ -50,12 +50,6 @@ impl MainWindowLogic {
     pub(super) fn save_on_click(&self) {
         let toggled = self.read_auto_start();
         let enabled = self.window().get_auto_start_toggle_checked();
-        // The shared configuration changes only after the file is written: the pen threads
-        // and the radial menu read it, and must not act on settings the disk does not hold.
-        let mut snapshot = self.config().clone();
-        snapshot.pressure_preset = self.window().get_pressure_preset_value();
-        snapshot.pressure_custom = self.window().get_pressure_mode_toggle_checked();
-        snapshot.auto_start_enabled = enabled;
         // An autostart that could not be applied is saved, and shown, as it really is.
         // Without a change here the entry stays as it is: it may have been switched in System Settings.
         let autostart_failed = toggled
@@ -65,11 +59,15 @@ impl MainWindowLogic {
         // once, or after a failed save the switch put back would not count as a change.
         if toggled {
             let in_entry = auto_start_manager::is_enabled();
-            self.config().auto_start_enabled = in_entry;
+            auto_start_chosen(&mut self.config(), in_entry);
         }
+        // The shared configuration changes only after the file is written: the pen threads
+        // and the radial menu read it, and must not act on settings the disk does not hold.
+        let mut snapshot = self.config().clone();
+        snapshot.pressure_preset = self.window().get_pressure_preset_value();
+        snapshot.pressure_custom = self.window().get_pressure_mode_toggle_checked();
         if let Some(err) = &autostart_failed {
             log::write_err("AUTOSTART", "Failed to apply autostart on save", err);
-            snapshot.auto_start_enabled = auto_start_manager::is_enabled();
             self.window().set_auto_start_toggle_checked(snapshot.auto_start_enabled);
             self.update_auto_start_ui();
         }

@@ -260,20 +260,42 @@ fn is_maximized(window: &MainWindow) -> bool {
     window.window().with_winit_window(|w| w.is_maximized()).unwrap_or_else(|| window.window().is_maximized())
 }
 
+/// Whether this start does the work of a first one: there are no settings yet, or the copy that wrote them was
+/// not the installed one and left the autostart default to this one.
+fn is_first_start(config: &Config, installed: bool) -> bool {
+    config.is_fresh_install || (installed && config.auto_start_default_owed)
+}
+
 /// The first start saves the settings, and only when that worked does an installed copy enable
-/// its autostart entry. The entry is the truth, `auto_start_enabled` a copy of it. The error is
-/// the save's; `enable` reports its own.
+/// its autostart entry. The entry is the truth, `auto_start_enabled` a copy of it. A copy that is
+/// not the installed one records that the default is still owed. The error is the save's; `enable`
+/// reports its own.
 fn first_start(
     config: &mut Config,
     installed: bool,
     save: impl FnOnce(&Config) -> std::io::Result<()>,
     enable: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    save(config)?;
+    // An entry that is there already leaves nothing owed: the person may switch it off before the
+    // installed copy starts, and must not get it back on.
+    let missing = !config.auto_start_enabled;
+    config.auto_start_default_owed = missing && !installed;
+    if let Err(err) = save(config) {
+        // The default was not applied: a later save of this run must say so instead of losing it.
+        config.auto_start_default_owed = missing;
+        return Err(err);
+    }
     if installed && enable().is_ok() {
         config.auto_start_enabled = true;
     }
     Ok(())
+}
+
+/// The person turned the autostart switch, either way. The entry is the truth and `auto_start_enabled` a copy of it;
+/// the default is not owed any more: it must not be applied over a choice.
+fn auto_start_chosen(config: &mut Config, in_entry: bool) {
+    config.auto_start_enabled = in_entry;
+    config.auto_start_default_owed = false;
 }
 
 pub struct MainWindowLogic {
@@ -313,10 +335,8 @@ pub struct MainWindowLogic {
     /// Counts the user's pressure edits, so a KWin read queued before an edit
     /// cannot overwrite what the edit set (see `apply_kwin_pressure`).
     pressure_edits: Cell<u32>,
-    /// The digitizer topology the reader's arbiter was last set for; `None` before the first rescan.
-    pen_topology: Cell<Option<sky_feather_multipen::Topology>>,
-    /// The login session is the active one and not locked (`session_watch`): only then the pens are read.
-    session_usable: Cell<bool>,
+    /// Which digitizers are read, and whether any may be.
+    pen_reading: pens::PenReading,
 }
 
 impl MainWindowLogic {
@@ -334,10 +354,12 @@ impl MainWindowLogic {
 
         // Autostart is on by default: enable it on the first run, then honour the
         // system entry (i.e. the user's later choice) on subsequent runs.
-        // Only a fresh install saves here: an older build must not rewrite a newer build's file.
-        if config.is_fresh_install {
-            config.auto_start_enabled = auto_start_manager::is_enabled();
-            let saved = first_start(&mut config, crate::updater::is_installed_copy(), Config::save, || {
+        // Only a first start saves here: an older build must not rewrite a newer build's file. This rule allows one
+        // more save at start: the installed copy that pays an owed autostart default, once, removing the field.
+        let installed = crate::updater::is_installed_copy();
+        config.auto_start_enabled = auto_start_manager::is_enabled();
+        if is_first_start(&config, installed) {
+            let saved = first_start(&mut config, installed, Config::save, || {
                 crate::updater::launcher_program()
                     .and_then(|program| auto_start_manager::set_enabled(true, &program))
                     .inspect_err(|err| log::write_err("AUTOSTART", "Failed to enable by default", err))
@@ -347,11 +369,10 @@ impl MainWindowLogic {
                 health::report(Problem::ConfigSave, err.to_string());
             }
         } else {
-            config.auto_start_enabled = auto_start_manager::is_enabled();
             // The entry names the program by its path; the installed copy keeps it pointing at
             // itself. A copy started from another folder (an unpacked download, a build) takes
             // the entry over only when the program it names is gone.
-            if config.auto_start_enabled && (crate::updater::is_installed_copy() || !auto_start_manager::names_a_program()) {
+            if config.auto_start_enabled && (installed || !auto_start_manager::names_a_program()) {
                 if let Err(err) = crate::updater::launcher_program().and_then(|program| auto_start_manager::set_enabled(true, &program)) {
                     log::write_err("AUTOSTART", "Failed to refresh the autostart entry", &err);
                 }
@@ -412,8 +433,7 @@ impl MainWindowLogic {
                 post(move |logic| logic.set_device_status(text));
             }),
             pressure_edits: Cell::new(0),
-            pen_topology: Cell::new(None),
-            session_usable: Cell::new(true),
+            pen_reading: pens::PenReading::new(),
         });
         LOGIC.with(|cell| *cell.borrow_mut() = Rc::downgrade(&logic));
         *logic.status_message.borrow_mut() = logic.window().get_device_status_text().to_string();
@@ -659,7 +679,7 @@ impl MainWindowLogic {
 
     /// The session was locked, left or came back. The virtual device stays open.
     fn set_session_usable(&self, usable: bool) {
-        if self.session_usable.replace(usable) == usable {
+        if !self.pen_reading.set_usable(usable) {
             return;
         }
         if usable {
@@ -1214,6 +1234,100 @@ mod tests {
     #[test]
     fn a_failed_enable_leaves_autostart_off() {
         assert_eq!(start(true, true, false), (true, false, vec!["save", "enable"]));
+    }
+
+    /// One start as `new` makes it: `file` is the saved settings (`None` before the first save), `entry` the autostart
+    /// entry. Returns the settings in memory afterwards, or `None` when it was no first start.
+    fn next_start(file: &mut Option<Config>, entry: &mut bool, installed: bool, save_works: bool) -> Option<Config> {
+        let mut config = match file {
+            Some(saved) => Config { is_fresh_install: false, ..saved.clone() },
+            None => Config { is_fresh_install: true, ..Config::default() },
+        };
+        config.auto_start_enabled = *entry;
+        if !is_first_start(&config, installed) {
+            return None;
+        }
+        let saved = first_start(
+            &mut config,
+            installed,
+            |settings| {
+                if !save_works {
+                    return Err(std::io::Error::other("full"));
+                }
+                *file = Some(settings.clone());
+                Ok(())
+            },
+            || {
+                *entry = true;
+                Ok(())
+            },
+        );
+        assert_eq!(saved.is_ok(), save_works);
+        Some(config)
+    }
+
+    fn owed(file: &Option<Config>) -> Option<bool> {
+        file.as_ref().map(|saved| saved.auto_start_default_owed)
+    }
+
+    #[test]
+    fn a_fresh_installed_copy_enables_autostart_and_owes_nothing() {
+        let (mut file, mut entry) = (None, false);
+        assert!(next_start(&mut file, &mut entry, true, true).is_some());
+        assert!(entry);
+        assert_eq!(owed(&file), Some(false));
+    }
+
+    #[test]
+    fn the_autostart_default_left_by_another_copy_is_applied_once_by_the_installed_one() {
+        let (mut file, mut entry) = (None, false);
+        assert!(next_start(&mut file, &mut entry, false, true).is_some());
+        assert!(!entry);
+        assert_eq!(owed(&file), Some(true));
+        assert!(next_start(&mut file, &mut entry, false, true).is_none());
+        assert!(next_start(&mut file, &mut entry, true, true).is_some());
+        assert!(entry);
+        assert_eq!(owed(&file), Some(false));
+        assert!(next_start(&mut file, &mut entry, true, true).is_none());
+    }
+
+    #[test]
+    fn settings_that_owe_nothing_are_not_saved_again_by_the_installed_copy() {
+        let (mut file, mut entry) = (Some(Config::default()), false);
+        assert!(next_start(&mut file, &mut entry, true, true).is_none());
+        assert!(!entry);
+    }
+
+    #[test]
+    fn the_autostart_default_is_not_applied_over_a_choice_of_the_person() {
+        let (mut file, mut entry) = (None, false);
+        let mut config = next_start(&mut file, &mut entry, false, true).unwrap();
+        for on in [true, false] {
+            auto_start_chosen(&mut config, on);
+            assert_eq!(config.auto_start_enabled, on);
+            entry = on;
+            file = Some(config.clone());
+        }
+        assert!(next_start(&mut file, &mut entry, true, true).is_none());
+        assert!(!entry);
+    }
+
+    #[test]
+    fn an_autostart_entry_that_is_there_leaves_nothing_owed() {
+        let (mut file, mut entry) = (None, true);
+        assert!(next_start(&mut file, &mut entry, false, true).is_some());
+        assert_eq!(owed(&file), Some(false));
+    }
+
+    #[test]
+    fn a_first_start_that_cannot_save_keeps_the_autostart_default_owed() {
+        for installed in [true, false] {
+            let (mut file, mut entry) = (None, false);
+            let config = next_start(&mut file, &mut entry, installed, false).unwrap();
+            assert!(config.auto_start_default_owed, "installed: {installed}");
+            assert!(!entry);
+            assert!(file.is_none());
+        }
     }
 
     #[test]

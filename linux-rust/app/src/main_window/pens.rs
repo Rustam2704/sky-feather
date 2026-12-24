@@ -1,4 +1,5 @@
 // MainWindow.Pens.cs
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -6,6 +7,7 @@ use slint::{Color, ModelRc, VecModel};
 use sky_feather_base::localization::t;
 use sky_feather_base::log;
 use sky_feather_input::{action_executor, kwin_tablet_binding, pen_screen_mapper};
+use sky_feather_input::raw_button_reader::{DigitizerArbiter, RawButtonReader};
 use sky_feather_multipen::{self as multipen, HingeArbiter, Topology};
 use sky_feather_pens::{PenCapabilities, PenInputBinding, PenProfileSource};
 use sky_feather_pens::otd_profile_index::OtdProfileIndex;
@@ -16,9 +18,75 @@ use sky_feather_pens::pen_profile_resolver::PenProfileResolver;
 use super::{MainWindowLogic, confirm, post, run_worker};
 use crate::PenLine;
 
-/// The digitizers to read: none while the session is locked or not the active one.
-fn to_read<T>(usable: bool, bindings: Vec<T>) -> Vec<T> {
-    if usable { bindings } else { Vec::new() }
+/// The reader as `PenReading` drives it; a test stands in for it.
+pub(super) trait Reader {
+    fn set_arbiter(&self, arbiter: Option<Box<dyn DigitizerArbiter>>);
+    fn configure(&self, bindings: Vec<PenInputBinding>);
+}
+
+impl Reader for RawButtonReader {
+    fn set_arbiter(&self, arbiter: Option<Box<dyn DigitizerArbiter>>) {
+        RawButtonReader::set_arbiter(self, arbiter);
+    }
+
+    fn configure(&self, bindings: Vec<PenInputBinding>) {
+        RawButtonReader::configure(self, bindings);
+    }
+}
+
+/// Which digitizers are read, and whether any may be.
+pub(super) struct PenReading {
+    /// The login session is the active one and not locked (`session_watch`): only then the pens are read.
+    usable: Cell<bool>,
+    /// The digitizer topology the reader's arbiter was last set for; `None` before the first rescan.
+    topology: Cell<Option<Topology>>,
+}
+
+impl PenReading {
+    /// The session counts as usable until the watch answers.
+    pub(super) fn new() -> Self {
+        Self { usable: Cell::new(true), topology: Cell::new(None) }
+    }
+
+    /// Returns whether that is a change.
+    pub(super) fn set_usable(&self, usable: bool) -> bool {
+        self.usable.replace(usable) != usable
+    }
+
+    // Binds the button reader to every connected digitizer's device + report layout,
+    // so the capture follows the pen on whichever screen it is. Called with an empty
+    // list too, so a vanished digitizer is stopped explicitly.
+    // With 2+ digitizers the mapper ignores missing and unbound outputs and an arbiter
+    // decides which digitizer owns the pen; the arbiter is replaced only when the
+    // topology changes, so an unrelated rescan keeps the current owner.
+    // This is the one place that starts readers, so a resume, a hot-plug or a settings reload in a
+    // locked session starts none.
+    pub(super) fn configure(&self, bindings: Vec<PenInputBinding>, reader: Option<&impl Reader>) {
+        // None is read while the session is locked or not the active one.
+        let bindings = if self.usable.get() { bindings } else { Vec::new() };
+        let topology = multipen::topology(&bindings);
+        pen_screen_mapper::set_policy(multipen::policy(topology));
+        pen_screen_mapper::set_active_pens(bindings.iter().map(|binding| binding.id).collect());
+        if let Some(reader) = reader {
+            let previous = self.topology.replace(Some(topology));
+            if previous != Some(topology) {
+                match topology {
+                    Topology::Multi(count) => {
+                        reader.set_arbiter(Some(Box::new(HingeArbiter::default())));
+                        log::write("PEN", &format!("Multi-digitizer mode on ({count} digitizers)"));
+                    }
+                    Topology::Single => {
+                        reader.set_arbiter(None);
+                        // Logged only when the mode really ends; a one-digitizer machine never sees it.
+                        if matches!(previous, Some(Topology::Multi(_))) {
+                            log::write("PEN", "Multi-digitizer mode off");
+                        }
+                    }
+                }
+            }
+            reader.configure(bindings);
+        }
+    }
 }
 
 impl MainWindowLogic {
@@ -47,38 +115,8 @@ impl MainWindowLogic {
         kwin_tablet_binding::request_refresh();
     }
 
-    // Binds the button reader to every connected digitizer's device + report layout,
-    // so the capture follows the pen on whichever screen it is. Called with an empty
-    // list too, so a vanished digitizer is stopped explicitly.
-    // With 2+ digitizers the mapper ignores missing and unbound outputs and an arbiter
-    // decides which digitizer owns the pen; the arbiter is replaced only when the
-    // topology changes, so an unrelated rescan keeps the current owner.
-    // This is the one place that starts readers, so a resume, a hot-plug or a settings reload in a
-    // locked session starts none.
     pub(super) fn configure_active_pens(&self, bindings: Vec<PenInputBinding>) {
-        let bindings = to_read(self.session_usable.get(), bindings);
-        let topology = multipen::topology(&bindings);
-        pen_screen_mapper::set_policy(multipen::policy(topology));
-        pen_screen_mapper::set_active_pens(bindings.iter().map(|binding| binding.id).collect());
-        if let Some(reader) = self.reader.borrow().as_ref() {
-            let previous = self.pen_topology.replace(Some(topology));
-            if previous != Some(topology) {
-                match topology {
-                    Topology::Multi(count) => {
-                        reader.set_arbiter(Some(Box::new(HingeArbiter::default())));
-                        log::write("PEN", &format!("Multi-digitizer mode on ({count} digitizers)"));
-                    }
-                    Topology::Single => {
-                        reader.set_arbiter(None);
-                        // Logged only when the mode really ends; a one-digitizer machine never sees it.
-                        if matches!(previous, Some(Topology::Multi(_))) {
-                            log::write("PEN", "Multi-digitizer mode off");
-                        }
-                    }
-                }
-            }
-            reader.configure(bindings);
-        }
+        self.pen_reading.configure(bindings, self.reader.borrow().as_ref());
     }
 
     // Rebuilds the "detected pens" list. The active pens (the ones Pen Menu will
@@ -219,11 +257,61 @@ fn pen_line(text: String, color: &str) -> PenLine {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    use sky_feather_base::pens::{PenReportLayout, TabletId};
+
     use super::*;
+
+    /// Records how many bindings each `configure` got.
+    #[derive(Default)]
+    struct Fake(RefCell<Vec<usize>>);
+
+    impl Reader for Fake {
+        fn set_arbiter(&self, _arbiter: Option<Box<dyn DigitizerArbiter>>) {}
+
+        fn configure(&self, bindings: Vec<PenInputBinding>) {
+            self.0.borrow_mut().push(bindings.len());
+        }
+    }
+
+    fn binding(product_id: i32, node: &str) -> PenInputBinding {
+        PenInputBinding {
+            device_keyword: format!("kw{product_id}"),
+            id: TabletId::new(0x04F3, product_id),
+            capabilities: PenCapabilities::new("pen", 2, 0, 0, 0, PenProfileSource::Builtin),
+            layout: PenReportLayout {
+                report_id: 7,
+                status_byte_offset: 1,
+                button0_mask: 0x02,
+                button1_mask: 0x04,
+                tip_mask: 0x01,
+                eraser_mask: 0,
+                x_offset: 2,
+                y_offset: 4,
+                max_x: 20000.0,
+                max_y: 6144.0,
+                pressure_offset: None,
+                max_pressure: 0,
+                in_range_mask: 0x20,
+            },
+            nodes: vec![PathBuf::from(node)],
+        }
+    }
 
     #[test]
     fn nothing_is_read_while_the_session_is_not_usable() {
-        assert!(to_read(false, vec![1, 2]).is_empty());
-        assert_eq!(to_read(true, vec![1, 2]), vec![1, 2]);
+        let two = || vec![binding(0x4063, "/dev/hidraw0"), binding(0x4068, "/dev/hidraw1")];
+        let reading = PenReading::new();
+        let reader = Fake::default();
+        reading.configure(two(), Some(&reader));
+        assert!(reading.set_usable(false));
+        reading.configure(two(), Some(&reader));
+        assert!(reading.set_usable(true));
+        reading.configure(two(), Some(&reader));
+        assert_eq!(*reader.0.borrow(), [2, 0, 2]);
+        // The screen mapper is process-wide: leave it without pens.
+        reading.configure(Vec::new(), Some(&reader));
     }
 }

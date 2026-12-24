@@ -18,6 +18,10 @@ use crate::health::{self, Problem};
 pub struct Config {
     pub version: i32,
     pub auto_start_enabled: bool,
+    /// The settings were first written by a copy that is not the installed one: the autostart default waits for
+    /// the installed copy. In the file only while it is owed; a file without it owes nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_start_default_owed: bool,
     /// True when no saved settings existed yet, i.e. the first run after a
     /// fresh install. Used to apply on-by-default preferences exactly once.
     #[serde(skip)]
@@ -45,13 +49,15 @@ pub struct Config {
     pub unknown: BTreeMap<String, Value>,
 }
 
-/// What the first save must keep of the settings file of this start before writing over it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What is still to be kept or named of the settings file of this start. It lasts until a save has succeeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Keep {
     /// The file could not be read: it is moved aside.
     Unread,
     /// Its ring has another number of sectors, which memory does not hold: it is copied.
     Ring,
+    /// The unread file was moved here by a save that then failed: still to be named.
+    MovedTo(PathBuf),
 }
 
 /// It belongs to the file, not to a `Config`: those are cloned.
@@ -66,6 +72,7 @@ impl Default for Config {
         Self {
             version: 1,
             auto_start_enabled: true,
+            auto_start_default_owed: false,
             is_fresh_install: false,
             recovered_from: None,
             language: "EN".into(),
@@ -160,17 +167,24 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let kept = self.write_to(&Self::config_path(), &mut keep_state())?;
+        // The lock is held across the reports too: the one health listener only posts to the UI thread.
+        self.save_to(&Self::config_path(), &mut keep_state())
+    }
+
+    /// `save` at `path`. Once anything is written, what could not be read is no longer what is there.
+    fn save_to(&self, path: &Path, keep: &mut Option<Keep>) -> std::io::Result<()> {
+        let kept = self.write_to(path, keep)?;
+        health::clear(Problem::ConfigUnread);
         if let Some(kept) = kept {
-            health::clear(Problem::ConfigUnread);
             health::report(Problem::Config, kept.display().to_string());
         }
         health::clear(Problem::ConfigSave);
         Ok(())
     }
 
-    /// Returns where an unread file was moved to. The new one is complete under its temporary name
-    /// before the old one is moved or copied, so a full disk leaves what was there in its place.
+    /// Returns where an unread file was moved to, from the one save that succeeded, also when an earlier,
+    /// failed one moved it. The new one is complete under its temporary name before the old one is moved or
+    /// copied, so a full disk leaves what was there in its place.
     fn write_to(&self, path: &Path, keep: &mut Option<Keep>) -> std::io::Result<Option<PathBuf>> {
         if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
         let temporary = path.with_extension("json.tmp");
@@ -180,6 +194,7 @@ impl Config {
         drop(file);
         let moved = keep_old(path, keep)?;
         fs::rename(&temporary, path)?;
+        *keep = None;
         Ok(moved)
     }
 
@@ -191,20 +206,19 @@ impl Config {
     }
 }
 
-/// Before the first write over a file of which something must be kept: moves an unread file aside
-/// and returns where to, or copies one with another ring. Either failing fails the save, so the file
-/// is never written over. A file that is gone needs neither.
+/// Before a write over a file of which something must be kept: moves an unread file aside and returns
+/// where to (again if an earlier save moved it and then failed), or copies one with another ring. A move or
+/// copy that fails fails the save, so the file is never written over. A file that is gone needs neither.
 fn keep_old(path: &Path, keep: &mut Option<Keep>) -> std::io::Result<Option<PathBuf>> {
-    let Some(what) = *keep else {
-        return Ok(None);
-    };
     let now = chrono::Local::now();
-    let done = match what {
-        Keep::Unread => {
+    let done = match keep {
+        None => return Ok(None),
+        Some(Keep::MovedTo(aside)) => return Ok(Some(aside.clone())),
+        Some(Keep::Unread) => {
             let aside = dated_path(path, "unread", now);
             fs::rename(path, &aside).map(|()| Some(aside))
         }
-        Keep::Ring => {
+        Some(Keep::Ring) => {
             let copy = dated_path(path, "ring", now);
             fs::copy(path, &copy).map(|_| {
                 let message = format!("The ring of another length is kept in {}", copy.display());
@@ -218,7 +232,7 @@ fn keep_old(path: &Path, keep: &mut Option<Keep>) -> std::io::Result<Option<Path
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    *keep = None;
+    *keep = moved.clone().map(Keep::MovedTo);
     Ok(moved)
 }
 
@@ -611,6 +625,69 @@ mod tests {
             assert_eq!(config.radial, default_radial());
             assert_eq!(keep, None, "{text}");
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_owed_autostart_default_is_in_the_file_only_while_it_is_owed() {
+        let dir = dir("owed");
+        let path = dir.join("settings.json");
+        for owed in [true, false] {
+            let config = Config { auto_start_default_owed: owed, ..Config::default() };
+            config.write_to(&path, &mut None).unwrap();
+            let written: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(written.get("AutoStartDefaultOwed").is_some(), owed);
+            let (loaded, _) = Config::load_from(&path, &mut None);
+            assert_eq!(loaded.auto_start_default_owed, owed);
+            assert!(loaded.unknown.is_empty());
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn any_successful_save_ends_the_unread_state_and_names_a_file_moved_earlier() {
+        // The problems are process-wide and `health`'s own test counts every change: a process of its own.
+        const CHILD: &str = "SKY_FEATHER_TEST_CONFIG_HEALTH";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::any_successful_save_ends_the_unread_state_and_names_a_file_moved_earlier");
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.as_str()])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && out.contains("1 passed"), "{out}");
+            return;
+        }
+        let dir = dir("ended");
+        let path = dir.join("settings.json");
+        let config = Config::default();
+        let unread = || health::active().iter().any(|(problem, _)| *problem == Problem::ConfigUnread);
+        let named = |file: &Path| health::active().contains(&(Problem::Config, file.display().to_string()));
+
+        // The person removed the file that could not be read.
+        let mut keep = Some(Keep::Unread);
+        health::report(Problem::ConfigUnread, "denied");
+        config.save_to(&path, &mut keep).unwrap();
+        assert!(!unread());
+        assert_eq!(keep, None);
+
+        // An earlier save moved the file and then failed at its last rename.
+        fs::write(&path, "old").unwrap();
+        keep = Some(Keep::Unread);
+        health::report(Problem::ConfigUnread, "denied");
+        let aside = keep_old(&path, &mut keep).unwrap().expect("moved aside");
+        assert!(!path.exists());
+        config.save_to(&path, &mut keep).unwrap();
+        assert!(!unread());
+        assert!(named(&aside));
+        // The next one has nothing left to move.
+        config.save_to(&path, &mut keep).unwrap();
+        assert_eq!(keep, None);
+        assert_eq!(fs::read_to_string(&aside).unwrap(), "old");
+
+        health::clear(Problem::Config);
         let _ = fs::remove_dir_all(dir);
     }
 
