@@ -81,10 +81,15 @@ carried! {
 }
 
 /// A new, not yet shown window with the state, the size and the maximized state of `closed`.
-pub fn successor(closed: &MainWindow) -> Result<MainWindow, PlatformError> {
+/// `normal`: the size `closed` last had while it was not maximized, if it ever was.
+pub fn successor(closed: &MainWindow, normal: Option<slint::LogicalSize>) -> Result<MainWindow, PlatformError> {
     let window = MainWindow::new()?;
     carry_over(closed, &window);
     if closed.get_window_maximized() {
+        // Before the maximizing: the compositor asks the window for the size to come back to when it is restored.
+        if let Some(normal) = normal {
+            window.window().set_size(normal);
+        }
         window.window().set_maximized(true);
     } else {
         window.window().set_size(closed.window().size().to_logical(closed.window().scale_factor()));
@@ -131,10 +136,24 @@ mod tests {
         closed.set_status_group_text("Статус".into());
         closed.hide().unwrap();
 
-        let window = successor(&closed).unwrap();
+        let window = successor(&closed, None).unwrap();
         assert!(window.get_save_button_enabled());
         assert_eq!(window.get_pressure_preset_value(), 5);
         assert_eq!(window.get_status_group_text(), "Статус");
         assert_eq!(window.window().size(), closed.window().size());
+    }
+
+    #[test]
+    fn a_successor_of_a_maximized_window_has_the_size_to_come_back_to() {
+        i_slint_backend_testing::init_no_event_loop();
+        let closed = MainWindow::new().unwrap();
+        closed.show().unwrap();
+        closed.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        closed.set_window_maximized(true);
+        closed.hide().unwrap();
+
+        let normal = slint::LogicalSize::new(900.0, 640.0);
+        let window = successor(&closed, Some(normal)).unwrap();
+        assert_eq!(window.window().size().to_logical(window.window().scale_factor()), normal);
     }
 }

@@ -437,6 +437,9 @@ pub struct MainWindowLogic {
     pen_reading: pens::PenReading,
     /// What `new` read of the pens, kept for `start_input` to act on: a start reads the devices once.
     first_pens: RefCell<Option<Vec<PenInputBinding>>>,
+    /// The size the settings window last had while it was not maximized: what a window closed
+    /// maximized comes back to when it is restored.
+    normal_size: Cell<Option<slint::LogicalSize>>,
 }
 
 impl MainWindowLogic {
@@ -547,6 +550,7 @@ impl MainWindowLogic {
             pressure_edits: Cell::new(0),
             pen_reading: pens::PenReading::new(),
             first_pens: RefCell::new(None),
+            normal_size: Cell::new(None),
         });
         LOGIC.with(|cell| *cell.borrow_mut() = Rc::downgrade(&logic));
         *logic.status_message.borrow_mut() = logic.window().get_device_status_text().to_string();
@@ -737,9 +741,9 @@ impl MainWindowLogic {
         // it reports, not only the window's own button.
         let this = Rc::downgrade(self);
         self.window().window().on_winit_window_event(move |_, event| {
-            if matches!(event, WindowEvent::Resized(_)) {
+            if let WindowEvent::Resized(size) = event {
                 if let Some(logic) = this.upgrade() {
-                    logic.window_on_state_changed();
+                    logic.window_on_state_changed(slint::PhysicalSize::new(size.width, size.height));
                 }
             }
             EventResult::Propagate
@@ -846,7 +850,7 @@ impl MainWindowLogic {
 
     /// Puts a new window with the closed one's state in its place (see `window_state`).
     fn renew_window(self: &Rc<Self>) {
-        match window_state::successor(&self.window()) {
+        match window_state::successor(&self.window(), self.normal_size.get()) {
             Ok(window) => {
                 self.window.replace(window);
                 self.wire();
@@ -1064,10 +1068,15 @@ impl MainWindowLogic {
         self.hide();
     }
 
-    // Keeps the maximize glyph of the markup in step with the window state.
-    fn window_on_state_changed(&self) {
+    // Keeps the maximize glyph of the markup in step with the window state, and remembers the size
+    // the window has while it is not maximized. `size` is the event's: the window's own is still the old one.
+    fn window_on_state_changed(&self, size: slint::PhysicalSize) {
         let window = self.window();
-        window.set_window_maximized(is_maximized(&window));
+        let maximized = is_maximized(&window);
+        window.set_window_maximized(maximized);
+        if !maximized {
+            self.normal_size.set(Some(size.to_logical(window.window().scale_factor())));
+        }
     }
 
     fn pressure_preset_on_value_changed(&self, value: i32) {
