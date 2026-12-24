@@ -47,7 +47,8 @@ jobs:
           persist-credentials: false
       - name: System packages
         working-directory: /
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $BUILD_PACKAGES
+        # dbus: crates/input/tests/session_watch.rs runs the session watch on a private dbus-daemon.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $BUILD_PACKAGES dbus
       - name: Rust
         run: |
           curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN" --component clippy
