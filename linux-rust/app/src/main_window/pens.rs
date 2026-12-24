@@ -5,7 +5,7 @@ use std::sync::Arc;
 use slint::{Color, ModelRc, VecModel};
 use sky_feather_base::localization::t;
 use sky_feather_base::log;
-use sky_feather_input::{action_executor, pen_screen_mapper};
+use sky_feather_input::{action_executor, kwin_tablet_binding, pen_screen_mapper};
 use sky_feather_multipen::{self as multipen, HingeArbiter, Topology};
 use sky_feather_pens::{PenCapabilities, PenInputBinding, PenProfileSource};
 use sky_feather_pens::otd_profile_index::OtdProfileIndex;
@@ -43,6 +43,8 @@ impl MainWindowLogic {
         self.configure_active_pens(bindings);
         // KWin's pen may have appeared or vanished with the device list.
         self.probe_pressure_curve();
+        // A rescan also reads KWin's pen binding again (never blocks).
+        kwin_tablet_binding::request_refresh();
     }
 
     // Binds the button reader to every connected digitizer's device + report layout,

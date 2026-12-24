@@ -254,6 +254,12 @@ impl Drop for QueuedChord {
     }
 }
 
+/// Asked of winit: Slint copies the state into its own flag only after our event filter has seen the
+/// `Resized`, so that flag is one step behind there. A window without a winit window has the flag alone.
+fn is_maximized(window: &MainWindow) -> bool {
+    window.window().with_winit_window(|w| w.is_maximized()).unwrap_or_else(|| window.window().is_maximized())
+}
+
 /// The first start saves the settings, and only when that worked does an installed copy enable
 /// its autostart entry. The entry is the truth, `auto_start_enabled` a copy of it. The error is
 /// the save's; `enable` reports its own.
@@ -432,7 +438,9 @@ impl MainWindowLogic {
 
         *logic.reader.borrow_mut() = Some(RawButtonReader::new(Self::reader_handlers(&config, &radial_menu, &buttons, &press_stamps)));
 
-        logic.create_tray(true);
+        // No tray icon yet: whether a tray host runs comes as an event, after this function.
+        logic.window().set_exit_menu_item_visible(true);
+        tray::follow_watcher(|there| post(move |logic| logic.set_tray_host(there)));
 
         logic.update_sync_status();
         // Subscribe before the first read, so a change in between is queued, not lost: both
@@ -634,9 +642,13 @@ impl MainWindowLogic {
                         held[event.button] = None;
                         held[event.button] = Some(Box::new(QueuedChord::press(radial_menu, binding.value, at)));
                     }
-                    Route::Run => {
-                        std::thread::spawn(move || action_executor::execute(binding.kind, &binding.value, Some(at)));
-                    }
+                    Route::Run => run_action(
+                        move || {
+                            action_executor::execute(binding.kind, &binding.value, Some(at));
+                        },
+                        start_action_thread,
+                        report_action_start,
+                    ),
                     Route::RunClearOfMenu => radial_menu.run_clear_of_menu(Box::new(move || {
                         action_executor::execute(binding.kind, &binding.value, Some(at));
                     })),
@@ -716,30 +728,17 @@ impl MainWindowLogic {
         self.window().set_device_status_text(text.into());
     }
 
-    /// `window.Show()`; the `Loaded` event (the first-run offer) follows the first show.
-    /// Creates the tray icon. Without a StatusNotifier watcher on the session bus there is
-    /// none: the icon is created when a watcher appears (`tray::wait_for_watcher`).
-    /// `check_now` (the first attempt) also tries again at once when a watcher is already
-    /// there; after an attempt made on a watcher's appearance failed, only its next
-    /// appearance tries again.
-    fn create_tray(&self, check_now: bool) {
-        if self.has_tray() {
-            return;
-        }
-        let created = tray::create();
-        let missing = created.is_none();
-        *self.tray.borrow_mut() = created;
+    /// The StatusNotifier watcher came, was replaced or left (`tray::follow_watcher`). Slint
+    /// registers an icon once and never again, so every new watcher gets a new icon.
+    fn set_tray_host(&self, there: bool) {
+        self.tray.borrow_mut().take();
+        let tray = if there { tray::create() } else { None };
         // Without a tray icon the settings menu is the way to Exit.
-        self.window().set_exit_menu_item_visible(missing);
-        if missing {
-            tray::wait_for_watcher(check_now, || post(|logic| logic.create_tray(false)));
-        }
+        self.window().set_exit_menu_item_visible(tray.is_none());
+        *self.tray.borrow_mut() = tray;
     }
 
-    pub fn has_tray(&self) -> bool {
-        self.tray.borrow().is_some()
-    }
-
+    /// `window.Show()`; the `Loaded` event (the first-run offer) follows the first show.
     pub fn show(self: &Rc<Self>) {
         if self.loaded.get() && !self.window().window().is_visible() {
             self.renew_window();
@@ -870,7 +869,7 @@ impl MainWindowLogic {
 
     fn maximize_window_on_click(&self) {
         let window = self.window();
-        window.window().set_maximized(!window.window().is_maximized());
+        window.window().set_maximized(!is_maximized(&window));
     }
 
     fn close_window_on_click(&self) {
@@ -879,7 +878,8 @@ impl MainWindowLogic {
 
     // Keeps the maximize glyph of the markup in step with the window state.
     fn window_on_state_changed(&self) {
-        self.window().set_window_maximized(self.window().window().is_maximized());
+        let window = self.window();
+        window.set_window_maximized(is_maximized(&window));
     }
 
     fn pressure_preset_on_value_changed(&self, value: i32) {
@@ -1122,6 +1122,30 @@ impl MainWindowLogic {
     }
 }
 
+/// Runs a button's action off the gesture thread and tells `outcome` whether it got a thread. A refusal
+/// must not panic (as `std::thread::spawn` does): that ends the gesture thread, and both buttons with it.
+fn run_action<A>(
+    action: A,
+    start: impl FnOnce(A) -> std::io::Result<()>,
+    outcome: impl FnOnce(Option<std::io::Error>),
+) {
+    outcome(start(action).err());
+}
+
+fn start_action_thread(action: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new().name("SkyFeather.Action".into()).spawn(action).map(drop)
+}
+
+fn report_action_start(refused: Option<std::io::Error>) {
+    match refused {
+        Some(err) => {
+            log::write_err("ACTION", "A button's action got no thread", &err);
+            health::report(Problem::ActionThread, err.to_string());
+        }
+        None => health::clear(Problem::ActionThread),
+    }
+}
+
 /// The status line: the last message and, when problems are active, ` · ⚠ ` and their texts
 /// separated by `; `.
 fn compose_status(message: &str, problems: &[(Problem, String)]) -> String {
@@ -1142,6 +1166,17 @@ fn compose_status(message: &str, problems: &[(Problem, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_action_thread_is_told_and_nothing_panics() {
+        let mut told = None;
+        run_action(
+            || panic!("an action without a thread must not run"),
+            |_| Err(std::io::Error::other("no threads left")),
+            |refused| told = Some(refused.map(|err| err.to_string())),
+        );
+        assert_eq!(told, Some(Some("no threads left".to_string())));
+    }
 
     fn start(installed: bool, save_works: bool, enable_works: bool) -> (bool, bool, Vec<&'static str>) {
         let mut config = Config { auto_start_enabled: false, ..Config::default() };

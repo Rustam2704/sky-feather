@@ -49,8 +49,13 @@ pub fn flush() {
 }
 
 fn write_line(source: &str, message: &str, error: Option<&dyn Display>) {
-    let line = line(chrono::Local::now(), source, message, error);
     let writer = if IS_WRITER.get() { None } else { WRITER.get_or_init(start_writer).as_ref() };
+    stamp_and_send(writer, source, message, error);
+}
+
+/// The line gets the time of the caller here, not the time the writer comes to it.
+fn stamp_and_send(writer: Option<&Sender<Request>>, source: &str, message: &str, error: Option<&dyn Display>) {
+    let line = line(chrono::Local::now(), source, message, error);
     if let Err(line) = hand_over(writer, line) {
         let _guard = SYNC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         append(&line);
@@ -165,11 +170,15 @@ mod tests {
     #[test]
     fn a_queued_line_keeps_the_time_of_the_call() {
         let (sender, requests) = mpsc::channel();
-        assert!(hand_over(Some(&sender), line(a_time(), "TEST", "queued", None)).is_ok());
+        stamp_and_send(Some(&sender), "TEST", "queued", None);
+        let called = chrono::Local::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
         drop(sender);
         let mut written = Vec::new();
         serve(requests, |line| written.push(line.to_string()));
-        assert_eq!(written, [format!("{} [TEST] queued\n", stamp(a_time()))]);
+        let (time, rest) = written[0].split_once(' ').unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(time).unwrap() <= called, "{time} is after the call");
+        assert_eq!(rest, "[TEST] queued\n");
     }
 
     #[test]

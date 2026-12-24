@@ -2,6 +2,7 @@
 //! system bus. A digitizer can lose its device or its pen state across a suspend
 //! without any udev event, so the readers start again on this event (not on a timer).
 
+use sky_feather_base::health::{self, Problem};
 use zbus::blocking::proxy::SignalIterator;
 use zbus::blocking::{Connection, Proxy};
 
@@ -35,22 +36,41 @@ pub(crate) fn logind_signals(
 
 /// Calls `on_resume` on a background thread after every resume from suspend. The
 /// subscription exists when this returns; the thread then lives as long as the process.
+/// When resumes are not watched (no subscription, or it ended later), `Problem::ResumeWatch` says so.
 pub fn watch(on_resume: impl Fn() + Send + 'static) -> Result<(), String> {
+    let started = start(on_resume);
+    if let Err(error) = &started {
+        health::report(Problem::ResumeWatch, error.clone());
+    }
+    started
+}
+
+fn start(on_resume: impl Fn() + Send + 'static) -> Result<(), String> {
     let connection = Connection::system().map_err(|e| format!("system bus: {e}"))?;
     let (_, signals) = logind_signals(&connection, LOGIND_PATH.to_string(), MANAGER, SIGNAL)?;
+    // Before the thread exists: it may report the end of the signals at once.
+    health::clear(Problem::ResumeWatch);
     std::thread::Builder::new()
         .name("resume-watch".into())
         .spawn(move || {
             let _connection = connection;
-            for message in signals {
-                if message.body().deserialize::<bool>().is_ok_and(is_resume) {
-                    on_resume();
-                }
-            }
-            sky_feather_base::log::write(SOURCE, "resume watcher ended");
+            let sleeps = signals.filter_map(|message| message.body().deserialize::<bool>().ok());
+            follow(sleeps, on_resume);
         })
         .map(|_| ())
         .map_err(|e| format!("thread: {e}"))
+}
+
+/// Calls `on_resume` for every wake-up in `sleeps`. They end only when the subscription is lost:
+/// a normal exit ends the process with this thread still waiting.
+fn follow(sleeps: impl Iterator<Item = bool>, on_resume: impl Fn()) {
+    for going_to_sleep in sleeps {
+        if is_resume(going_to_sleep) {
+            on_resume();
+        }
+    }
+    sky_feather_base::log::write(SOURCE, "resume watcher ended");
+    health::report(Problem::ResumeWatch, "resume watcher ended");
 }
 
 #[cfg(test)]
@@ -61,5 +81,14 @@ mod tests {
     fn only_waking_up_is_a_resume() {
         assert!(!is_resume(true));
         assert!(is_resume(false));
+    }
+
+    #[test]
+    fn the_end_of_the_signals_is_told_to_the_person() {
+        let resumes = std::cell::Cell::new(0);
+        follow([true, false].into_iter(), || resumes.set(resumes.get() + 1));
+        assert_eq!(resumes.get(), 1);
+        assert!(health::active().contains(&(Problem::ResumeWatch, "resume watcher ended".to_owned())));
+        health::clear(Problem::ResumeWatch);
     }
 }

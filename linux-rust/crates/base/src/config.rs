@@ -45,12 +45,20 @@ pub struct Config {
     pub unknown: BTreeMap<String, Value>,
 }
 
-/// The settings file of this start could not be read, so what is there must be moved aside
-/// before the first save. It belongs to the file, not to a `Config`: those are cloned.
-static UNREAD: Mutex<bool> = Mutex::new(false);
+/// What the first save must keep of the settings file of this start before writing over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// The file could not be read: it is moved aside.
+    Unread,
+    /// Its ring has another number of sectors, which memory does not hold: it is copied.
+    Ring,
+}
 
-fn unread_state() -> MutexGuard<'static, bool> {
-    UNREAD.lock().unwrap_or_else(PoisonError::into_inner)
+/// It belongs to the file, not to a `Config`: those are cloned.
+static KEEP: Mutex<Option<Keep>> = Mutex::new(None);
+
+fn keep_state() -> MutexGuard<'static, Option<Keep>> {
+    KEEP.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Default for Config {
@@ -84,9 +92,10 @@ impl Config {
     /// first save moves it to `<name>.unread-<YYYYMMDD-HHMMSS>`. A file that was read and does
     /// not parse is renamed to `<name>.bad-<YYYYMMDD-HHMMSS>`, defaults are used,
     /// `recovered_from` holds the backup path and `Problem::Config` is reported. Neither of the
-    /// two is a fresh install.
+    /// two is a fresh install. A ring of another number of sectors (a newer build's) is replaced by
+    /// the default one in memory only; the first save copies the file to `<name>.ring-<YYYYMMDD-HHMMSS>`.
     pub fn load() -> Config {
-        let (config, unread) = Self::load_from(&Self::config_path(), &mut unread_state());
+        let (config, unread) = Self::load_from(&Self::config_path(), &mut keep_state());
         match &config.recovered_from {
             Some(backup) => health::report(Problem::Config, backup.display().to_string()),
             None => health::clear(Problem::Config),
@@ -98,29 +107,33 @@ impl Config {
         config
     }
 
-    /// The settings at `path`, and why it could not be read if it could not; `unread` is set to match.
-    fn load_from(path: &Path, unread: &mut bool) -> (Config, Option<String>) {
-        *unread = false;
+    /// The settings at `path`, and why it could not be read if it could not; `keep` is set to match.
+    fn load_from(path: &Path, keep: &mut Option<Keep>) -> (Config, Option<String>) {
+        *keep = None;
         match fs::read(path) {
-            Ok(bytes) => (Self::parse(path, &bytes), None),
+            Ok(bytes) => (Self::parse(path, &bytes, keep), None),
             // Not `exists()`: it says "no" for a folder without permission too.
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 (Config { is_fresh_install: true, ..Config::default() }, None)
             }
             Err(error) => {
                 crate::log::write_err("CONFIG", "Settings could not be read; defaults loaded", &error);
-                *unread = true;
+                *keep = Some(Keep::Unread);
                 (Config::default(), Some(error.to_string()))
             }
         }
     }
 
     /// The settings in `bytes`, read from `path`; bytes that do not parse are set aside.
-    fn parse(path: &Path, bytes: &[u8]) -> Config {
+    fn parse(path: &Path, bytes: &[u8], keep: &mut Option<Keep>) -> Config {
         match serde_json::from_slice::<Config>(bytes) {
             Ok(mut loaded) => {
                 let defaults = default_radial();
                 if loaded.radial.len() != defaults.len() {
+                    // A file without a ring has the default one here already; an empty one holds nothing.
+                    if !loaded.radial.is_empty() {
+                        *keep = Some(Keep::Ring);
+                    }
                     loaded.radial = defaults;
                 } else {
                     // A ring entry written without its position takes the default one.
@@ -147,7 +160,7 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let kept = self.write_to(&Self::config_path(), &mut unread_state())?;
+        let kept = self.write_to(&Self::config_path(), &mut keep_state())?;
         if let Some(kept) = kept {
             health::clear(Problem::ConfigUnread);
             health::report(Problem::Config, kept.display().to_string());
@@ -157,17 +170,17 @@ impl Config {
     }
 
     /// Returns where an unread file was moved to. The new one is complete under its temporary name
-    /// before that, so a full disk leaves what was there in its place.
-    fn write_to(&self, path: &Path, unread: &mut bool) -> std::io::Result<Option<PathBuf>> {
+    /// before the old one is moved or copied, so a full disk leaves what was there in its place.
+    fn write_to(&self, path: &Path, keep: &mut Option<Keep>) -> std::io::Result<Option<PathBuf>> {
         if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
         let temporary = path.with_extension("json.tmp");
         let mut file = fs::File::create(&temporary)?;
         file.write_all(serde_json::to_string_pretty(self).map_err(std::io::Error::other)?.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        let kept = keep_unread(path, unread)?;
+        let moved = keep_old(path, keep)?;
         fs::rename(&temporary, path)?;
-        Ok(kept)
+        Ok(moved)
     }
 
     /// Maps a pressure preset (0 = fast, 3 = linear, 6 = soft) to the gamma
@@ -178,20 +191,35 @@ impl Config {
     }
 }
 
-/// Before the first write over a file that could not be read: moves it aside and returns
-/// where to. A move that fails fails the save, so the file is never written over.
-fn keep_unread(path: &Path, unread: &mut bool) -> std::io::Result<Option<PathBuf>> {
-    if !*unread {
+/// Before the first write over a file of which something must be kept: moves an unread file aside
+/// and returns where to, or copies one with another ring. Either failing fails the save, so the file
+/// is never written over. A file that is gone needs neither.
+fn keep_old(path: &Path, keep: &mut Option<Keep>) -> std::io::Result<Option<PathBuf>> {
+    let Some(what) = *keep else {
         return Ok(None);
-    }
-    let kept = dated_path(path, "unread", chrono::Local::now());
-    let kept = match fs::rename(path, &kept) {
-        Ok(()) => Some(kept),
+    };
+    let now = chrono::Local::now();
+    let done = match what {
+        Keep::Unread => {
+            let aside = dated_path(path, "unread", now);
+            fs::rename(path, &aside).map(|()| Some(aside))
+        }
+        Keep::Ring => {
+            let copy = dated_path(path, "ring", now);
+            fs::copy(path, &copy).map(|_| {
+                let message = format!("The ring of another length is kept in {}", copy.display());
+                crate::log::write("CONFIG", &message);
+                None
+            })
+        }
+    };
+    let moved = match done {
+        Ok(moved) => moved,
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    *unread = false;
-    Ok(kept)
+    *keep = None;
+    Ok(moved)
 }
 
 /// `<name>.bad-<YYYYMMDD-HHMMSS>` next to the settings file.
@@ -425,7 +453,7 @@ mod tests {
     #[test]
     fn no_file_is_a_fresh_install() {
         let dir = dir("fresh");
-        let (config, unread) = Config::load_from(&dir.join("settings.json"), &mut false);
+        let (config, unread) = Config::load_from(&dir.join("settings.json"), &mut None);
         assert!(config.is_fresh_install && unread.is_none());
         assert!(config.recovered_from.is_none());
         let _ = fs::remove_dir_all(dir);
@@ -436,7 +464,7 @@ mod tests {
         let dir = dir("bad");
         let path = dir.join("settings.json");
         fs::write(&path, "{ not json").unwrap();
-        let (config, _) = Config::load_from(&path, &mut false);
+        let (config, _) = Config::load_from(&path, &mut None);
         assert!(!config.is_fresh_install);
         let backup = config.recovered_from.expect("recovery reported");
         assert!(backup.file_name().unwrap().to_string_lossy().starts_with("settings.json.bad-"));
@@ -466,7 +494,7 @@ mod tests {
                 "UpperButton":{"Name":"Y","Kind":"FutureAction","Value":"V"}}"#,
         )
         .unwrap();
-        let (config, _) = Config::load_from(&path, &mut false);
+        let (config, _) = Config::load_from(&path, &mut None);
         assert!(config.recovered_from.is_none() && !config.is_fresh_install);
         assert_eq!(config.language, "DE");
         assert_eq!(config.lower_button, ButtonBinding::new("X", ActionKind::Keys, ""));
@@ -482,7 +510,7 @@ mod tests {
         let path = dir.join("settings.json");
         let entries = [r#"{"Name":"n","Kind":"Keys","Value":"A"}"#; 8].join(",");
         fs::write(&path, format!(r#"{{"Radial":[{entries}]}}"#)).unwrap();
-        let (config, _) = Config::load_from(&path, &mut false);
+        let (config, _) = Config::load_from(&path, &mut None);
         let positions: Vec<_> = config.radial.iter().map(|r| r.position.clone()).collect();
         let expected: Vec<_> = default_radial().into_iter().map(|r| r.position).collect();
         assert_eq!(positions, expected);
@@ -497,18 +525,18 @@ mod tests {
         // A directory at the path cannot be read by anyone, root included.
         fs::create_dir(&path).unwrap();
         fs::write(path.join("inside"), "old").unwrap();
-        let mut unread = false;
-        let (config, error) = Config::load_from(&path, &mut unread);
-        assert!(unread && error.is_some());
+        let mut keep = None;
+        let (config, error) = Config::load_from(&path, &mut keep);
+        assert!(keep == Some(Keep::Unread) && error.is_some());
         assert!(!config.is_fresh_install && config.recovered_from.is_none());
         assert!(path.is_dir(), "not set aside at load");
 
-        let kept = config.write_to(&path, &mut unread).unwrap().expect("moved aside");
+        let kept = config.write_to(&path, &mut keep).unwrap().expect("moved aside");
         assert!(kept.file_name().unwrap().to_string_lossy().starts_with("settings.json.unread-"));
         assert_eq!(fs::read_to_string(kept.join("inside")).unwrap(), "old");
         assert!(path.is_file());
 
-        assert_eq!(config.write_to(&path, &mut unread).unwrap(), None);
+        assert_eq!(config.write_to(&path, &mut keep).unwrap(), None);
         assert!(path.is_file());
         let _ = fs::remove_dir_all(dir);
     }
@@ -520,9 +548,9 @@ mod tests {
         fs::write(&path, "old").unwrap();
         // The temporary file cannot be created, as on a full disk.
         fs::create_dir(dir.join("settings.json.tmp")).unwrap();
-        let mut unread = true;
-        assert!(Config::default().write_to(&path, &mut unread).is_err());
-        assert!(unread);
+        let mut keep = Some(Keep::Unread);
+        assert!(Config::default().write_to(&path, &mut keep).is_err());
+        assert_eq!(keep, Some(Keep::Unread));
         assert_eq!(fs::read_to_string(&path).unwrap(), "old");
         let _ = fs::remove_dir_all(dir);
     }
@@ -531,9 +559,58 @@ mod tests {
     fn a_move_that_fails_fails_the_save() {
         let dir = dir("stuck");
         fs::write(dir.join("file"), "").unwrap();
-        let mut unread = true;
-        assert!(keep_unread(&dir.join("file").join("settings.json"), &mut unread).is_err());
-        assert!(unread);
+        let mut keep = Some(Keep::Unread);
+        assert!(keep_old(&dir.join("file").join("settings.json"), &mut keep).is_err());
+        assert_eq!(keep, Some(Keep::Unread));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_ring_of_another_length_is_copied_by_the_first_save_only() {
+        let dir = dir("ring");
+        let path = dir.join("settings.json");
+        let entries: Vec<String> =
+            (0..7).map(|n| format!(r#"{{"Name":"own {n}","Kind":"Keys","Value":"A"}}"#)).collect();
+        let old = format!(r#"{{"Radial":[{}]}}"#, entries.join(","));
+        fs::write(&path, &old).unwrap();
+        let copies = || -> Vec<PathBuf> {
+            fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("settings.json.ring-"))
+                .collect()
+        };
+        let mut keep = None;
+        let (config, _) = Config::load_from(&path, &mut keep);
+        assert_eq!(config.radial, default_radial());
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        assert!(copies().is_empty());
+
+        assert_eq!(config.write_to(&path, &mut keep).unwrap(), None);
+        let kept = copies();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read_to_string(&kept[0]).unwrap(), old);
+        let written: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["Radial"].as_array().unwrap().len(), 8);
+
+        // Removed, so that a second copy of the same second would show.
+        fs::remove_file(&kept[0]).unwrap();
+        config.write_to(&path, &mut keep).unwrap();
+        assert!(copies().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_without_ring_entries_is_not_copied() {
+        let dir = dir("noring");
+        let path = dir.join("settings.json");
+        for text in ["{}", r#"{"Radial":[]}"#] {
+            fs::write(&path, text).unwrap();
+            let mut keep = Some(Keep::Ring);
+            let (config, _) = Config::load_from(&path, &mut keep);
+            assert_eq!(config.radial, default_radial());
+            assert_eq!(keep, None, "{text}");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -552,11 +629,11 @@ mod tests {
         let dir = dir("newer");
         let path = dir.join("settings.json");
         fs::write(&path, newer_file().to_string()).unwrap();
-        let (config, _) = Config::load_from(&path, &mut false);
+        let (config, _) = Config::load_from(&path, &mut None);
         assert!(config.recovered_from.is_none());
         assert_eq!(config.lower_button.kind, ActionKind::None);
         assert_eq!(config.radial[2].kind, ActionKind::None);
-        config.write_to(&path, &mut false).unwrap();
+        config.write_to(&path, &mut None).unwrap();
         let written: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(written, newer_file());
         let _ = fs::remove_dir_all(dir);

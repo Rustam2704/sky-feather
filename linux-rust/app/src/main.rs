@@ -78,7 +78,7 @@ fn start() -> ExitCode {
     }));
     log::write("APP", "Started");
 
-    let code = run(&args, lock.is_some());
+    let code = run(&args);
 
     // App.OnExit
     log::write("APP", "Stopped");
@@ -117,7 +117,8 @@ fn update_note_text(note: &str) -> String {
 }
 
 /// The named mutex `Local\SkyFeather.SingleInstance` becomes an exclusive advisory lock
-/// on a file in the user's runtime directory.
+/// on a file in the user's runtime directory. Whether another copy runs is decided by the bus name
+/// (`run`); the lock serves a second start before anything is built (`second_start`).
 fn acquire_single_instance() -> Instance {
     // Per user in both cases: the runtime directory, else the app's own data folder
     // (never the shared temporary directory, where another user's file would be found).
@@ -256,7 +257,7 @@ fn activate_or_take_over(file: File) -> Result<File, ExitCode> {
     }
 }
 
-fn run(args: &[String], holds_lock: bool) -> ExitCode {
+fn run(args: &[String]) -> ExitCode {
     // The Wayland application id: the compositor finds `sky-feather.desktop` by it and takes
     // the window icon from there (the `Icon=` attribute of the original windows).
     // The id belongs to the platform, so the platform is chosen first.
@@ -284,12 +285,17 @@ fn run(args: &[String], holds_lock: bool) -> ExitCode {
     };
     // The bus name is taken only now, with the window logic and its threads built: the updater
     // takes "the name has an owner" for "this copy is fully up". A second launch that comes
-    // earlier waits for the name (see `activate_running`). Without the lock (its file could not
-    // be used) the name is what tells the copies apart.
+    // earlier waits for the name (see `activate_running`). The name alone says whether another copy
+    // runs: the lock file can differ between two copies (deleted while one runs, another
+    // XDG_RUNTIME_DIR). The lock only tells a second start so before anything is built, and tells
+    // it when the previous copy has ended (`second_start`).
     match app_service::serve() {
         Ok(()) => {}
-        Err(err) if !holds_lock && app_service::is_name_taken(&err) => {
-            // A failure is logged there; there is no lock to wait for.
+        Err(err) if app_service::is_name_taken(&err) => {
+            log::write("APP", "Another copy owns the bus name: this one leaves");
+            // The readers, the virtual keys and the tray watch are up already.
+            window.release_resources();
+            // A failure is logged there.
             let _ = app_service::activate_running(&Mutex::new(false));
             return ExitCode::SUCCESS;
         }
@@ -301,7 +307,8 @@ fn run(args: &[String], holds_lock: bool) -> ExitCode {
         main_window::post(move |logic| logic.set_device_status(note));
     }
     // A start at login stays hidden also when no tray host runs yet: it may come up a moment later,
-    // and the icon with it. Until then starting the program again opens the window, with Exit in its menu.
+    // and the icon with it (the icon always comes as an event on the loop below, never before it).
+    // Without one, starting the program again opens the window, with Exit in its menu.
     if !has_argument(args, auto_start_manager::AUTO_START_ARGUMENT) {
         window.show();
     }

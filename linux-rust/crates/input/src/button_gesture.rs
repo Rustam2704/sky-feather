@@ -141,6 +141,35 @@ impl Machine {
     }
 }
 
+/// The gesture thread's loop: until the sender is gone, then the holds end.
+fn serve(receiver: &mpsc::Receiver<ButtonInput>, on_gesture: &mut dyn FnMut(GestureEvent)) {
+    let mut machine = Machine::new();
+    loop {
+        let message = match machine.deadline() {
+            Some(deadline) => match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(input) => Some(input),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    for event in machine.end_holds() { on_gesture(event); }
+                    break;
+                }
+            },
+            None => match receiver.recv() {
+                Ok(input) => Some(input),
+                Err(_) => {
+                    for event in machine.end_holds() { on_gesture(event); }
+                    break;
+                }
+            },
+        };
+        let events = match message {
+            Some(input) => machine.input(&input),
+            None => machine.expire(Instant::now()),
+        };
+        for event in events { on_gesture(event); }
+    }
+}
+
 pub struct ButtonGestures {
     sender: Option<mpsc::Sender<ButtonInput>>,
     thread: Option<JoinHandle<()>>,
@@ -149,33 +178,9 @@ pub struct ButtonGestures {
 impl ButtonGestures {
     pub fn start(mut on_gesture: Box<dyn FnMut(GestureEvent) + Send>) -> io::Result<Self> {
         let (sender, receiver) = mpsc::channel::<ButtonInput>();
-        let thread = thread::Builder::new().name("SkyFeather.Buttons".into()).spawn(move || {
-            let mut machine = Machine::new();
-            loop {
-                let message = match machine.deadline() {
-                    Some(deadline) => match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                        Ok(input) => Some(input),
-                        Err(mpsc::RecvTimeoutError::Timeout) => None,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            for event in machine.end_holds() { on_gesture(event); }
-                            break;
-                        }
-                    },
-                    None => match receiver.recv() {
-                        Ok(input) => Some(input),
-                        Err(_) => {
-                            for event in machine.end_holds() { on_gesture(event); }
-                            break;
-                        }
-                    },
-                };
-                let events = match message {
-                    Some(input) => machine.input(&input),
-                    None => machine.expire(Instant::now()),
-                };
-                for event in events { on_gesture(event); }
-            }
-        })?;
+        let thread = thread::Builder::new()
+            .name("SkyFeather.Buttons".into())
+            .spawn(move || serve(&receiver, &mut *on_gesture))?;
         Ok(Self { sender: Some(sender), thread: Some(thread) })
     }
 
@@ -240,6 +245,19 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_release_is_heard_before_the_clock_judges_the_press() {
+        // Both reports wait for a thread that comes to them a second late.
+        let read = Instant::now() - ms(1000);
+        let (sender, receiver) = mpsc::channel();
+        sender.send(input(ButtonChange::Down, read)).unwrap();
+        sender.send(input(ButtonChange::Up, read + ms(100))).unwrap();
+        drop(sender);
+        let mut events = Vec::new();
+        serve(&receiver, &mut |event| events.push(event));
+        assert_eq!(events, vec![event(Gesture::Tap)]);
+    }
+
+    #[test]
     fn a_cancelled_press_fires_nothing_even_past_its_deadline() {
         let now = Instant::now();
         let mut machine = Machine::new();
@@ -256,7 +274,12 @@ mod tests {
         let mut machine = Machine::new();
         machine.input(&input(ButtonChange::Down, now));
         machine.expire(now + ms(250));
+        let upper = |change, at| ButtonInput { button: 1, ..input(change, at) };
+        assert!(machine.input(&upper(ButtonChange::Down, now + ms(260))).is_empty());
         assert_eq!(machine.input(&input(ButtonChange::Cancelled, now + ms(300))), vec![event(Gesture::HoldEnd)]);
+        // The other button's press is still pending: a release would tap here.
+        assert!(machine.input(&upper(ButtonChange::Cancelled, now + ms(300))).is_empty());
+        assert_eq!(machine.deadline(), None);
         assert!(machine.input(&input(ButtonChange::Down, now + ms(400))).is_empty());
         assert_eq!(machine.input(&input(ButtonChange::Up, now + ms(500))), vec![event(Gesture::Tap)]);
     }

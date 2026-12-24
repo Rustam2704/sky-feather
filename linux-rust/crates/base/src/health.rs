@@ -31,6 +31,12 @@ pub enum Problem {
     ConfigSave,
     /// The installed udev rules are not the ones this version ships (app).
     UdevRules,
+    /// Changes of KWin's pen-to-screen binding cannot be listened for (crates/input).
+    BindingWatch,
+    /// A button's action could not get a thread (app).
+    ActionThread,
+    /// Waking from suspend is not watched (crates/input).
+    ResumeWatch,
 }
 
 impl Problem {
@@ -46,6 +52,9 @@ impl Problem {
             Problem::ConfigUnread => "HealthConfigUnread",
             Problem::ConfigSave => "HealthConfigSave",
             Problem::UdevRules => "HealthUdevRules",
+            Problem::BindingWatch => "HealthBindingWatch",
+            Problem::ActionThread => "HealthActionThread",
+            Problem::ResumeWatch => "HealthResumeWatch",
         }
     }
 
