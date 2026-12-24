@@ -24,7 +24,8 @@ reading, OTD sync), `crates/input` (pen reader, actions, autostart, hot-plug, sc
 
 ```sh
 cargo run --release -p xtask -- install
-sudo install -m644 udev/70-sky-feather.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+sudo install -m644 udev/70-sky-feather.rules /etc/udev/rules.d/ && sudo modprobe uinput
+sudo udevadm control --reload && sudo udevadm trigger
 sky-feather update
 sky-feather update --back
 ```
@@ -36,7 +37,14 @@ refuses access to the pen or to `/dev/uinput`, the program saves its rules in `~
 and the settings window shows the command that installs them (this replaces the file, so add your own
 lines again afterwards): `sudo sh ~/.local/share/SkyFeather/udev.sh`.
 One rule tags the program's virtual input device so that KWin does not count it as a mouse and can still enter
-tablet mode; a file that lacks only this line is not reported, so run the `sudo install` line above to get it.
+tablet mode; a file that lacks only this line is not reported. To get it, install the rules the program prints
+(this replaces the file too):
+
+```sh
+sky-feather udev-rules > 70-sky-feather.rules && sudo install -m644 70-sky-feather.rules /etc/udev/rules.d/
+sudo udevadm control --reload && sudo udevadm trigger
+```
+
 The tag reaches the virtual device when the device is made, so restart Sky Feather after installing the rules.
 
 Processes cargo starts (tests, `cargo run`) log into `target/logs`: `.cargo/config.toml` sets `SKY_FEATHER_LOG_DIR`. The installed app logs into `~/.local/share/SkyFeather/logs`.

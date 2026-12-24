@@ -3,10 +3,13 @@
 Основное WPF-приложение находится в `SkyFeather.App`. Оно читает перо через
 Windows Raw Input (коллекция Digitizer/Pen), разбирая отчёты по профилю
 конкретной модели, и не обращается к службе Wacom. Профили лежат JSON-файлами в
-папке `Profiles` рядом с exe и подхватываются на лету — поддержка нового пера
-добавляется новым файлом, без пересборки.
+папке `Profiles` рядом с exe — поддержка нового пера добавляется новым файлом, без
+пересборки. Свой профиль кладётся в `%APPDATA%\SkyFeather\Profiles` (папку рядом с
+exe обновление заменяет целиком) и читается при запуске: после добавления файла
+программу нужно перезапустить.
 
-Сборка выполняется локальным .NET SDK из `source\tools\dotnet-sdk`:
+Сборка выполняется .NET SDK 8.0 из PATH (папка `source\tools\dotnet-sdk` в
+репозиторий не входит):
 
 ```powershell
 dotnet publish .\SkyFeather.App\SkyFeather.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ..\..\outputs\sky-feather
@@ -24,6 +27,16 @@ dotnet run -c Release
 ```
 
 Код возврата 0 означает, что все проверки прошли.
+
+Переход с драйвера Wacom: сначала установить Sky Feather, затем открыть PowerShell от
+имени администратора в этой папке и запустить скрипт, а после него перезапустить Windows.
+По умолчанию Windows не выполняет скрипты, поэтому разрешение даётся в самой команде:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\Migrate-From-Wacom.ps1
+```
+
+Обратно — `Restore-Wacom.ps1`, так же от имени администратора и с перезапуском после него.
 
 Миграция не полагается на номера `oemNN.inf`: `Migrate-From-Wacom.ps1` (только для пера WACF2200) удаляет все
 установленные пакеты Wacom, но сначала сохраняет в `%USERPROFILE%\SkyFeather-Wacom-Backup` (другая папка задаётся
