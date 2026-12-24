@@ -181,7 +181,8 @@ impl MainWindowLogic {
     }
 
     fn start_selected_update(self: &Rc<Self>, version: String, back: bool) {
-        self.set_device_status(t("UpdateStarting").replace("{0}", &version));
+        let starting = if back { t("UpdateBackStarting") } else { t("UpdateStarting") };
+        self.set_device_status(starting.replace("{0}", &version));
         // A finished update stops this copy; the worker returns only when the update's
         // unit ended and this copy is still running, so `updating` ends on every path.
         run_worker(

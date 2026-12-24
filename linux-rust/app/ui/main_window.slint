@@ -346,8 +346,17 @@ export component MainWindow inherits Window {
                                                         width: 20px;
                                                         enabled: root.pressure-editor-panel-enabled;
                                                         changed(v) => {
-                                                            root.pressure-preset-value = Math.round(v);
-                                                            root.pressure-preset-changed(root.pressure-preset-value);
+                                                            // A drag or click may stop between two notches: the thumb
+                                                            // goes to the preset it rounds to.
+                                                            let preset = Math.round(v);
+                                                            self.value = preset;
+                                                            // The text "—" (a curve of System Settings) shows no
+                                                            // preset: choosing the last one is a change then.
+                                                            if (preset != root.pressure-preset-value
+                                                                || root.pressure-value-text != "\{preset}") {
+                                                                root.pressure-preset-value = preset;
+                                                                root.pressure-preset-changed(preset);
+                                                            }
                                                         }
                                                     }
 

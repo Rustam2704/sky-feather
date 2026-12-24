@@ -7,14 +7,14 @@ use sky_feather_base::{ButtonBinding, RadialBinding, log};
 use sky_feather_input::auto_start_manager;
 use sky_feather_radial::radial_renderer::{CENTER_REGION, region_at, render_editor};
 
-use super::{MainWindowLogic, auto_start_chosen};
+use super::{Failed, MainWindowLogic, Switch, auto_start_switch, end_owed_by_choice};
 use crate::binding_editor_window;
 
 impl MainWindowLogic {
     pub(super) fn lower_binding_on_click(self: &Rc<Self>) {
         let current = self.config().lower_button.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window(), &t("LowerTarget"), "", &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), || (t("LowerTarget"), String::new()), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return Ok(()) };
             logic.persist_bindings(|config| config.lower_button.edit(&name, kind, &value))
         });
@@ -23,7 +23,7 @@ impl MainWindowLogic {
     pub(super) fn upper_binding_on_click(self: &Rc<Self>) {
         let current = self.config().upper_button.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window(), &t("UpperTarget"), "", &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), || (t("UpperTarget"), String::new()), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return Ok(()) };
             logic.persist_bindings(|config| config.upper_button.edit(&name, kind, &value))
         });
@@ -32,7 +32,7 @@ impl MainWindowLogic {
     pub(super) fn lower_hold_on_click(self: &Rc<Self>) {
         let current = self.config().lower_button_hold.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window(), &t("LowerHoldTarget"), &t("HoldHint"), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), || (t("LowerHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return Ok(()) };
             logic.persist_bindings(|config| config.lower_button_hold.edit(&name, kind, &value))
         });
@@ -41,7 +41,7 @@ impl MainWindowLogic {
     pub(super) fn upper_hold_on_click(self: &Rc<Self>) {
         let current = self.config().upper_button_hold.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window(), &t("UpperHoldTarget"), &t("HoldHint"), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), || (t("UpperHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return Ok(()) };
             logic.persist_bindings(|config| config.upper_button_hold.edit(&name, kind, &value))
         });
@@ -52,20 +52,28 @@ impl MainWindowLogic {
         let enabled = self.window().get_auto_start_toggle_checked();
         // An autostart that could not be applied is saved, and shown, as it really is.
         // Without a change here the entry stays as it is: it may have been switched in System Settings.
-        let autostart_failed = toggled
-            .then(|| crate::updater::launcher_program().and_then(|program| auto_start_manager::set_enabled(enabled, &program)))
-            .and_then(Result::err);
+        let owed = self.config().auto_start_default_owed;
+        let switched = toggled.then(|| match auto_start_switch(enabled, owed) {
+            Switch::Refuse => auto_start_manager::refuse(),
+            Switch::On | Switch::Remove => {
+                crate::updater::launcher_program().and_then(|program| auto_start_manager::set_enabled(enabled, &program))
+            }
+        });
+        let applied = matches!(switched, Some(Ok(())));
+        let autostart_failed = switched.and_then(Result::err);
         // The entry is the truth and the configuration's field a copy: it follows the entry at
         // once, or after a failed save the switch put back would not count as a change.
         if toggled {
             let in_entry = auto_start_manager::is_enabled();
-            auto_start_chosen(&mut self.config(), in_entry);
+            self.config().auto_start_enabled = in_entry;
         }
         // The shared configuration changes only after the file is written: the pen threads
         // and the radial menu read it, and must not act on settings the disk does not hold.
         let mut snapshot = self.config().clone();
         snapshot.pressure_preset = self.window().get_pressure_preset_value();
         snapshot.pressure_custom = self.window().get_pressure_mode_toggle_checked();
+        // In the snapshot only: the debt ends when the file without it is written.
+        end_owed_by_choice(&mut snapshot, applied);
         if let Some(err) = &autostart_failed {
             log::write_err("AUTOSTART", "Failed to apply autostart on save", err);
             self.window().set_auto_start_toggle_checked(snapshot.auto_start_enabled);
@@ -73,7 +81,7 @@ impl MainWindowLogic {
         }
         if let Err(err) = snapshot.save() {
             log::write_err("CONFIG", "Settings save failed", &err);
-            self.set_device_status(format!("{}{err}", t("SettingsSaveFailed")));
+            self.set_failure(Failed::Save, format!("{}{err}", t("SettingsSaveFailed")));
             return;
         }
         *self.config() = snapshot.clone();
@@ -83,10 +91,7 @@ impl MainWindowLogic {
         self.window().set_save_button_enabled(false);
         match autostart_failed {
             Some(err) => self.set_device_status(format!("{}{err}", t("AutostartFailed"))),
-            None => {
-                let path = sky_feather_base::Config::config_path();
-                self.set_device_status(format!("{}{}", t("SettingsSaved"), path.display()));
-            }
+            None => self.set_device_status(self.saved_text()),
         }
     }
 
@@ -97,7 +102,7 @@ impl MainWindowLogic {
         if let Err(err) = snapshot.save() {
             log::write_err("CONFIG", "Settings save failed", &err);
             let failed = format!("{}{err}", t("SettingsSaveFailed"));
-            self.set_device_status(failed.clone());
+            self.set_failure(Failed::Save, failed.clone());
             return Err(failed);
         }
         *self.config() = snapshot.clone();
@@ -200,10 +205,11 @@ impl MainWindowLogic {
     fn edit_radial(self: &Rc<Self>, index: usize) {
         let current = self.config().radial[index].clone();
         let this = Rc::downgrade(self);
+        // The file's position names are keys of the text table; `t` gives back one it does not know as it is.
+        let position = current.position.clone();
         binding_editor_window::show(
             &self.window(),
-            &format!("{} — {}", t("RadialMenu"), current.position),
-            "",
+            move || (format!("{} — {}", t("RadialMenu"), t(&position)), String::new()),
             &current.name,
             current.kind,
             &current.value,
@@ -223,8 +229,7 @@ impl MainWindowLogic {
         let this = Rc::downgrade(self);
         binding_editor_window::show(
             &self.window(),
-            &format!("{} — {}", t("RadialMenu"), t("Center")),
-            "",
+            || (format!("{} — {}", t("RadialMenu"), t("Center")), String::new()),
             &current.name,
             current.kind,
             &current.value,

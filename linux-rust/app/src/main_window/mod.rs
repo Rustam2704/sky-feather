@@ -266,36 +266,97 @@ fn is_first_start(config: &Config, installed: bool) -> bool {
     config.is_fresh_install || (installed && config.auto_start_default_owed)
 }
 
-/// The first start saves the settings, and only when that worked does an installed copy enable
-/// its autostart entry. The entry is the truth, `auto_start_enabled` a copy of it. A copy that is
-/// not the installed one records that the default is still owed. The error is the save's; `enable`
-/// reports its own.
+/// Pays the autostart default or leaves it recorded. The entry is the truth, `auto_start_enabled` a copy of it.
+/// `config.auto_start_default_owed` is what the settings file says, or must say at the next save: it ends only
+/// through a save without it, made when the default is paid (the entry is written) or `decided` already (an
+/// entry is there, on or off: that choice was applied and wins). The error is the save's; `enable` reports
+/// its own.
 fn first_start(
     config: &mut Config,
     installed: bool,
-    save: impl FnOnce(&Config) -> std::io::Result<()>,
+    decided: bool,
+    mut save: impl FnMut(&Config) -> std::io::Result<()>,
     enable: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    // An entry that is there already leaves nothing owed: the person may switch it off before the
-    // installed copy starts, and must not get it back on.
-    let missing = !config.auto_start_enabled;
-    config.auto_start_default_owed = missing && !installed;
-    if let Err(err) = save(config) {
-        // The default was not applied: a later save of this run must say so instead of losing it.
-        config.auto_start_default_owed = missing;
-        return Err(err);
+    if decided {
+        settle(config, &mut save)?;
+    } else if config.is_fresh_install {
+        // Recorded before the entry: a death in between leaves it owed.
+        config.auto_start_default_owed = true;
+        save(config)?;
     }
-    if installed && enable().is_ok() {
-        config.auto_start_enabled = true;
+    if !installed || (decided && !config.auto_start_enabled) || enable().is_err() {
+        return Ok(());
     }
+    config.auto_start_enabled = true;
+    if decided { Ok(()) } else { settle(config, &mut save) }
+}
+
+/// Saves the settings without the debt, and only then forgets it.
+fn settle(config: &mut Config, save: &mut impl FnMut(&Config) -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut settled = config.clone();
+    settled.auto_start_default_owed = false;
+    save(&settled)?;
+    config.auto_start_default_owed = false;
     Ok(())
 }
 
-/// The person turned the autostart switch, either way. The entry is the truth and `auto_start_enabled` a copy of it;
-/// the default is not owed any more: it must not be applied over a choice.
-fn auto_start_chosen(config: &mut Config, in_entry: bool) {
-    config.auto_start_enabled = in_entry;
-    config.auto_start_default_owed = false;
+/// How the person's turn of the autostart switch is carried out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Switch {
+    On,
+    Remove,
+    /// The entry stays, switched off: while the default is owed, a missing entry would get it applied.
+    Refuse,
+}
+
+fn auto_start_switch(on: bool, owed: bool) -> Switch {
+    match (on, owed) {
+        (true, _) => Switch::On,
+        (false, false) => Switch::Remove,
+        (false, true) => Switch::Refuse,
+    }
+}
+
+/// A choice of the person that was applied ends the debt: the default must not be applied over it.
+fn end_owed_by_choice(config: &mut Config, applied: bool) {
+    if applied {
+        config.auto_start_default_owed = false;
+    }
+}
+
+/// Linux 1.0.3 and earlier kept the keys of a binding changed to "Program / screenshot", where they are now
+/// taken for a program. As on Windows, a chord there is dropped: the binding is the screenshot.
+fn drop_left_over_keys(config: &mut Config) {
+    let buttons = [
+        &mut config.lower_button,
+        &mut config.upper_button,
+        &mut config.lower_button_hold,
+        &mut config.upper_button_hold,
+        &mut config.radial_center,
+    ];
+    let bindings = buttons
+        .into_iter()
+        .map(|button| (&button.name, button.kind, &mut button.value))
+        .chain(config.radial.iter_mut().map(|sector| (&sector.name, sector.kind, &mut sector.value)));
+    for (name, kind, value) in bindings {
+        if kind == ActionKind::ScreenClip && action_executor::chord_is_valid(value) {
+            log::write("CONFIG", &format!("Left-over keys {value} dropped from the screenshot binding {name:?}"));
+            value.clear();
+        }
+    }
+}
+
+/// Whose failure the status message tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failed {
+    Save,
+    Curve,
+}
+
+/// Whether the success of `ended` takes down the message shown now.
+fn ends_failure(shown: Option<Failed>, ended: Failed) -> bool {
+    shown == Some(ended)
 }
 
 pub struct MainWindowLogic {
@@ -315,6 +376,8 @@ pub struct MainWindowLogic {
     /// The last status message; the status line shows it with the active problems
     /// (`compose_status`), so a later message cannot hide a problem.
     status_message: RefCell<String>,
+    /// Whose failure `status_message` tells; `None` for any other message.
+    status_failure: Cell<Option<Failed>>,
     /// The active problems of `health`, as last reported to the UI thread.
     problems: RefCell<Vec<(Problem, String)>>,
     /// `_syncing`
@@ -355,16 +418,20 @@ impl MainWindowLogic {
             }
         };
         let mut config = Config::load();
+        // In memory only: the next save writes it.
+        drop_left_over_keys(&mut config);
         localization::set_language(&config.language);
 
         // Autostart is on by default: enable it on the first run, then honour the
         // system entry (i.e. the user's later choice) on subsequent runs.
         // Only a first start saves here: an older build must not rewrite a newer build's file. This rule allows one
-        // more save at start: the installed copy that pays an owed autostart default, once, removing the field.
+        // more: the installed copy that owes the autostart default removes the field once the entry is written
+        // (a fresh installed start therefore saves twice).
         let installed = crate::updater::is_installed_copy();
         config.auto_start_enabled = auto_start_manager::is_enabled();
         if is_first_start(&config, installed) {
-            let saved = first_start(&mut config, installed, Config::save, || {
+            let decided = auto_start_manager::has_entry();
+            let saved = first_start(&mut config, installed, decided, Config::save, || {
                 crate::updater::launcher_program()
                     .and_then(|program| auto_start_manager::set_enabled(true, &program))
                     .inspect_err(|err| log::write_err("AUTOSTART", "Failed to enable by default", err))
@@ -425,6 +492,7 @@ impl MainWindowLogic {
             device_monitor: RefCell::new(None),
             otd_index: RefCell::new(Arc::new(OtdProfileIndex::load())),
             status_message: RefCell::new(String::new()),
+            status_failure: Cell::new(None),
             problems: RefCell::new(Vec::new()),
             syncing: Cell::new(false),
             updating: Cell::new(false),
@@ -434,9 +502,12 @@ impl MainWindowLogic {
             radial_hovered: Cell::new(-1),
             radial_editor_images: RefCell::new(Vec::new()),
             logged_capabilities: RefCell::new(Vec::new()),
-            pressure_writer: CurveWriter::start(|err| {
-                let text = format!("{}{err}", t("PressureWriteFailed"));
-                post(move |logic| logic.set_device_status(text));
+            pressure_writer: CurveWriter::start(|written| match written {
+                Err(err) => {
+                    let text = format!("{}{err}", t("PressureWriteFailed"));
+                    post(move |logic| logic.set_failure(Failed::Curve, text));
+                }
+                Ok(()) => post(|logic| logic.end_failure(Failed::Curve, "")),
             }),
             pressure_edits: Cell::new(0),
             pen_reading: pens::PenReading::new(),
@@ -747,7 +818,29 @@ impl MainWindowLogic {
     pub(crate) fn set_device_status(&self, text: impl Into<SharedString>) {
         let text: SharedString = text.into();
         *self.status_message.borrow_mut() = text.to_string();
+        self.status_failure.set(None);
         self.show_status();
+    }
+
+    /// A status message that stays only until the same action succeeds (`end_failure`).
+    fn set_failure(&self, failed: Failed, text: impl Into<SharedString>) {
+        self.set_device_status(text);
+        self.status_failure.set(Some(failed));
+    }
+
+    /// `ended` succeeded: `text` replaces the message if that tells its failure.
+    fn end_failure(&self, ended: Failed, text: impl Into<SharedString>) {
+        if ends_failure(self.status_failure.get(), ended) {
+            self.set_device_status(text);
+        }
+    }
+
+    /// "Settings saved", or nothing while something still waits for Save: it would claim more than was written.
+    fn saved_text(&self) -> String {
+        if self.window().get_save_button_enabled() {
+            return String::new();
+        }
+        format!("{}{}", t("SettingsSaved"), Config::config_path().display())
     }
 
     /// The active problems changed (`health`).
@@ -779,6 +872,8 @@ impl MainWindowLogic {
             self.renew_window();
         }
         self.read_auto_start();
+        // KWin's curve may have been changed in System Settings since the window was last shown.
+        self.probe_pressure_curve();
         if let Err(err) = self.window().show() {
             log::write_err("UI", "Main window could not be shown", &err);
             return;
@@ -1023,14 +1118,14 @@ impl MainWindowLogic {
         snapshot.language = language.to_string();
         if let Err(err) = snapshot.save() {
             log::write_err("CONFIG", "Settings save failed", &err);
-            self.set_device_status(format!("{}{err}", t("SettingsSaveFailed")));
+            self.set_failure(Failed::Save, format!("{}{err}", t("SettingsSaveFailed")));
             return;
         }
         self.config().language = snapshot.language;
         localization::set_language(&language);
         self.apply_localization();
         // The last message was written in the old language, and this change was just saved.
-        self.set_device_status(format!("{}{}", t("SettingsSaved"), Config::config_path().display()));
+        self.set_device_status(self.saved_text());
         // The problem part of the status line is composed from the registry in the new language.
         self.set_problems(health::active());
         self.refresh_binding_ui();
@@ -1038,6 +1133,7 @@ impl MainWindowLogic {
         self.refresh_pen_list(&resolver, &resolver.resolve_active_inputs());
         self.update_sync_status();
         self.localize_pressure_graph();
+        binding_editor_window::follow_language(&self.window());
     }
 
     // `no-frame` in the markup is bound to this property, so the window backend swaps the
@@ -1051,10 +1147,11 @@ impl MainWindowLogic {
         if let Err(err) = snapshot.save() {
             self.config().system_title_bar = !enabled;
             log::write_err("CONFIG", "Settings save failed", &err);
-            self.set_device_status(format!("{}{err}", t("SettingsSaveFailed")));
+            self.set_failure(Failed::Save, format!("{}{err}", t("SettingsSaveFailed")));
             return;
         }
         self.window().set_system_title_bar(enabled);
+        self.end_failure(Failed::Save, self.saved_text());
     }
 
     fn apply_localization(&self) {
@@ -1201,6 +1298,7 @@ fn compose_status(message: &str, problems: &[(Problem, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sky_feather_base::ButtonBinding;
 
     #[test]
     fn a_refused_action_thread_is_told_and_nothing_panics() {
@@ -1214,11 +1312,12 @@ mod tests {
     }
 
     fn start(installed: bool, save_works: bool, enable_works: bool) -> (bool, bool, Vec<&'static str>) {
-        let mut config = Config { auto_start_enabled: false, ..Config::default() };
+        let mut config = Config { is_fresh_install: true, auto_start_enabled: false, ..Config::default() };
         let calls = RefCell::new(Vec::new());
         let saved = first_start(
             &mut config,
             installed,
+            false,
             |_| {
                 calls.borrow_mut().push("save");
                 if save_works { Ok(()) } else { Err(std::io::Error::other("full")) }
@@ -1242,8 +1341,8 @@ mod tests {
     }
 
     #[test]
-    fn an_installed_copy_enables_autostart_after_the_save() {
-        assert_eq!(start(true, true, true), (true, true, vec!["save", "enable"]));
+    fn an_installed_copy_enables_autostart_between_recording_and_ending_the_debt() {
+        assert_eq!(start(true, true, true), (true, true, vec!["save", "enable", "save"]));
     }
 
     #[test]
@@ -1252,97 +1351,218 @@ mod tests {
     }
 
     /// One start as `new` makes it: `file` is the saved settings (`None` before the first save), `entry` the autostart
-    /// entry. Returns the settings in memory afterwards, or `None` when it was no first start.
-    fn next_start(file: &mut Option<Config>, entry: &mut bool, installed: bool, save_works: bool) -> Option<Config> {
+    /// entry (`None` no file, `Some(on)` a file that is switched on or off), `saves` whether each save in turn works
+    /// (those not listed do). Returns the settings in memory afterwards and the number of saves tried, or `None`
+    /// when it was no first start.
+    fn next_start(
+        file: &mut Option<Config>,
+        entry: &mut Option<bool>,
+        installed: bool,
+        saves: &[bool],
+        enable_works: bool,
+    ) -> Option<(Config, usize)> {
         let mut config = match file {
             Some(saved) => Config { is_fresh_install: false, ..saved.clone() },
             None => Config { is_fresh_install: true, ..Config::default() },
         };
-        config.auto_start_enabled = *entry;
+        config.auto_start_enabled = *entry == Some(true);
         if !is_first_start(&config, installed) {
             return None;
         }
+        let decided = entry.is_some();
+        let mut tried = 0;
         let saved = first_start(
             &mut config,
             installed,
+            decided,
             |settings| {
-                if !save_works {
+                let works = saves.get(tried).copied().unwrap_or(true);
+                tried += 1;
+                if !works {
                     return Err(std::io::Error::other("full"));
                 }
                 *file = Some(settings.clone());
                 Ok(())
             },
             || {
-                *entry = true;
+                if !enable_works {
+                    return Err(std::io::Error::other("denied"));
+                }
+                *entry = Some(true);
                 Ok(())
             },
         );
-        assert_eq!(saved.is_ok(), save_works);
-        Some(config)
+        assert_eq!(saved.is_ok(), saves.iter().take(tried).all(|&works| works));
+        Some((config, tried))
+    }
+
+    /// The switch turned and Save clicked, as `save_on_click` does it: `applied` whether the entry could be changed.
+    fn choose(
+        memory: &mut Config,
+        file: &mut Option<Config>,
+        entry: &mut Option<bool>,
+        on: bool,
+        applied: bool,
+        save_works: bool,
+    ) {
+        if applied {
+            *entry = match auto_start_switch(on, memory.auto_start_default_owed) {
+                Switch::On => Some(true),
+                Switch::Remove => None,
+                Switch::Refuse => Some(false),
+            };
+            memory.auto_start_enabled = on;
+        }
+        let mut snapshot = memory.clone();
+        end_owed_by_choice(&mut snapshot, applied);
+        if save_works {
+            *file = Some(snapshot.clone());
+            *memory = snapshot;
+        }
     }
 
     fn owed(file: &Option<Config>) -> Option<bool> {
         file.as_ref().map(|saved| saved.auto_start_default_owed)
     }
 
+    /// The settings a copy that is not installed leaves at its first start: the default owed.
+    fn left_by_another_copy() -> (Option<Config>, Option<bool>, Config) {
+        let (mut file, mut entry) = (None, None);
+        let (memory, _) = next_start(&mut file, &mut entry, false, &[], true).unwrap();
+        (file, entry, memory)
+    }
+
     #[test]
     fn a_fresh_installed_copy_enables_autostart_and_owes_nothing() {
-        let (mut file, mut entry) = (None, false);
-        assert!(next_start(&mut file, &mut entry, true, true).is_some());
-        assert!(entry);
+        let (mut file, mut entry) = (None, None);
+        assert!(next_start(&mut file, &mut entry, true, &[], true).is_some());
+        assert_eq!(entry, Some(true));
         assert_eq!(owed(&file), Some(false));
     }
 
     #[test]
     fn the_autostart_default_left_by_another_copy_is_applied_once_by_the_installed_one() {
-        let (mut file, mut entry) = (None, false);
-        assert!(next_start(&mut file, &mut entry, false, true).is_some());
-        assert!(!entry);
+        let (mut file, mut entry, _) = left_by_another_copy();
+        assert_eq!(entry, None);
         assert_eq!(owed(&file), Some(true));
-        assert!(next_start(&mut file, &mut entry, false, true).is_none());
-        assert!(next_start(&mut file, &mut entry, true, true).is_some());
-        assert!(entry);
+        assert!(next_start(&mut file, &mut entry, false, &[], true).is_none());
+        assert!(next_start(&mut file, &mut entry, true, &[], true).is_some());
+        assert_eq!(entry, Some(true));
         assert_eq!(owed(&file), Some(false));
-        assert!(next_start(&mut file, &mut entry, true, true).is_none());
+        assert!(next_start(&mut file, &mut entry, true, &[], true).is_none());
     }
 
     #[test]
     fn settings_that_owe_nothing_are_not_saved_again_by_the_installed_copy() {
-        let (mut file, mut entry) = (Some(Config::default()), false);
-        assert!(next_start(&mut file, &mut entry, true, true).is_none());
-        assert!(!entry);
+        let (mut file, mut entry) = (Some(Config::default()), None);
+        assert!(next_start(&mut file, &mut entry, true, &[], true).is_none());
+        assert_eq!(entry, None);
     }
 
     #[test]
     fn the_autostart_default_is_not_applied_over_a_choice_of_the_person() {
-        let (mut file, mut entry) = (None, false);
-        let mut config = next_start(&mut file, &mut entry, false, true).unwrap();
+        let (mut file, mut entry, mut memory) = left_by_another_copy();
         for on in [true, false] {
-            auto_start_chosen(&mut config, on);
-            assert_eq!(config.auto_start_enabled, on);
-            entry = on;
-            file = Some(config.clone());
+            choose(&mut memory, &mut file, &mut entry, on, true, true);
+            assert_eq!(memory.auto_start_enabled, on);
+            assert_eq!(owed(&file), Some(false));
         }
-        assert!(next_start(&mut file, &mut entry, true, true).is_none());
-        assert!(!entry);
+        assert!(next_start(&mut file, &mut entry, true, &[], true).is_none());
+        assert_eq!(entry, None);
     }
 
     #[test]
     fn an_autostart_entry_that_is_there_leaves_nothing_owed() {
-        let (mut file, mut entry) = (None, true);
-        assert!(next_start(&mut file, &mut entry, false, true).is_some());
-        assert_eq!(owed(&file), Some(false));
+        for there in [true, false] {
+            let (mut file, mut entry) = (None, Some(there));
+            assert!(next_start(&mut file, &mut entry, false, &[], true).is_some());
+            assert_eq!(entry, Some(there));
+            assert_eq!(owed(&file), Some(false));
+        }
     }
 
     #[test]
     fn a_first_start_that_cannot_save_keeps_the_autostart_default_owed() {
         for installed in [true, false] {
-            let (mut file, mut entry) = (None, false);
-            let config = next_start(&mut file, &mut entry, installed, false).unwrap();
+            let (mut file, mut entry) = (None, None);
+            let (config, _) = next_start(&mut file, &mut entry, installed, &[false], true).unwrap();
             assert!(config.auto_start_default_owed, "installed: {installed}");
-            assert!(!entry);
+            assert_eq!(entry, None);
             assert!(file.is_none());
         }
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_written_leaves_the_default_owed_and_saves_nothing_again() {
+        let (mut file, mut entry) = (None, None);
+        let (config, saves) = next_start(&mut file, &mut entry, true, &[], false).unwrap();
+        assert!(config.auto_start_default_owed);
+        assert_eq!((saves, owed(&file), entry), (1, Some(true), None));
+        let (config, saves) = next_start(&mut file, &mut entry, true, &[], false).unwrap();
+        assert!(config.auto_start_default_owed);
+        assert_eq!((saves, owed(&file), entry), (0, Some(true), None));
+        assert!(next_start(&mut file, &mut entry, true, &[], true).is_some());
+        assert_eq!((owed(&file), entry), (Some(false), Some(true)));
+    }
+
+    #[test]
+    fn a_paid_default_that_cannot_be_recorded_is_recorded_at_the_next_start() {
+        let (mut file, mut entry) = (None, None);
+        let (config, _) = next_start(&mut file, &mut entry, true, &[true, false], true).unwrap();
+        assert!(config.auto_start_default_owed);
+        assert_eq!((owed(&file), entry), (Some(true), Some(true)));
+        let (_, saves) = next_start(&mut file, &mut entry, true, &[], true).unwrap();
+        assert_eq!((saves, owed(&file), entry), (1, Some(false), Some(true)));
+    }
+
+    #[test]
+    fn a_switch_on_that_failed_does_not_end_the_debt() {
+        let (mut file, mut entry, mut memory) = left_by_another_copy();
+        choose(&mut memory, &mut file, &mut entry, true, false, true);
+        assert_eq!((owed(&file), entry), (Some(true), None));
+    }
+
+    #[test]
+    fn switched_off_again_stays_off_also_when_no_save_worked() {
+        let (mut file, mut entry, mut memory) = left_by_another_copy();
+        for on in [true, false] {
+            choose(&mut memory, &mut file, &mut entry, on, true, false);
+        }
+        assert_eq!((owed(&file), entry), (Some(true), Some(false)));
+        assert!(next_start(&mut file, &mut entry, true, &[], true).is_some());
+        assert_eq!((owed(&file), entry), (Some(false), Some(false)));
+    }
+
+    #[test]
+    fn left_over_keys_of_a_screenshot_binding_are_dropped() {
+        let binding = |kind, value| ButtonBinding::new("x", kind, value);
+        let mut config = Config {
+            lower_button: binding(ActionKind::ScreenClip, "CTRL+Z"),
+            upper_button: binding(ActionKind::ScreenClip, "/usr/bin/gimp"),
+            lower_button_hold: binding(ActionKind::Keys, "CTRL+Z"),
+            upper_button_hold: binding(ActionKind::ScreenClip, "CTRL+Z"),
+            radial_center: binding(ActionKind::ScreenClip, "CTRL+Z"),
+            ..Config::default()
+        };
+        for sector in &mut config.radial {
+            sector.kind = ActionKind::ScreenClip;
+            sector.value = "CTRL+Z".into();
+        }
+        config.radial[0].value.clear();
+        drop_left_over_keys(&mut config);
+        assert_eq!(config.lower_button.value, "");
+        assert_eq!(config.upper_button.value, "/usr/bin/gimp");
+        assert_eq!(config.lower_button_hold.value, "CTRL+Z");
+        assert_eq!(config.upper_button_hold.value, "");
+        assert_eq!(config.radial_center.value, "");
+        assert!(config.radial.iter().all(|sector| sector.value.is_empty()));
+    }
+
+    #[test]
+    fn a_failure_message_ends_only_with_the_success_of_the_same_action() {
+        assert!(ends_failure(Some(Failed::Save), Failed::Save));
+        assert!(!ends_failure(Some(Failed::Curve), Failed::Save));
+        assert!(!ends_failure(None, Failed::Curve));
     }
 
     #[test]

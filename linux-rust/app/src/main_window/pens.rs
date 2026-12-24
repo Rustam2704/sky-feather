@@ -226,11 +226,10 @@ impl MainWindowLogic {
         let index = self.otd_index.borrow();
         let text = match index.updated {
             Some(updated) => format!(
-                "{}: {}  ·  {} {}",
+                "{}: {}  ·  {}",
                 t("Updated"),
                 updated.with_timezone(&chrono::Local).format("%Y-%m-%d"),
-                index.profiles.len(),
-                t("Devices")
+                t("Devices").replace("{0}", &index.profiles.len().to_string())
             ),
             None => t("NotSynced"),
         };

@@ -392,7 +392,7 @@ fn serve(
     pending: &Receiver<Command>,
     mut write: impl FnMut(Curve) -> Result<(), PressureError>,
     mut read: impl FnMut() -> Result<Curve, PressureError>,
-    on_error: impl Fn(&PressureError),
+    on_written: impl Fn(Result<(), &PressureError>),
 ) {
     let panicked = |what: &str| PressureError::Bus(format!("the pressure curve {what} panicked"));
     while let Ok(first) = pending.recv() {
@@ -401,9 +401,7 @@ fn serve(
                 Command::Write(curve) => {
                     let written = panic::catch_unwind(AssertUnwindSafe(|| write(curve)))
                         .unwrap_or_else(|_| Err(panicked("write")));
-                    if let Err(err) = written {
-                        on_error(&err);
-                    }
+                    on_written(written.as_ref().map(|_| ()));
                 }
                 Command::Read(done) => {
                     let answer =
@@ -420,18 +418,20 @@ fn serve(
 /// Writes and reads curves one after another on its own thread, so a slider drag cannot reorder
 /// them, a read never answers with a curve older than a write queued before it, and the UI thread
 /// never waits for the bus. Of a burst of writes only the newest is written.
-/// A failed write is logged and handed to `on_error` (called on the writer thread).
+/// The outcome of each write is handed to `on_written` (called on the writer thread); a failure is logged too.
 pub struct CurveWriter {
     queue: Sender<Command>,
 }
 
 impl CurveWriter {
-    pub fn start(on_error: impl Fn(&PressureError) + Send + 'static) -> CurveWriter {
+    pub fn start(on_written: impl Fn(Result<(), &PressureError>) + Send + 'static) -> CurveWriter {
         let (queue, pending) = mpsc::channel::<Command>();
         let spawned = std::thread::Builder::new().name("pressure-curve".into()).spawn(move || {
-            serve(&pending, |curve| write(&curve), read, |err| {
-                sky_feather_base::log::write_err(SOURCE, "Writing the pressure curve failed", err);
-                on_error(err);
+            serve(&pending, |curve| write(&curve), read, |written| {
+                if let Err(err) = written {
+                    sky_feather_base::log::write_err(SOURCE, "Writing the pressure curve failed", err);
+                }
+                on_written(written);
             });
         });
         if let Err(err) = spawned {
@@ -554,6 +554,28 @@ mod tests {
         );
         assert!(matches!(received.try_recv(), Ok(Err(PressureError::Bus(_)))));
         assert!(matches!(received.try_recv(), Ok(Ok(curve)) if curve == Curve::LINEAR));
+    }
+
+    #[test]
+    fn a_failed_write_and_the_good_one_after_it_are_told_in_that_order() {
+        let (queue, pending) = mpsc::channel();
+        queue.send(Command::Write(Curve::of_preset(1))).unwrap();
+        // A fence, so both writes are made.
+        queue.send(Command::Read(Box::new(|_| {}))).unwrap();
+        queue.send(Command::Write(Curve::of_preset(2))).unwrap();
+        drop(queue);
+        let mut writes = 0;
+        let told = std::cell::RefCell::new(Vec::new());
+        serve(
+            &pending,
+            |_| {
+                writes += 1;
+                if writes == 1 { Err(PressureError::NoDevice) } else { Ok(()) }
+            },
+            || Ok(Curve::LINEAR),
+            |written| told.borrow_mut().push(written.is_ok()),
+        );
+        assert_eq!(told.into_inner(), [false, true]);
     }
 
     #[test]

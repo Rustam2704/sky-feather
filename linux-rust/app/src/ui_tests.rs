@@ -417,3 +417,77 @@ fn titles_and_buttons_take_the_width_of_a_new_text() {
     let (new_title, new_button) = widths("Status in a longer language", "Refresh in a longer language");
     assert!(new_title > title && new_button > button, "title {title} -> {new_title}, button {button} -> {new_button}");
 }
+
+/// A main window with a usable pressure slider at preset 3, and the presets it reports. As the program does,
+/// the handler shows the reported preset as text.
+fn pressure_window() -> (MainWindow, Calls) {
+    let window = main_window(900.0, 900.0);
+    window.set_pressure_editor_panel_enabled(true);
+    settle();
+    let calls = Calls::default();
+    let presets = calls.clone();
+    let weak = window.as_weak();
+    window.on_pressure_preset_changed(move |preset| {
+        presets.borrow_mut().push(preset.to_string());
+        weak.unwrap().set_pressure_value_text(preset.to_string().into());
+    });
+    (window, calls)
+}
+
+fn preset_slider(window: &MainWindow) -> ElementHandle {
+    ElementHandle::find_by_element_type_name(window, "Slider").next().expect("the pressure slider")
+}
+
+fn slider_value(window: &MainWindow) -> String {
+    preset_slider(window).accessible_value().expect("the slider's value").to_string()
+}
+
+/// The left button goes down `from` px under the slider's top, passes the `moves` and is released at the last.
+/// The slider is 130 px high with a 20 px thumb: the thumb of preset 3 covers 55..75, a notch is 18 px of drag.
+fn drag_slider(window: &MainWindow, from: f32, moves: &[f32]) {
+    let slider = preset_slider(window);
+    let (origin, size) = (slider.absolute_position(), slider.size());
+    let at = |y: f32| LogicalPosition::new(origin.x + size.width / 2.0, origin.y + y);
+    let mut position = at(from);
+    move_to(window, position);
+    window.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+    settle();
+    for &y in moves {
+        position = at(y);
+        move_to(window, position);
+    }
+    window.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+    settle();
+}
+
+#[test]
+fn a_drag_or_click_that_rounds_to_the_present_preset_reports_nothing_and_rests_on_the_notch() {
+    let (window, calls) = pressure_window();
+    drag_slider(&window, 65.0, &[60.0]);
+    assert_eq!(slider_value(&window), "3", "after the drag");
+    // The track just above the thumb.
+    drag_slider(&window, 54.5, &[]);
+    assert_eq!(slider_value(&window), "3", "after the click");
+    assert_eq!(taken(&calls), Vec::<String>::new());
+}
+
+#[test]
+fn a_drag_or_click_to_another_preset_reports_it_once_and_rests_on_the_notch() {
+    let (window, calls) = pressure_window();
+    drag_slider(&window, 65.0, &[45.0, 44.0]);
+    assert_eq!(slider_value(&window), "4");
+    assert_eq!(taken(&calls), ["4"]);
+    drag_slider(&window, 22.0, &[]);
+    assert_eq!(slider_value(&window), "5");
+    assert_eq!(taken(&calls), ["5"]);
+}
+
+#[test]
+fn after_a_curve_of_system_settings_choosing_the_last_preset_is_reported_once() {
+    let (window, calls) = pressure_window();
+    window.set_pressure_value_text("—".into());
+    settle();
+    drag_slider(&window, 65.0, &[60.0, 58.0]);
+    assert_eq!(slider_value(&window), "3");
+    assert_eq!(taken(&calls), ["3"]);
+}

@@ -23,12 +23,16 @@ thread_local! {
 /// Saves what was entered; `Err` is why it could not, in words for the person.
 type OnSaved = Rc<dyn Fn(String, ActionKind, String) -> Result<(), String>>;
 
+/// The target's title and the hint of the edited binding, in the current language.
+type Texts = Rc<dyn Fn() -> (String, String)>;
+
 /// The component of an editor and what outlives it when another one takes its place.
 struct Editor {
     window: BindingEditorWindow,
     choices: Rc<Vec<Choice>>,
     capture_previous: Rc<RefCell<Option<String>>>,
     on_saved: OnSaved,
+    texts: Texts,
 }
 
 impl Editor {
@@ -38,6 +42,7 @@ impl Editor {
             choices: Rc::clone(&self.choices),
             capture_previous: Rc::clone(&self.capture_previous),
             on_saved: Rc::clone(&self.on_saved),
+            texts: Rc::clone(&self.texts),
         }
     }
 }
@@ -84,7 +89,8 @@ carried! {
 }
 
 struct Choice {
-    label: String,
+    /// The localization key of the label: the label follows the language.
+    key: &'static str,
     kind: ActionKind,
 }
 
@@ -114,6 +120,28 @@ fn refresh_value_problem(window: &BindingEditorWindow, choices: &[Choice]) {
     let kind = usize::try_from(window.get_action_type_index()).ok().and_then(|i| choices.get(i)).map(|c| c.kind);
     let message = value_message(kind, window.get_binding_value_text().trim(), window.get_capturing());
     window.set_value_error_text(message.into());
+}
+
+/// Writes every text of the markup that depends on the language; what was entered stays.
+fn localize(window: &BindingEditorWindow, choices: &[Choice], texts: &Texts) {
+    let (target, hint) = texts();
+    window.set_window_title(t("Binding").into());
+    window.set_name_label_text(t("Name").into());
+    window.set_action_label_text(t("Action").into());
+    window.set_browse_button_text(t("Browse").into());
+    window.set_capture_button_text(t("Capture").into());
+    window.set_cancel_button_text(t("Cancel").into());
+    window.set_save_button_text(t("Save").into());
+    window.set_target_title_text(target.into());
+    window.set_hint_text(hint.into());
+
+    let chosen = window.get_action_type_index();
+    let labels: Vec<SharedString> = choices.iter().map(|c| t(c.key).into()).collect();
+    window.set_action_type_items(ModelRc::new(VecModel::from(labels)));
+    window.set_action_type_index(chosen);
+    if let Some(choice) = usize::try_from(chosen).ok().and_then(|i| choices.get(i)) {
+        window.set_value_label_text(value_label(choice.kind).into());
+    }
 }
 
 /// Closes the open editor as Cancel does: its owner is being hidden.
@@ -147,25 +175,35 @@ pub fn follow(owner: &MainWindow) {
     }
 }
 
-/// A new, shown editor with the state and the callbacks of `open`.
+/// Puts the open editor, if any, into the language that was just chosen, with what was entered.
+/// A save error goes: the language was just saved, so "could not save" is no longer true.
+pub fn follow_language(owner: &MainWindow) {
+    let Some(open) = open_editor().filter(|open| open.window.window().is_visible()) else { return };
+    open.window.set_save_error_text("".into());
+    follow(owner);
+}
+
+/// A new, shown editor with the state and the callbacks of `open`, in the current language.
 fn successor(open: &Editor) -> Result<Editor, PlatformError> {
     let window = BindingEditorWindow::new()?;
     carry_over(&open.window, &window);
+    localize(&window, &open.choices, &open.texts);
+    refresh_value_problem(&window, &open.choices);
     let next = Editor { window, ..open.share() };
     wire(&next);
     next.window.show()?;
     Ok(next)
 }
 
-/// Opens the editor. `on_saved(name, kind, value)` runs when the user presses Save
+/// Opens the editor. `texts()` gives the target's title and the hint in the current language.
+/// `on_saved(name, kind, value)` runs when the user presses Save
 /// (the `ResultName` / `ResultKind` / `ResultValue` of the original); the window hides once it
 /// has saved, and stays with the reason otherwise. Cancel or closing the window hides it
 /// without calling `on_saved`.
 /// The editor is an owned window of `owner`, so it stays above it.
 pub fn show(
     owner: &MainWindow,
-    target: &str,
-    hint: &str,
+    texts: impl Fn() -> (String, String) + 'static,
     name: &str,
     kind: ActionKind,
     value: &str,
@@ -183,25 +221,15 @@ pub fn show(
             return;
         }
     };
-    window.set_window_title(t("Binding").into());
-    window.set_name_label_text(t("Name").into());
-    window.set_action_label_text(t("Action").into());
-    window.set_browse_button_text(t("Browse").into());
-    window.set_capture_button_text(t("Capture").into());
-    window.set_cancel_button_text(t("Cancel").into());
-    window.set_save_button_text(t("Save").into());
-    window.set_target_title_text(target.into());
-    window.set_hint_text(hint.into());
-
     let choices = Rc::new(vec![
-        Choice { label: t("Disabled"), kind: ActionKind::None },
-        Choice { label: t("Keys"), kind: ActionKind::Keys },
-        Choice { label: t("Program"), kind: ActionKind::ScreenClip },
-        Choice { label: t("RadialMenu"), kind: ActionKind::RadialMenu },
-        Choice { label: t("RightClick"), kind: ActionKind::RightClick },
+        Choice { key: "Disabled", kind: ActionKind::None },
+        Choice { key: "Keys", kind: ActionKind::Keys },
+        Choice { key: "Program", kind: ActionKind::ScreenClip },
+        Choice { key: "RadialMenu", kind: ActionKind::RadialMenu },
+        Choice { key: "RightClick", kind: ActionKind::RightClick },
     ]);
-    let labels: Vec<SharedString> = choices.iter().map(|c| c.label.as_str().into()).collect();
-    window.set_action_type_items(ModelRc::new(VecModel::from(labels)));
+    let texts: Texts = Rc::new(texts);
+    localize(&window, &choices, &texts);
     window.set_binding_name_text(name.into());
     window.set_binding_value_text(value.into());
     let selected = choices.iter().position(|c| c.kind == kind).unwrap_or(0);
@@ -209,7 +237,7 @@ pub fn show(
     // Selecting the item raises SelectionChanged in WPF; do the same here.
     action_type_on_selection_changed(&window, &choices[selected]);
     refresh_value_problem(&window, &choices);
-    let editor = Editor { window, choices, capture_previous: Rc::default(), on_saved: Rc::new(on_saved) };
+    let editor = Editor { window, choices, capture_previous: Rc::default(), on_saved: Rc::new(on_saved), texts };
     wire(&editor);
 
     if let Err(err) = editor.window.show() {
@@ -222,7 +250,7 @@ pub fn show(
 
 /// Connects the callbacks of an editor whose properties are filled.
 fn wire(editor: &Editor) {
-    let Editor { window, choices, capture_previous, on_saved } = editor;
+    let Editor { window, choices, capture_previous, on_saved, .. } = editor;
     let chosen = usize::try_from(window.get_action_type_index()).ok().and_then(|i| choices.get(i));
     let selected_kind = Cell::new(chosen.map_or(ActionKind::None, |choice| choice.kind));
     let held = Rc::new(Held::default());
@@ -319,13 +347,17 @@ fn action_type_on_selection_changed(window: &BindingEditorWindow, choice: &Choic
     window.set_binding_value_enabled(needs_value);
     window.set_browse_button_visible(choice.kind == ActionKind::ScreenClip);
     window.set_capture_button_visible(choice.kind == ActionKind::Keys);
-    let label = match choice.kind {
+    window.set_value_label_text(value_label(choice.kind).into());
+    window.set_capturing(false);
+}
+
+/// What the parameter of an action of `kind` is called.
+fn value_label(kind: ActionKind) -> String {
+    match kind {
         ActionKind::Keys => t("KeyLabel"),
         ActionKind::ScreenClip => t("ProgramLabel"),
         _ => t("Parameter"),
-    };
-    window.set_value_label_text(label.into());
-    window.set_capturing(false);
+    }
 }
 
 /// The file dialog is the desktop portal's own window. It names the editor as its parent, so it
@@ -561,7 +593,7 @@ fn key_token(code: KeyCode) -> Option<String> {
         KeyCode::F9, KeyCode::F10, KeyCode::F11, KeyCode::F12, KeyCode::F13, KeyCode::F14, KeyCode::F15, KeyCode::F16,
         KeyCode::F17, KeyCode::F18, KeyCode::F19, KeyCode::F20, KeyCode::F21, KeyCode::F22, KeyCode::F23, KeyCode::F24,
     ];
-    const NAMED: [(KeyCode, &str); 32] = [
+    const NAMED: [(KeyCode, &str); 33] = [
         (KeyCode::Escape, "ESC"),
         (KeyCode::Backspace, "BACKSPACE"),
         (KeyCode::Enter, "ENTER"),
@@ -593,6 +625,7 @@ fn key_token(code: KeyCode) -> Option<String> {
         (KeyCode::NumpadSubtract, "NUM_SUBTRACT"),
         (KeyCode::NumpadMultiply, "NUM_MULTIPLY"),
         (KeyCode::NumpadDivide, "NUM_DIVIDE"),
+        (KeyCode::NumpadDecimal, "DECIMAL"),
         (KeyCode::PrintScreen, "PRINT"),
     ];
     let position = |keys: &[KeyCode]| keys.iter().position(|key| *key == code);
@@ -615,7 +648,7 @@ fn key_token(code: KeyCode) -> Option<String> {
 fn save_on_click(window: &BindingEditorWindow, choices: &[Choice]) -> Option<(String, ActionKind, String)> {
     let choice = usize::try_from(window.get_action_type_index()).ok().and_then(|i| choices.get(i))?;
     let typed = window.get_binding_name_text();
-    let name = if typed.trim().is_empty() { choice.label.clone() } else { typed.trim().to_string() };
+    let name = if typed.trim().is_empty() { t(choice.key) } else { typed.trim().to_string() };
     let value = window.get_binding_value_text().trim().to_string();
     // Save is disabled while the value has a problem; Enter reaches this too.
     if value_problem(choice.kind, &value).is_some() {
@@ -656,7 +689,7 @@ mod tests {
     #[test]
     fn what_capture_writes_is_a_chord_the_button_can_send() {
         use KeyCode::*;
-        for code in [Semicolon, Quote, BracketLeft, BracketRight, Backslash, Slash, Backquote, Equal, Minus, Comma, Period, Digit1, Numpad5, F12] {
+        for code in [Semicolon, Quote, BracketLeft, BracketRight, Backslash, Slash, Backquote, Equal, Minus, Comma, Period, Digit1, Numpad5, NumpadDecimal, F12] {
             let CaptureKey::Chord(chord) = capture_key(code, ModifiersState::CONTROL, false) else { panic!("{code:?}") };
             assert!(value_problem(ActionKind::Keys, &chord).is_none(), "{chord}");
         }
@@ -731,7 +764,7 @@ mod tests {
         window.set_binding_name_text("Mine".into());
         window.set_action_type_index(0);
         window.show().unwrap();
-        let choices = [Choice { label: "Disabled".into(), kind: ActionKind::None }];
+        let choices = [Choice { key: "Disabled", kind: ActionKind::None }];
         let shown = || ElementHandle::find_by_accessible_label(&window, "disk full").next().is_some();
 
         let failing: OnSaved = Rc::new(|_: String, _: ActionKind, _: String| -> Result<(), String> { Err("disk full".into()) });
@@ -744,6 +777,71 @@ mod tests {
         let working: OnSaved = Rc::new(|_: String, _: ActionKind, _: String| -> Result<(), String> { Ok(()) });
         attempt_save(&window, &choices, &working);
         assert!(!window.window().is_visible());
+    }
+
+    #[test]
+    fn an_open_editor_takes_the_new_language_and_keeps_what_was_entered() {
+        use slint::Model;
+
+        // The language belongs to the whole process and other tests compare texts while they run:
+        // this one does its work in a process of its own.
+        const ALONE: &str = "SKY_FEATHER_LANGUAGE_TEST";
+        if std::env::var_os(ALONE).is_none() {
+            let module = module_path!().split_once("::").expect("crate::module").1;
+            let test = format!("{module}::an_open_editor_takes_the_new_language_and_keeps_what_was_entered");
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test.as_str(), "--exact"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && report.contains("1 passed"), "{report}{}", String::from_utf8_lossy(&run.stderr));
+            return;
+        }
+
+        i_slint_backend_testing::init_no_event_loop();
+        let choices = Rc::new(vec![
+            Choice { key: "Disabled", kind: ActionKind::None },
+            Choice { key: "Keys", kind: ActionKind::Keys },
+        ]);
+        let texts: Texts = Rc::new(|| (t("LowerHoldTarget"), t("HoldHint")));
+        let saved = Rc::new(RefCell::new(None));
+        let on_saved: OnSaved = {
+            let saved = Rc::clone(&saved);
+            Rc::new(move |name: String, kind: ActionKind, value: String| -> Result<(), String> {
+                *saved.borrow_mut() = Some((name, kind, value));
+                Ok(())
+            })
+        };
+        let window = BindingEditorWindow::new().unwrap();
+        localize(&window, &choices, &texts);
+        window.set_binding_name_text("Mine".into());
+        window.set_action_type_index(1);
+        action_type_on_selection_changed(&window, &choices[1]);
+        window.set_binding_value_text("Ctrl+Hyper".into());
+        refresh_value_problem(&window, &choices);
+        let open = Editor { window, choices, capture_previous: Rc::default(), on_saved, texts };
+
+        sky_feather_base::localization::set_language("RU");
+        let next = successor(&open).unwrap().window;
+        assert_eq!(next.get_window_title(), "Назначение");
+        assert_eq!(next.get_target_title_text(), t("LowerHoldTarget"));
+        assert_eq!(next.get_hint_text(), t("HoldHint"));
+        assert_eq!(next.get_name_label_text(), "Название");
+        assert_eq!(next.get_value_label_text(), "Клавиши");
+        let items: Vec<SharedString> = next.get_action_type_items().iter().collect();
+        assert_eq!(items, ["Отключено", "Сочетание клавиш"]);
+        assert_eq!(next.get_value_error_text(), t("ChordInvalid"));
+        assert_eq!(next.get_binding_name_text(), "Mine");
+        assert_eq!(next.get_action_type_index(), 1);
+        assert_eq!(next.get_binding_value_text(), "Ctrl+Hyper");
+        assert!(next.get_capture_button_visible());
+
+        next.set_binding_name_text("".into());
+        next.set_binding_value_text("Ctrl+Z".into());
+        next.invoke_save_clicked();
+        assert_eq!(*saved.borrow(), Some(("Сочетание клавиш".to_string(), ActionKind::Keys, "Ctrl+Z".to_string())));
+        sky_feather_base::localization::set_language("EN");
     }
 
     #[test]

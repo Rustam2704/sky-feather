@@ -19,9 +19,15 @@ fn entry_path() -> PathBuf {
 }
 
 pub fn is_enabled() -> bool {
-    let Ok(text) = fs::read_to_string(entry_path()) else {
-        return false;
-    };
+    fs::read_to_string(entry_path()).is_ok_and(|text| reads_as_enabled(&text))
+}
+
+/// Whether the entry file is there, switched on or off.
+pub fn has_entry() -> bool {
+    fs::symlink_metadata(entry_path()).is_ok()
+}
+
+fn reads_as_enabled(text: &str) -> bool {
     let mut has_exec = false;
     for line in text.lines().map(str::trim) {
         if line.eq_ignore_ascii_case("Hidden=true") {
@@ -100,6 +106,15 @@ fn entry_text(program: &Path) -> io::Result<String> {
     ))
 }
 
+/// The entry of a refused autostart: `Hidden=true` is "deleted" for the session (Desktop Entry spec).
+const REFUSED: &str = "[Desktop Entry]\nType=Application\nName=Sky Feather\nHidden=true\n";
+
+/// Switches autostart off and leaves the entry. Unlike a missing entry it says that a choice was made,
+/// also when the settings could not be saved.
+pub fn refuse() -> io::Result<()> {
+    write_entry(&entry_path(), REFUSED)
+}
+
 pub fn set_enabled(enabled: bool, program: &Path) -> io::Result<()> {
     let path = entry_path();
     if !enabled {
@@ -109,9 +124,12 @@ pub fn set_enabled(enabled: bool, program: &Path) -> io::Result<()> {
         };
     }
 
-    let entry = entry_text(program)?;
+    write_entry(&path, &entry_text(program)?)
+}
+
+fn write_entry(path: &Path, entry: &str) -> io::Result<()> {
     // The same entry is not written again: systemd takes every write for a changed unit.
-    if fs::read_to_string(&path).is_ok_and(|text| text == entry) {
+    if fs::read_to_string(path).is_ok_and(|text| text == entry) {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
@@ -120,7 +138,7 @@ pub fn set_enabled(enabled: bool, program: &Path) -> io::Result<()> {
     // Written whole or not at all: a half-written entry would read as "disabled".
     let temporary = path.with_extension("desktop.tmp");
     fs::write(&temporary, entry)?;
-    fs::rename(&temporary, &path)
+    fs::rename(&temporary, path)
 }
 
 #[cfg(test)]
@@ -145,6 +163,12 @@ mod tests {
             let text = format!("Exec=\"{}\" --autostart\n", quoted(Path::new(&path)));
             assert_eq!(exec_program(&text), Some(PathBuf::from(&path)), "{text}");
         }
+    }
+
+    #[test]
+    fn a_refused_entry_reads_as_off_and_a_written_one_as_on() {
+        assert!(!reads_as_enabled(REFUSED));
+        assert!(reads_as_enabled(&entry_text(Path::new("/bin/sky-feather")).unwrap()));
     }
 
     #[test]
