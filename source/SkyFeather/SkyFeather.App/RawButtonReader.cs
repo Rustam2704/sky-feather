@@ -34,6 +34,16 @@ public sealed class RawButtonReader : IDisposable
     private const uint RidiDeviceName = 0x20000007;
     private const uint RimTypeHid = 2;
     private const uint RidevInputSink = 0x00000100;
+    private const uint RidevDevNotify = 0x00002000;
+    private const int WmInputDeviceChange = 0x00FE;
+    private const int GidcRemoval = 2;
+    private const int WmPowerBroadcast = 0x0218;
+    private const int PbtApmSuspend = 0x4;
+    private const int PbtApmResumeSuspend = 0x7;
+    private const int PbtApmResumeAutomatic = 0x12;
+    private const int WmWtsSessionChange = 0x02B1;
+    private const uint NotifyForThisSession = 0;
+    private const uint DeviceNotifyWindowHandle = 0;
 
     // Col05 — the standard digitizer collection (Digitizer/Pen), the only one
     // that actually emits while the pen is in use. COL07 (vendor 0x00FF/0x0002)
@@ -51,8 +61,15 @@ public sealed class RawButtonReader : IDisposable
     private readonly Window _window;
     private readonly Dictionary<IntPtr, bool> _deviceCache = new();
     private HwndSource? _source;
+    private IntPtr _handle;
+    private IntPtr _suspendNotification;
+    // The device whose report was accepted last: its removal ends the contact.
+    private IntPtr _lastDevice;
     private bool _button0, _button1;
     private bool _tip;
+    private bool _inRange;
+    // Set by a loss of contact: the next report only tells which buttons are held.
+    private bool _takeOverButtons;
     private int _movedX = int.MinValue, _movedY = int.MinValue;
 
     /// <summary>
@@ -65,22 +82,24 @@ public sealed class RawButtonReader : IDisposable
     public System.Drawing.Point? LastPenPoint { get; private set; }
 
     /// <summary>
-    /// The pen touches the screen. Already true when a button press of the report
-    /// that began the touch is raised, and still true for one of the report that
-    /// ends it.
+    /// The pen tip touched the screen (true) or was lifted (false), with the latest
+    /// position in physical pixels. The point is null while none is known; the contact
+    /// is reported all the same, because the menu must not open under it. The touch
+    /// is told before a button press of the report that began it, and the lift after
+    /// one of the report that ends it.
     /// </summary>
-    public bool IsTipDown => _tip;
-
-    /// <summary>Pen tip touched the screen, at that point in physical pixels.</summary>
-    public event Action<System.Drawing.Point>? PenTapped;
+    public event Action<bool, System.Drawing.Point?>? PenContact;
 
     /// <summary>Pen moved while hovering, in physical screen pixels.</summary>
     public event Action<System.Drawing.Point>? PenMoved;
     public event Action<PenData>? PenDataChanged;
 
-    /// <summary>The full decoded pen state from the same Col05 stream. Used to
-    /// dismiss the radial menu when the pen leaves range.</summary>
-    public event Action<PenSample>? PenChanged;
+    /// <summary>A report said that the pen went out of range.</summary>
+    public event Action? PenLeftRange;
+
+    /// <summary>The report stream broke off (sleep, session switch, pen removed):
+    /// no lift and no leaving of range will be told for what came before.</summary>
+    public event Action? ContactLost;
 
     public event Action<int, System.Drawing.Point>? SideButtonPressed;
     public event Action<string>? StatusChanged;
@@ -117,10 +136,17 @@ public sealed class RawButtonReader : IDisposable
             return;
         }
         _source.AddHook(WndProc);
+        _handle = handle;
+        if (!WTSRegisterSessionNotification(handle, NotifyForThisSession))
+            Log.Write("RAW-PEN", $"WTSRegisterSessionNotification failed: {Marshal.GetLastWin32Error()}");
+        // Asked for by name: with Modern Standby the suspend and resume broadcast is not documented to come.
+        _suspendNotification = RegisterSuspendResumeNotification(handle, DeviceNotifyWindowHandle);
+        if (_suspendNotification == IntPtr.Zero)
+            Log.Write("RAW-PEN", $"RegisterSuspendResumeNotification failed: {Marshal.GetLastWin32Error()}");
 
         var devices = new[]
         {
-            new RawInputDevice { UsagePage = ButtonUsagePage, Usage = ButtonUsage, Flags = RidevInputSink, Target = handle }
+            new RawInputDevice { UsagePage = ButtonUsagePage, Usage = ButtonUsage, Flags = RidevInputSink | RidevDevNotify, Target = handle }
         };
         if (!RegisterRawInputDevices(devices, (uint)devices.Length, (uint)Marshal.SizeOf<RawInputDevice>()))
         {
@@ -137,6 +163,15 @@ public sealed class RawButtonReader : IDisposable
 
     private IntPtr WndProc(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        // No last report comes when the machine sleeps, the session switches or the pen is
+        // unplugged, so Windows' own word ends the contact. The messages stay unhandled.
+        if (message == WmPowerBroadcast &&
+            wParam.ToInt64() is PbtApmSuspend or PbtApmResumeSuspend or PbtApmResumeAutomatic)
+            LoseContact($"power event 0x{wParam.ToInt64():X}");
+        else if (message == WmWtsSessionChange)
+            LoseContact($"session change {wParam.ToInt64()}");
+        else if (message == WmInputDeviceChange && wParam.ToInt64() == GidcRemoval && lParam == _lastDevice)
+            LoseContact("pen device removed");
         if (message != WmInput) return IntPtr.Zero;
         uint size = 0;
         var headerSize = (uint)Marshal.SizeOf<RawInputHeader>();
@@ -148,6 +183,7 @@ public sealed class RawButtonReader : IDisposable
             if (GetRawInputData(lParam, RidInput, buffer, ref size, headerSize) != size) return IntPtr.Zero;
             var header = Marshal.PtrToStructure<RawInputHeader>(buffer);
             if (header.Type != RimTypeHid || !IsPenButtonDevice(header.Device)) return IntPtr.Zero;
+            _lastDevice = header.Device;
 
             // RAWHID follows the header: DWORD dwSizeHid, DWORD dwCount, BYTE bRawData[].
             var hid = buffer + (int)headerSize;
@@ -171,13 +207,9 @@ public sealed class RawButtonReader : IDisposable
                         : 0;
                     UpdatePenPoint(x, y);
                     PenDataChanged?.Invoke(new PenData(x, y, pressure, layout.MaxPressure));
-                    PenChanged?.Invoke(new PenSample(
-                        x, y, pressure,
-                        (bits & layout.TipMask) != 0,
-                        (bits & layout.Button1Mask) != 0,
-                        false, false, false,
-                        (bits & layout.InRangeMask) != 0,
-                        0, 0, 0));
+                    var inRange = (bits & layout.InRangeMask) != 0;
+                    if (_inRange && !inRange) PenLeftRange?.Invoke();
+                    _inRange = inRange;
                 }
                 // A touch encloses the button changes of its first and last report.
                 var tip = (bits & layout.TipMask) != 0;
@@ -212,16 +244,25 @@ public sealed class RawButtonReader : IDisposable
     {
         if (down == _tip) return;
         _tip = down;
-        // Commit on release, not on press. If we acted on tip-down and closed the
-        // overlay, the pen was still physically touching: the following contact
-        // reports then landed on the window underneath and it began a drag-drop
-        // (the blue move/copy cursor). Holding the commit until tip-up keeps the
-        // whole press over our overlay, so nothing leaks to the app below.
-        if (!down && LastPenPoint is { } point) PenTapped?.Invoke(point);
+        // Both edges are told, and the menu commits on release, not on press. If it
+        // acted on tip-down and closed the overlay, the pen was still physically
+        // touching: the following contact reports then landed on the window underneath
+        // and it began a drag-drop (the blue move/copy cursor). Holding the commit
+        // until tip-up keeps the whole press over our overlay, so nothing leaks to
+        // the app below.
+        PenContact?.Invoke(down, LastPenPoint);
     }
 
     private void UpdateButtons(bool button0, bool button1)
     {
+        // A button found held in the first report after a loss was not pressed now.
+        if (_takeOverButtons)
+        {
+            _takeOverButtons = false;
+            _button0 = button0;
+            _button1 = button1;
+            return;
+        }
         if (button0 != _button0)
         {
             _button0 = button0;
@@ -232,6 +273,15 @@ public sealed class RawButtonReader : IDisposable
             _button1 = button1;
             if (button1 && LastPenPoint is { } point1) SideButtonPressed?.Invoke(1, point1);
         }
+    }
+
+    // Raised every time, also with nothing held here: the menu may be open all the same.
+    private void LoseContact(string reason)
+    {
+        _tip = _inRange = _button0 = _button1 = false;
+        _takeOverButtons = true;
+        Log.Write("RAW-PEN", $"Pen contact lost: {reason}");
+        ContactLost?.Invoke();
     }
 
     private bool IsPenButtonDevice(IntPtr device)
@@ -249,7 +299,11 @@ public sealed class RawButtonReader : IDisposable
 
     public void Dispose()
     {
-        _source?.RemoveHook(WndProc);
+        if (_source is null) return;
+        WTSUnRegisterSessionNotification(_handle);
+        if (_suspendNotification != IntPtr.Zero) UnregisterSuspendResumeNotification(_suspendNotification);
+        _suspendNotification = IntPtr.Zero;
+        _source.RemoveHook(WndProc);
         _source = null;
     }
 
@@ -258,6 +312,18 @@ public sealed class RawButtonReader : IDisposable
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RawInputHeader { public uint Type, Size; public IntPtr Device, WParam; }
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSRegisterSessionNotification(IntPtr window, uint flags);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSUnRegisterSessionNotification(IntPtr window);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr RegisterSuspendResumeNotification(IntPtr recipient, uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UnregisterSuspendResumeNotification(IntPtr handle);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool RegisterRawInputDevices(RawInputDevice[] devices, uint count, uint size);

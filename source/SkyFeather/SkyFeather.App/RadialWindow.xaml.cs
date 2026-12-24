@@ -24,6 +24,8 @@ public partial class RadialWindow : Window
     private readonly List<Image> _warmupLayers = [];
     private int _selected = -1;
     private bool _armed;
+    // The pen's present touch began on this open menu.
+    private bool _touchOnMenu;
     private bool _closing;
 
     public RadialWindow(Config config)
@@ -46,7 +48,7 @@ public partial class RadialWindow : Window
     private const uint SwpNoSize = 0x0001, SwpNoMove = 0x0002, SwpNoActivate = 0x0010;
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
 
-    public void Prepare()
+    public void Prepare(Action ready)
     {
         var hwnd = new WindowInteropHelper(this).EnsureHandle();
         SetWindowLong(hwnd, GwlExStyle, GetWindowLong(hwnd, GwlExStyle) | WsExNoActivate | WsExToolWindow);
@@ -57,7 +59,8 @@ public partial class RadialWindow : Window
         Show();
         Surface.UpdateLayout();
 
-        var frame = new DispatcherFrame();
+        // No nested message loop to wait for the frame: what is queued for this thread (a Show, another
+        // Refresh) would run inside it, on a half-prepared window.
         EventHandler? rendered = null;
         var timeout = new DispatcherTimer(DispatcherPriority.Render)
         {
@@ -67,18 +70,21 @@ public partial class RadialWindow : Window
         {
             if (rendered is not null) CompositionTarget.Rendering -= rendered;
             timeout.Stop();
-            frame.Continue = false;
+            // Rendering comes just before the frame is drawn, so the rest is queued behind it.
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_closing) return; // replaced or destroyed meanwhile
+                foreach (var layer in _warmupLayers) Surface.Children.Remove(layer);
+                _warmupLayers.Clear();
+                Hide();
+                Opacity = 1;
+                ready();
+            });
         }
         rendered = (_, _) => Finish();
         timeout.Tick += (_, _) => Finish();
         CompositionTarget.Rendering += rendered;
         timeout.Start();
-        Dispatcher.PushFrame(frame);
-
-        foreach (var layer in _warmupLayers) Surface.Children.Remove(layer);
-        _warmupLayers.Clear();
-        Hide();
-        Opacity = 1;
     }
 
     public void ShowAtCursor(System.Drawing.Point? at = null)
@@ -111,12 +117,13 @@ public partial class RadialWindow : Window
         SetWindowPos(hwnd, HwndTopmost, x, y, 0, 0, SwpNoSize | SwpNoActivate);
         Show();
         _armed = true;
+        _touchOnMenu = false;
         InstallDismissHooks();
     }
 
     // The overlay never has focus, so it gets no key events and no click when the
     // user clicks elsewhere. Low-level hooks (as the Wacom service uses) dismiss
-    // it on any outside mouse click or any key press; the input still passes on.
+    // it on any mouse click outside the ring or any key press; the input still passes on.
     private void InstallDismissHooks()
     {
         _mouseProc = MouseHook;
@@ -134,7 +141,7 @@ public partial class RadialWindow : Window
 
     private IntPtr MouseHook(int code, IntPtr wParam, IntPtr lParam)
     {
-        // A press Windows makes from the pen is not judged here: HandlePenTap gets the
+        // A press Windows makes from the pen is not judged here: HandlePenDown gets the
         // pen itself, inside and outside the menu. On a screen whose scale differs from
         // the system's, this hook's coordinates do not match GetWindowRect, and a tap
         // on a sector would count as outside and close the menu.
@@ -143,8 +150,8 @@ public partial class RadialWindow : Window
             var x = Marshal.ReadInt32(lParam, 0);
             var y = Marshal.ReadInt32(lParam, 4);
             var hwnd = new WindowInteropHelper(this).Handle;
-            if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out var r) &&
-                (x < r.Left || x >= r.Right || y < r.Top || y >= r.Bottom))
+            // The transparent corners of the window are outside the menu too.
+            if (hwnd != IntPtr.Zero && !IsOnDisc(new System.Drawing.Point(x, y)))
                 Dispatcher.BeginInvoke(() => { if (!_closing) HideMenu(); });
         }
         return CallNextHookEx(_mouseHook, code, wParam, lParam);
@@ -239,6 +246,7 @@ public partial class RadialWindow : Window
     {
         if (_closing) return;
         _armed = false;
+        _touchOnMenu = false;
         RemoveDismissHooks();
         ResetVisualState();
         Hide();
@@ -279,10 +287,14 @@ public partial class RadialWindow : Window
         return true;
     }
 
+    // On the ring or its centre.
+    private bool IsOnDisc(System.Drawing.Point screen) =>
+        ToSurface(screen, out var local) && RegionAt(local) >= 0;
+
     /// <summary>Highlights the region the hovering pen is over, from the HID point.</summary>
     public void UpdateHover(System.Drawing.Point screen)
     {
-        if (_closing || !_armed) return;
+        if (_closing || !_armed || !IsVisible) return;
         var next = ToSurface(screen, out var local) ? RegionAt(local) : -1;
         if (next == _selected) return;
         SelectRegion(next);
@@ -389,53 +401,62 @@ public partial class RadialWindow : Window
     }
 
     /// <summary>
-    /// Commits a pen tap using the HID pen coordinate in physical screen pixels.
-    /// This is the single authoritative path: selection is driven by the HID
-    /// stream, not by WPF mouse events, so it does not depend on the window being
-    /// active or foreground.
+    /// The pen touched the screen, at a HID coordinate in physical screen pixels. Only a touch that begins
+    /// on the menu may choose from it; one beside it belongs to the program below and closes the menu at once.
     /// </summary>
-    public void HandlePenTap(System.Drawing.Point screen)
+    public void HandlePenDown(System.Drawing.Point? screen)
     {
-        if (_closing || !_armed) return;
+        if (_closing || !_armed || !IsVisible) return;
+        if (screen is { } point && IsOnDisc(point)) _touchOnMenu = true;
+        else HideMenu();
+    }
 
-        // Tap outside the window: dismiss.
-        if (!ToSurface(screen, out var local))
-        {
-            HideMenu();
-            return;
-        }
+    /// <summary>
+    /// Commits a pen tap at the point of the lift. With HandlePenDown this is the single authoritative path:
+    /// selection is driven by the HID stream, not by WPF mouse events, so it does not depend on the window
+    /// being active or foreground.
+    /// </summary>
+    public void HandlePenUp(System.Drawing.Point? screen)
+    {
+        if (_closing || !_armed || !IsVisible || !_touchOnMenu) return;
 
-        var region = RegionAt(local);
+        // Lifted outside the ring, or at an unknown point: only dismiss.
+        var region = screen is { } point && ToSurface(point, out var local) ? RegionAt(local) : -1;
         HideMenu();
         if (region == CenterRegion)
         {
-            ActionExecutor.Execute(_config.RadialCenter.Kind, _config.RadialCenter.Value);
+            Run(_config.RadialCenter.Kind, _config.RadialCenter.Value);
         }
         else if (region >= 0 && region < _config.Radial.Count)
         {
             var selected = _config.Radial[region];
-            ActionExecutor.Execute(selected.Kind, selected.Value);
+            Run(selected.Kind, selected.Value);
         }
     }
 
+    // Off the menu's thread: starting a program can take long (an administrator prompt, a slow network path)
+    // and the menu's queue must not stand behind it. The side buttons do the same.
+    private static void Run(ActionKind kind, string value) =>
+        _ = Task.Run(() => ActionExecutor.Execute(kind, value));
+
     // Mouse path, for opening the menu from the app UI with a mouse. Pen input
-    // never relies on these — it goes through UpdateHover / HandlePenTap.
+    // never relies on these — it goes through UpdateHover / HandlePenDown / HandlePenUp.
     private void Surface_OnMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (_closing) return;
-        // WPF makes a mouse press of a pen's touch too: that one is HandlePenTap's,
+        // WPF makes a mouse press of a pen's touch too: that one is HandlePenUp's,
         // which acts when the pen is lifted.
         if (e.StylusDevice?.TabletDevice?.Type == TabletDeviceType.Stylus) return;
         var region = RegionAt(e.GetPosition(Surface));
         HideMenu();
         if (region == CenterRegion)
         {
-            ActionExecutor.Execute(_config.RadialCenter.Kind, _config.RadialCenter.Value);
+            Run(_config.RadialCenter.Kind, _config.RadialCenter.Value);
         }
         else if (region >= 0 && region < _config.Radial.Count)
         {
             var selected = _config.Radial[region];
-            ActionExecutor.Execute(selected.Kind, selected.Value);
+            Run(selected.Kind, selected.Value);
         }
     }
 

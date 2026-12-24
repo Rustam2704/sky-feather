@@ -20,11 +20,11 @@ public partial class MainWindow : Window
     private readonly System.Drawing.Icon _trayIcon;
     private readonly System.Windows.Forms.ToolStripItem _traySettings;
     private readonly System.Windows.Forms.ToolStripItem _trayExit;
-    private DateTime _lastUi = DateTime.MinValue;
+    // Times are Environment.TickCount64: the clock can be set back.
+    private long _lastUi;
     private readonly RadialMenuHost _radialMenu;
     // Debounces each side button so one physical press fires once.
-    private readonly DateTime[] _lastButtonFire = [DateTime.MinValue, DateTime.MinValue];
-    private bool _penInRange;
+    private readonly long?[] _lastButtonFire = [null, null];
     private OtdProfileIndex _otdIndex = OtdProfileIndex.Load();
     private readonly OtdSyncService _otdSync = new();
     private bool _syncing;
@@ -51,13 +51,18 @@ public partial class MainWindow : Window
         {
             _config.AutoStartEnabled = AutoStartManager.IsEnabled();
         }
-        try
+        // A start that decided nothing must not write: the file may hold more than this
+        // version understands, or may not have been readable.
+        if (_config.IsFreshInstall || _config.IsMigrated)
         {
-            _config.Save();
-        }
-        catch (Exception ex)
-        {
-            Log.Write("CONFIG", "Initial settings save failed", ex);
+            try
+            {
+                _config.Save();
+            }
+            catch (Exception ex)
+            {
+                Log.Write("CONFIG", "Initial settings save failed", ex);
+            }
         }
         PressurePreset.Value = _config.PressurePreset;
         PressureModeToggle.IsChecked = false;
@@ -67,16 +72,20 @@ public partial class MainWindow : Window
         RefreshBindingUi();
         VersionText.Text = $"v{UpdateService.CurrentVersion}";
 
-        _rawButtons.PenChanged += OnPen;
         _rawButtons.SideButtonPressed += OnSideButton;
-        // Fed straight from the HID thread; the host marshals onto its own
-        // dispatcher, so the main UI thread is not involved in the menu at all.
-        _rawButtons.PenTapped += point => _radialMenu.Tap(point);
+        // Raised on this thread by the raw-input hook; the host marshals onto its own
+        // dispatcher, so the menu itself does not run on the main UI thread.
+        _rawButtons.PenLeftRange += () => _radialMenu.Close();
+        _rawButtons.PenContact += (down, point) => _radialMenu.Contact(down, point);
+        _rawButtons.ContactLost += () => _radialMenu.ContactLost();
         _rawButtons.PenMoved += point => _radialMenu.Hover(point);
         _rawButtons.PenDataChanged += data =>
             UpdateLiveStatus(data.X, data.Y, data.Pressure, data.MaxPressure);
         _rawButtons.StatusChanged += text => Dispatcher.BeginInvoke(() => DeviceStatus.Text = text);
         _rawButtons.Start();
+        // Queued behind the status that Start has just queued, so that this one stays.
+        if (Config.ReadError is { } readError)
+            Dispatcher.BeginInvoke(() => DeviceStatus.Text = Localization.T("SettingsUnread") + readError.Message);
 
         _trayIcon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!)
             ?? System.Drawing.SystemIcons.Application;
@@ -101,19 +110,10 @@ public partial class MainWindow : Window
         _settingsReady = true;
     }
 
-    // Full pen state from the universal Col05 reader: dismisses the menu when the
-    // pen leaves range. Custom pressure injection is disabled because it creates
-    // a second system pen alongside the native digitizer.
-    private void OnPen(PenSample sample)
-    {
-        if (_penInRange && !sample.InRange) _radialMenu.Close();
-        _penInRange = sample.InRange;
-    }
-
     private void UpdateLiveStatus(int x, int y, int pressure, int maximum)
     {
-        if ((DateTime.UtcNow - _lastUi).TotalMilliseconds <= 80) return;
-        _lastUi = DateTime.UtcNow;
+        if (Environment.TickCount64 - _lastUi <= 80) return;
+        _lastUi = Environment.TickCount64;
         var pressureText = maximum > 0 ? $"{pressure}/{maximum}" : pressure.ToString();
         Dispatcher.BeginInvoke(() =>
             LiveStatus.Text = $"X {x}  Y {y}  {Localization.T("PressureLive")} {pressureText}");
@@ -122,20 +122,19 @@ public partial class MainWindow : Window
     private void OnSideButton(int hardwareButton, System.Drawing.Point penPoint)
     {
         if (hardwareButton < 0 || hardwareButton >= _lastButtonFire.Length) return;
-        var now = DateTime.UtcNow;
+        if (OwnedWindows.OfType<BindingEditorWindow>().Any(editor => editor.TakesKeys))
+        {
+            Log.Write("BUTTON", $"Side button {hardwareButton} ignored: the binding editor is capturing a shortcut");
+            return;
+        }
+        var now = Environment.TickCount64;
         // Against a bouncing contact only: a quick second click comes 200 to 300 ms
         // after the first and must count.
-        if ((now - _lastButtonFire[hardwareButton]).TotalMilliseconds < 100) return;
+        if (now - _lastButtonFire[hardwareButton] < 100) return;
         _lastButtonFire[hardwareButton] = now;
         Log.Write("BUTTON", $"Side button {hardwareButton} pressed at {penPoint.X},{penPoint.Y}");
         var binding = hardwareButton == 0 ? _config.LowerButton : _config.UpperButton;
-        if (binding.Kind == ActionKind.RadialMenu)
-        {
-            // The menu opens only for a pen above the screen: lifting a pen that
-            // already touches would count as a tap and run the slot under it.
-            if (_rawButtons.IsTipDown) Log.Write("RADIAL", "menu not shown: the pen touches the screen");
-            else _radialMenu.Show(penPoint);
-        }
+        if (binding.Kind == ActionKind.RadialMenu) _radialMenu.Show(penPoint);
         else _ = Task.Run(() => ActionExecutor.Execute(binding.Kind, binding.Value));
     }
 

@@ -15,6 +15,10 @@ public partial class BindingEditorWindow : Window
     private ActionKind _shownKind;
     private sealed record Choice(string Label, ActionKind Kind) { public override string ToString() => Label; }
 
+    // A capture that waits in the background gets no keys: the pen's buttons go on
+    // working in other programs.
+    public bool TakesKeys => _capturing && IsActive;
+
     public string ResultName { get; private set; }
     public ActionKind ResultKind { get; private set; }
     public string ResultValue { get; private set; }
@@ -44,7 +48,8 @@ public partial class BindingEditorWindow : Window
         };
         BindingName.Text = name;
         BindingValue.Text = value;
-        ActionType.SelectedItem = ((Choice[])ActionType.ItemsSource).First(c => c.Kind == kind);
+        // An action this version does not know has no choice of its own: it shows as Disabled, the first.
+        ActionType.SelectedItem = ((Choice[])ActionType.ItemsSource).FirstOrDefault(c => c.Kind == kind) ?? ActionType.Items[0];
     }
 
     private void ActionType_OnSelectionChanged(object sender, SelectionChangedEventArgs e)

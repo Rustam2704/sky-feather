@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using SkyFeather;
 using SkyFeather.Pens;
 
@@ -24,6 +26,54 @@ Check("radial sector positions are unique",
     config.Radial.Select(sector => sector.Position).Distinct().Count() == config.Radial.Count);
 Check("upper side button opens the radial menu", config.UpperButton.Kind == ActionKind.RadialMenu);
 Check("radial centre is a right click", config.RadialCenter.Kind == ActionKind.RightClick);
+
+// --- reading a settings file -------------------------------------------------
+
+// The defaults as a file, changed by hand, and read back.
+Config Edited(Action<JsonNode> change)
+{
+    var node = JsonNode.Parse(new Config().ToJson())!;
+    change(node);
+    return Config.Parse(node.ToJsonString());
+}
+
+var defaults = new Config();
+
+var unknown = Edited(node => node["Radial"]![2]!["Kind"] = "Teleport");
+Check("an unknown action name keeps the other bindings",
+    unknown.LowerButton == defaults.LowerButton && unknown.UpperButton == defaults.UpperButton &&
+    unknown.RadialCenter == defaults.RadialCenter &&
+    unknown.Radial.Where((_, i) => i != 2).SequenceEqual(defaults.Radial.Where((_, i) => i != 2)));
+Check("an unknown action name is no defined action", !Enum.IsDefined(unknown.Radial[2].Kind));
+var writtenBack = JsonNode.Parse(unknown.ToJson())!["Radial"]![2]!["Kind"]!.GetValue<string>();
+Check("an unknown action name is written back unchanged", writtenBack == "Teleport", $"got {writtenBack}");
+
+var noValue = Edited(node => node["Radial"]![1]!["Value"] = null);
+Check("a null value of a keys sector becomes empty",
+    noValue.Radial[1].Kind == ActionKind.Keys && noValue.Radial[1].Value == "");
+
+var nullMembers = Edited(node =>
+{
+    node["LowerButton"] = null;
+    node["PressurePreset"] = null;
+    node["Radial"] = null;
+});
+Check("null members give the defaults",
+    nullMembers.LowerButton == defaults.LowerButton && nullMembers.PressurePreset == defaults.PressurePreset &&
+    nullMembers.Radial.SequenceEqual(defaults.Radial));
+
+var nullSector = Edited(node =>
+{
+    node["Radial"]![0]!["Name"] = "Kept";
+    node["Radial"]![3] = null;
+});
+Check("a null sector gives that sector's default and keeps the others",
+    nullSector.Radial.Count == 8 && nullSector.Radial[3] == defaults.Radial[3] && nullSector.Radial[0].Name == "Kept");
+
+var refused = false;
+try { Config.Parse("not JSON"); }
+catch (JsonException) { refused = true; }
+Check("text that is no JSON is refused", refused);
 
 // --- pen profiles read from disk --------------------------------------------
 
