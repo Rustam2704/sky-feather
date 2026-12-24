@@ -716,9 +716,16 @@ mod tests {
 
     #[test]
     fn a_started_program_stands_in_the_home_folder() {
-        let mut command = Command::new("true");
-        stand_in_home(&mut command);
-        assert_eq!(command.get_current_dir(), Some(folder_to_stand_in(&app_paths::home())));
+        let folder = test_folder("stands-in-home");
+        let file = folder.join("cwd");
+        let expected = folder_to_stand_in(&app_paths::home()).canonicalize().unwrap();
+        // From the expected folder the program would stand there without anyone putting it there.
+        assert_ne!(std::env::current_dir().unwrap().canonicalize().unwrap(), expected);
+        let mut command = Command::new("sh");
+        command.args(["-c", "pwd -P > \"$1\"", "sh"]).arg(&file);
+        run_program(command, "sh", |err| panic!("not started: {err}"), |_| {});
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{}\n", expected.display()));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
