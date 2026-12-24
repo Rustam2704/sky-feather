@@ -18,7 +18,7 @@ const SKY_FEATHER: Product<'static> = Product {
     desktop: true,
     icon_sizes: &[16, 22, 24, 32, 48, 64, 128, 256, 512],
     files: &[],
-    sources: &["app", "crates", "xtask", "Cargo.toml", "Cargo.lock", ".cargo", "dist", "keys.txt", "Profiles"],
+    sources: &["app", "crates", "xtask", "Cargo.toml", "Cargo.lock", ".cargo", "dist", "keys.txt", "Profiles", "udev"],
     keys_file: "keys.txt",
     addresses: Addresses::Download,
 };
