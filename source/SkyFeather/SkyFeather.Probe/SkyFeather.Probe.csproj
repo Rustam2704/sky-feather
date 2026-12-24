@@ -8,4 +8,11 @@
   <ItemGroup>
     <ProjectReference Include="..\..\upstream\HidSharp\HidSharp\HidSharp.NETStandard.csproj" />
   </ItemGroup>
+  <ItemGroup><ProjectReference Include="..\SkyFeather.App\SkyFeather.App.csproj" /></ItemGroup>
+  <!-- Without a keyword the probe looks for the pens of the profiles, read from next to the executable. -->
+  <ItemGroup>
+    <Content Include="..\SkyFeather.App\Profiles\*.json" Link="Profiles\%(Filename)%(Extension)">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
 </Project>

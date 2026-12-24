@@ -28,6 +28,9 @@
     <ProjectReference Include="..\..\upstream\HidSharp\HidSharp\HidSharp.NETStandard.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="ButtonProbe" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Velopack" Version="1.2.0" />
   </ItemGroup>
 </Project>

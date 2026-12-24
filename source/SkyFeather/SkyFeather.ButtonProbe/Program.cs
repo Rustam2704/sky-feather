@@ -1,13 +1,18 @@
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
+using SkyFeather.Pens;
 
 namespace SkyFeather.ButtonProbe;
 
-// Diagnostic only: shows what the WACF2200 side buttons actually emit.
+// Diagnostic only: shows what the side buttons of a pen actually emit.
+// Usage: ButtonProbe [keyword] - a part of the device path; without it, the keywords of the pen profiles.
 // Registers Raw Input for every top level collection the device exposes, and
 // additionally installs low level mouse/keyboard hooks in case the pen service
 // has already converted the press into ordinary input.
+// Reading the output: a HOOK line marked injected was made by a program, which can be Sky Feather itself
+// answering the button (exit it from the tray first). extra=0xFF5157xx marks a click Windows made from the
+// pen (with bit 0x80, from a finger). A HOOK line without that is an ordinary mouse or keyboard event.
 internal static class Program
 {
     private const int WmInput = 0x00FF;
@@ -16,20 +21,29 @@ internal static class Program
     private const uint RidiDeviceInfo = 0x2000000B;
     private const uint RidevInputSink = 0x00000100;
 
-    private static readonly string LogPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SkyFeather", "logs", "buttonprobe.log");
-
+    private static string _logPath;
+    private static string[] _keywords;
     private static ProbeForm _form;
     private static IntPtr _mouseHook, _keyboardHook;
     private static HookProc _mouseProc, _keyboardProc;
     private static readonly Dictionary<IntPtr, string> Names = new();
 
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
-        File.WriteAllText(LogPath, "");
         ApplicationConfiguration.Initialize();
+        // The program's log folder: the one under %LOCALAPPDATA% is deleted whole by Setup.exe.
+        try { _logPath = Path.Combine(AppPaths.LogDirectory, "buttonprobe.log"); }
+        catch (InvalidOperationException ex)
+        {
+            MessageBox.Show(ex.Message, "Sky Feather button probe");
+            return;
+        }
+        _keywords = args.Length > 0 && !string.IsNullOrWhiteSpace(args[0])
+            ? new[] { args[0] }
+            : KnownPenProfiles.ByPathKeyword.Keys.ToArray();
+        Directory.CreateDirectory(Path.GetDirectoryName(_logPath)!);
+        File.WriteAllText(_logPath, "");
         _form = new ProbeForm();
         _form.Load += (_, _) => Setup();
         Application.Run(_form);
@@ -37,10 +51,18 @@ internal static class Program
 
     private static void Setup()
     {
-        Log($"Every key pressed anywhere while this window is open is written, with the time, to the file {LogPath}");
+        Log($"Every key pressed anywhere while this window is open is written, with the time, to the file {_logPath}");
         Log("Do not type passwords. Delete the file when the diagnosis is done.");
+        Log("A HOOK line marked injected was made by a program, which can be Sky Feather itself answering the button");
+        Log("(exit it from the tray first). extra=0xFF5157xx marks a click Windows made from the pen (with bit 0x80,");
+        Log("from a finger). A HOOK line without that is an ordinary mouse or keyboard event.");
+        Log(_keywords.Length == 0
+            ? "No pen profile is loaded, so there is no keyword to look for."
+            : $"Looking for devices with this in their path: {string.Join(", ", _keywords)}");
         Log("=== Raw input device inventory ===");
         var pairs = new HashSet<(ushort Page, ushort Usage)>();
+        var seen = new List<string>();
+        var found = false;
 
         uint count = 0;
         var listSize = (uint)Marshal.SizeOf<RawInputDeviceList>();
@@ -64,9 +86,10 @@ internal static class Program
                     page = (ushort)Marshal.ReadInt16(info, 20);
                     usage = (ushort)Marshal.ReadInt16(info, 22);
                 }
-                var isTarget = name.Contains("WACF2200", StringComparison.OrdinalIgnoreCase);
-                if (isTarget)
+                seen.Add($"  type={type} page=0x{page:X4} usage=0x{usage:X4}  {name}");
+                if (IsTarget(name))
                 {
+                    found = true;
                     Log($"  type={type} page=0x{page:X4} usage=0x{usage:X4}  {name}");
                     if (type == 2 && (page, usage) != (0, 0)) pairs.Add((page, usage));
                     if (type == 0) pairs.Add((0x01, 0x02));
@@ -77,7 +100,7 @@ internal static class Program
         }
 
         // Catch-all pages too, in case the button lives on a collection that is
-        // not enumerated against the WACF2200 name.
+        // not enumerated against the pen's name.
         pairs.Add((0x01, 0x01)); pairs.Add((0x01, 0x02)); pairs.Add((0x0D, 0x01));
         pairs.Add((0x0D, 0x02)); pairs.Add((0x0C, 0x01)); pairs.Add((0x00FF, 0x0002));
 
@@ -99,8 +122,20 @@ internal static class Program
         _keyboardHook = SetWindowsHookEx(13, _keyboardProc, IntPtr.Zero, 0);
         Log($"Hooks: mouse={_mouseHook != IntPtr.Zero} keyboard={_keyboardHook != IntPtr.Zero}");
         Log("");
-        Log(">>> PRESS THE PEN SIDE BUTTONS NOW <<<");
+        if (found)
+        {
+            Log(">>> PRESS THE PEN SIDE BUTTONS NOW <<<");
+            return;
+        }
+        _form.Text = "Sky Feather button probe — no matching pen device";
+        Log("NO DEVICE MATCHES, so no pen report will be shown (the mouse and keyboard hooks still are).");
+        Log("All raw input devices (type 0 mouse, 1 keyboard, 2 HID):");
+        foreach (var line in seen) Log(line);
+        Log("Start again with a part of your pen's path as the keyword: ButtonProbe <keyword>");
     }
+
+    private static bool IsTarget(string name) =>
+        _keywords.Any(keyword => name.Contains(keyword, StringComparison.OrdinalIgnoreCase));
 
     internal static void OnInput(IntPtr lParam)
     {
@@ -114,7 +149,7 @@ internal static class Program
             var type = (uint)Marshal.ReadInt32(buffer, 0);
             var device = Marshal.ReadIntPtr(buffer, 8);
             var name = DeviceName(device);
-            if (!name.Contains("WACF2200", StringComparison.OrdinalIgnoreCase)) return;
+            if (!IsTarget(name)) return;
 
             var tag = name.Contains("col", StringComparison.OrdinalIgnoreCase)
                 ? name[(name.IndexOf("col", StringComparison.OrdinalIgnoreCase))..][..5] : "?";
@@ -151,7 +186,16 @@ internal static class Program
         {
             var msg = (int)wParam;
             // ignore plain movement
-            if (msg != 0x0200) Log($"HOOK mouse msg=0x{msg:X4} extra=0x{Marshal.ReadInt32(lParam, 20):X8}");
+            if (msg != 0x0200)
+            {
+                // dwExtraInfo is pointer-sized and aligned, so it starts at 24 in a 64-bit process.
+                var extra = (uint)Marshal.ReadIntPtr(lParam, IntPtr.Size == 8 ? 24 : 20).ToInt64();
+                // MSLLHOOKSTRUCT flags: "Testing LLMHF_INJECTED (bit 0) will tell you whether the event was
+                // injected. If it was, then testing LLMHF_LOWER_IL_INJECTED (bit 1) will tell you whether or not
+                // the event was injected from a process running at lower integrity level."
+                var injected = Injected(Marshal.ReadInt32(lParam, 12), 0x01, 0x02);
+                Log($"HOOK mouse msg=0x{msg:X4} extra=0x{extra:X8} {injected}");
+            }
         }
         return CallNextHookEx(_mouseHook, code, wParam, lParam);
     }
@@ -159,9 +203,20 @@ internal static class Program
     private static IntPtr KeyboardHook(int code, IntPtr wParam, IntPtr lParam)
     {
         if (code >= 0 && ((int)wParam == 0x0100 || (int)wParam == 0x0104))
-            Log($"HOOK key vk=0x{Marshal.ReadInt32(lParam, 0):X2}");
+        {
+            // KBDLLHOOKSTRUCT flags: "Testing LLKHF_INJECTED (bit 4) will tell you whether the event was injected.
+            // If it was, then testing LLKHF_LOWER_IL_INJECTED (bit 1) will tell you whether or not the event was
+            // injected from a process running at lower integrity level."
+            var injected = Injected(Marshal.ReadInt32(lParam, 8), 0x10, 0x02);
+            Log($"HOOK key vk=0x{Marshal.ReadInt32(lParam, 0):X2} {injected}");
+        }
         return CallNextHookEx(_keyboardHook, code, wParam, lParam);
     }
+
+    private static string Injected(int flags, int injected, int lowerIntegrity) =>
+        (flags & injected) == 0 ? "not injected"
+        : (flags & lowerIntegrity) == 0 ? "INJECTED"
+        : "INJECTED by a process of lower integrity";
 
     private static string DeviceName(IntPtr device)
     {
@@ -177,7 +232,7 @@ internal static class Program
     internal static void Log(string line)
     {
         var stamped = line.Length == 0 ? "" : $"{DateTime.Now:HH:mm:ss.fff}  {line}";
-        try { File.AppendAllText(LogPath, stamped + Environment.NewLine); } catch { }
+        try { File.AppendAllText(_logPath, stamped + Environment.NewLine); } catch { }
         _form?.Append(stamped);
     }
 
