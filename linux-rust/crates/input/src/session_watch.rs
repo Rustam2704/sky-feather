@@ -68,11 +68,19 @@ pub fn watch(on_change: impl Fn(bool) + Send + 'static) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-/// What logind says of the session `XDG_SESSION_ID` names: its object, its user and its `Type`.
+/// What logind says of the session `XDG_SESSION_ID` names: its object, its user, its `Type`,
+/// whether it has a seat and whether it is closing.
 struct Named {
     path: String,
     uid: u32,
     kind: String,
+    seated: bool,
+    closing: bool,
+}
+
+/// A session's `Type` that says a desktop runs in it.
+fn is_desktop(kind: &str) -> bool {
+    matches!(kind, "wayland" | "x11")
 }
 
 /// The session to watch and, for the log, how it was found.
@@ -82,33 +90,46 @@ struct Watched {
     found_by: String,
 }
 
-/// The program's own session, as KWin finds it: the one `XDG_SESSION_ID` names, if it is ours
-/// and a desktop (`Type` wayland or x11; KWin sets it for a desktop started by hand on a text
-/// console). A text or remote login is not taken: started from a shell of such a login (an old
-/// terminal multiplexer), the program would follow a session that is never in front.
-/// Only without one, the user's `Display`: that can be another, inactive login, for example a text
-/// login left open before the desktop was started by hand.
+/// The session to watch, in this order:
+/// 1. the one `XDG_SESSION_ID` names, if it is ours, not closing, and a desktop (`Type` wayland or
+///    x11): the program's own session, as KWin finds it;
+/// 2. the user's `Display`, if THAT is a desktop: the program was started from a shell of a text or
+///    remote login (an old terminal multiplexer) while the desktop runs in another session;
+/// 3. the named session again, if it has a seat: a desktop started by hand on a text console keeps
+///    the type `tty` (KWin up to 6.8 does not set it), and `Display` can then be an older text
+///    login that is never in front;
+/// 4. `Display`, whatever it is.
 fn choose(
     variable: Option<&str>,
     own_uid: u32,
     look_up: impl FnOnce(&str) -> Result<Named, String>,
-    display: impl FnOnce() -> Result<String, String>,
+    display: impl FnOnce() -> Result<(String, String), String>,
 ) -> Result<Watched, String> {
-    let unused = match variable {
-        None => "XDG_SESSION_ID is not set".to_string(),
-        Some("") => "XDG_SESSION_ID is empty".to_string(),
+    let (named, unused) = match variable {
+        None => (None, "XDG_SESSION_ID is not set".to_string()),
+        Some("") => (None, "XDG_SESSION_ID is empty".to_string()),
         Some(id) => match look_up(id) {
-            Ok(named) if named.uid != own_uid => format!("XDG_SESSION_ID={id} is a session of user {}", named.uid),
-            Ok(named) if !matches!(named.kind.as_str(), "wayland" | "x11") => {
-                format!("XDG_SESSION_ID={id} is a {} session, not a desktop", named.kind)
+            Ok(named) if named.uid != own_uid => (None, format!("XDG_SESSION_ID={id} is a session of user {}", named.uid)),
+            Ok(named) if named.closing => (None, format!("XDG_SESSION_ID={id} is a session that is closing")),
+            Ok(named) if is_desktop(&named.kind) => {
+                return Ok(Watched { path: named.path, found_by: format!("XDG_SESSION_ID={id}") });
             }
-            Ok(named) => return Ok(Watched { path: named.path, found_by: format!("XDG_SESSION_ID={id}") }),
-            Err(reason) => format!("XDG_SESSION_ID={id} names no session: {reason}"),
+            Ok(named) => {
+                let unused = format!("XDG_SESSION_ID={id} is a {} session", named.kind);
+                (Some((id, named)), unused)
+            }
+            Err(reason) => (None, format!("XDG_SESSION_ID={id} names no session: {reason}")),
         },
     };
-    match display() {
-        Ok(path) => Ok(Watched { path, found_by: format!("the user's display session, because {unused}") }),
-        Err(reason) => Err(format!("{unused}; {reason}")),
+    let shown = display();
+    let by_display = |path: String| Watched { path, found_by: format!("the user's display session, because {unused}") };
+    match (shown, named) {
+        (Ok((path, kind)), _) if is_desktop(&kind) => Ok(by_display(path)),
+        (_, Some((id, named))) if named.seated => {
+            Ok(Watched { path: named.path, found_by: format!("XDG_SESSION_ID={id}, a {} session on a seat", named.kind) })
+        }
+        (Ok((path, _)), _) => Ok(by_display(path)),
+        (Err(reason), _) => Err(format!("{unused}; {reason}")),
     }
 }
 
@@ -156,19 +177,29 @@ fn named_session(connection: &Connection, id: &str) -> Result<Named, String> {
     let session = Proxy::new(connection, LOGIND, path.as_str(), PROPERTIES).map_err(|e| format!("session proxy: {e}"))?;
     let user = get(&session, SESSION, "User")?;
     let (uid, _) = <(u32, ObjectPath<'_>)>::try_from(Value::from(user)).map_err(|e| format!("User: {e}"))?;
-    let kind = String::try_from(get(&session, SESSION, "Type")?).map_err(|e| format!("Type: {e}"))?;
-    Ok(Named { path: path.as_str().to_string(), uid, kind })
+    let text = |name: &str| String::try_from(get(&session, SESSION, name)?).map_err(|e| format!("{name}: {e}"));
+    let (seat, _) = <(String, ObjectPath<'_>)>::try_from(Value::from(get(&session, SESSION, "Seat")?))
+        .map_err(|e| format!("Seat: {e}"))?;
+    Ok(Named {
+        path: path.as_str().to_string(),
+        uid,
+        kind: text("Type")?,
+        seated: !seat.is_empty(),
+        closing: text("State")? == "closing",
+    })
 }
 
-/// The object path of the user's graphical session.
-fn display_session(connection: &Connection) -> Result<String, String> {
+/// The object path of the user's display session and its `Type`.
+fn display_session(connection: &Connection) -> Result<(String, String), String> {
     let user = Proxy::new(connection, LOGIND, USER_PATH, PROPERTIES).map_err(|e| format!("user proxy: {e}"))?;
     let display = get(&user, USER, "Display")?;
     let (id, path) = <(String, ObjectPath<'_>)>::try_from(Value::from(display)).map_err(|e| format!("Display: {e}"))?;
     if id.is_empty() || path.as_str() == "/" {
         return Err("the user has no graphical session".into());
     }
-    Ok(path.as_str().to_string())
+    let session = Proxy::new(connection, LOGIND, path.as_str(), PROPERTIES).map_err(|e| format!("session proxy: {e}"))?;
+    let kind = String::try_from(get(&session, SESSION, "Type")?).map_err(|e| format!("Type: {e}"))?;
+    Ok((path.as_str().to_string(), kind))
 }
 
 /// A plain `Properties.Get`: never a proxy's cached value.
@@ -213,11 +244,20 @@ mod tests {
     }
 
     fn named(uid: u32) -> Result<Named, String> {
-        Ok(Named { path: "/own".into(), uid, kind: "wayland".into() })
+        Ok(Named { path: "/own".into(), uid, kind: "wayland".into(), seated: true, closing: false })
     }
 
-    fn display() -> Result<String, String> {
-        Ok("/display".into())
+    /// One of our own sessions that is no desktop by its type.
+    fn text_login(seated: bool) -> impl FnOnce(&str) -> Result<Named, String> {
+        move |_| Ok(Named { path: "/own".into(), uid: 1000, kind: "tty".into(), seated, closing: false })
+    }
+
+    fn display() -> Result<(String, String), String> {
+        Ok(("/display".into(), "wayland".into()))
+    }
+
+    fn text_display() -> Result<(String, String), String> {
+        Ok(("/display".into(), "tty".into()))
     }
 
     #[test]
@@ -254,10 +294,34 @@ mod tests {
     }
 
     #[test]
-    fn a_text_login_of_ours_means_the_display_session() {
-        let text = |_: &str| Ok(Named { path: "/own".into(), uid: 1000, kind: "tty".into() });
-        let watched = choose(Some("4"), 1000, text, display);
+    fn started_from_a_text_login_beside_a_desktop_the_desktop_is_watched() {
+        let watched = choose(Some("4"), 1000, text_login(true), display);
         assert!(watched.is_ok_and(|w| w.path == "/display" && w.found_by.contains("a tty session")));
+    }
+
+    #[test]
+    fn a_desktop_started_by_hand_on_a_text_console_is_watched_not_the_older_text_login() {
+        let watched = choose(Some("4"), 1000, text_login(true), text_display);
+        assert!(watched.is_ok_and(|w| w.path == "/own" && w.found_by.contains("on a seat")));
+    }
+
+    #[test]
+    fn a_remote_login_without_a_seat_means_the_display_session() {
+        let watched = choose(Some("4"), 1000, text_login(false), text_display);
+        assert!(watched.is_ok_and(|w| w.path == "/display"));
+    }
+
+    #[test]
+    fn a_closing_session_means_the_display_session() {
+        let closing = |_: &str| Ok(Named { path: "/own".into(), uid: 1000, kind: "wayland".into(), seated: true, closing: true });
+        let watched = choose(Some("2"), 1000, closing, text_display);
+        assert!(watched.is_ok_and(|w| w.path == "/display" && w.found_by.contains("closing")));
+    }
+
+    #[test]
+    fn a_text_login_of_ours_is_watched_when_there_is_no_display_session() {
+        let watched = choose(Some("4"), 1000, text_login(true), || Err("no graphical session".into()));
+        assert!(watched.is_ok_and(|w| w.path == "/own"));
     }
 
     #[test]

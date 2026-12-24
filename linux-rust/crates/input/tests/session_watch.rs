@@ -79,6 +79,12 @@ fn answer(connection: &Connection, message: &Message, state: &State, burst_sent:
                     Some(Value::from(Structure::from((uid, user))))
                 }
                 (OWN, SESSION, "Type") => Some(Value::from("wayland")),
+                (OWN, SESSION, "State") => Some(Value::from("active")),
+                (OWN, SESSION, "Seat") => {
+                    let seat = object("/org/freedesktop/login1/seat/seat0");
+                    Some(Value::from(Structure::from(("seat0", seat))))
+                }
+                (OTHER, SESSION, "Type") => Some(Value::from("tty")),
                 (OWN, SESSION, "Active") => {
                     // The burst stands on the socket before the answer: one sender, so the bus
                     // keeps the order.
