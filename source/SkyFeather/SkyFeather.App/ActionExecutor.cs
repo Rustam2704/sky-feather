@@ -20,8 +20,9 @@ public static class ActionExecutor
         }
     }
 
-    // Runs on the radial menu's thread too, where an exception would end the
-    // program: a missing file, or No in the administrator prompt, is only logged.
+    // Every action runs in a Task.Run, where an exception would only be an unobserved
+    // task error: a missing file, or No in the administrator prompt, is logged here,
+    // where the program's name is known.
     // Never the screenshot instead: that is not what the button was given.
     private static void StartProgram(string value)
     {
@@ -95,13 +96,42 @@ public static class ActionExecutor
             _ => 0
         };
     }
-    private static Input Key(ushort key, bool up) => new() { Type = 1, Union = new InputUnion { Keyboard = new KeyboardInput { VirtualKey = key, Flags = up ? 2u : 0 } } };
+    private const uint KeyExtended = 0x0001, KeyUp = 0x0002;
+    private const uint MapVkToScanCode = 0;
+
+    // Arrows, Home, End and the like share their scan codes with the number pad; only the extended
+    // flag tells them apart. Without it, with Num Lock on, Windows drops the Shift held with them.
+    private static bool IsExtendedKey(ushort key) => key is (>= 0x21 and <= 0x28) // Page Up .. Down arrow
+        or 0x2C or 0x2D or 0x2E // Print Screen, Insert, Delete
+        or 0x5B or 0x5C or 0x5D // Win keys, Apps
+        or 0x6F or 0x90 // Divide, Num Lock
+        or 0xA3 or 0xA5; // right Ctrl, right Alt
+
+    private static Input Key(ushort key, bool up) => new()
+    {
+        Type = 1,
+        Union = new InputUnion
+        {
+            Keyboard = new KeyboardInput
+            {
+                VirtualKey = key,
+                Scan = (ushort)MapVirtualKey(key, MapVkToScanCode),
+                Flags = (up ? KeyUp : 0) | (IsExtendedKey(key) ? KeyExtended : 0)
+            }
+        }
+    };
+
+    private const int SwapButtonMetric = 23;
+    private const uint LeftDown = 0x0002, LeftUp = 0x0004, RightDown = 0x0008, RightUp = 0x0010;
+
     private static void MouseRightClick()
     {
+        // SendInput names the physical button: with swapped buttons the "right" click is the left one.
+        var swapped = GetSystemMetrics(SwapButtonMetric) != 0;
         var inputs = new[]
         {
-            new Input { Type = 0, Union = new InputUnion { Mouse = new MouseInput { Flags = 0x0008 } } },
-            new Input { Type = 0, Union = new InputUnion { Mouse = new MouseInput { Flags = 0x0010 } } }
+            new Input { Type = 0, Union = new InputUnion { Mouse = new MouseInput { Flags = swapped ? LeftDown : RightDown } } },
+            new Input { Type = 0, Union = new InputUnion { Mouse = new MouseInput { Flags = swapped ? LeftUp : RightUp } } }
         };
         SendInput(2, inputs, Marshal.SizeOf<Input>());
     }
@@ -111,4 +141,6 @@ public static class ActionExecutor
     [StructLayout(LayoutKind.Sequential)] private struct MouseInput { public int X, Y; public uint MouseData, Flags, Time; public IntPtr ExtraInfo; }
     [StructLayout(LayoutKind.Sequential)] private struct KeyboardInput { public ushort VirtualKey, Scan; public uint Flags, Time; public IntPtr ExtraInfo; }
     [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, Input[] inputs, int size);
+    [DllImport("user32.dll")] private static extern uint MapVirtualKey(uint code, uint mapType);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
 }
