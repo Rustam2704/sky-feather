@@ -9,7 +9,7 @@ use serde_json::Value;
 use sky_feather_base::localization::t;
 use sky_feather_base::log;
 
-use crate::otd_profile_index::{OtdPenProfile, OtdProfileIndex};
+use crate::otd_profile_index::{Limited, OtdLimits, OtdPenProfile, OtdProfileIndex, LIMITS};
 
 /// Downloads the OpenTabletDriver configuration set and distils it into a
 /// `OtdProfileIndex`. Only a handful of metadata fields are kept per
@@ -39,62 +39,19 @@ impl OtdSyncService {
             .into();
 
         // The archive is read as a stream: gunzip and tar straight off the network, one
-        // entry at a time, so nothing but the entry in hand is held in memory. (The
-        // original buffered the whole archive because its tar reader wanted a seekable
-        // stream.) Both the download and each entry are capped, so a wrong or hostile
-        // response cannot grow the process without bound.
+        // entry at a time. (The original buffered the whole archive because its tar reader
+        // wanted a seekable stream.) What a wrong or hostile response can make the process
+        // hold is bounded by the download limit, by the limit on the UNPACKED stream that
+        // `tar` reads through (it takes long names and PAX entries into memory whole) and
+        // by the limits on what is kept from it (`LIMITS`).
         let response = agent.get(TARBALL_URL).call().map_err(|e| e.to_string())?;
         let network = response.into_body().into_with_config().limit(MAX_DOWNLOAD_BYTES).reader();
 
         progress(t("SyncParsing"));
-        let mut archive = tar::Archive::new(GzDecoder::new(network));
-
         let mut index = OtdProfileIndex::default();
         index.updated = Some(chrono::Local::now().fixed_offset());
         index.source_version = Some("master".to_string());
-        let mut seen: HashSet<(i32, i32)> = HashSet::new();
-        let mut count = 0usize;
-
-        for entry in archive.entries().map_err(|e| e.to_string())? {
-            let mut entry = entry.map_err(|e| e.to_string())?;
-            if !entry.header().entry_type().is_file() {
-                continue;
-            }
-            let name = entry
-                .path()
-                .map_err(|e| e.to_string())?
-                .to_string_lossy()
-                .replace('\\', "/")
-                .to_lowercase();
-            if !name.contains(CONFIG_MARKER) || !name.ends_with(".json") {
-                continue;
-            }
-
-            if entry.size() > MAX_CONFIG_BYTES {
-                continue;
-            }
-            let mut data = Vec::new();
-            (&mut entry).take(MAX_CONFIG_BYTES).read_to_end(&mut data).map_err(|e| e.to_string())?;
-            let json = String::from_utf8_lossy(&data);
-            let json = json.strip_prefix('\u{feff}').unwrap_or(&json);
-            for profile in parse_config(json) {
-                if seen.insert((profile.vendor_id, profile.product_id)) {
-                    index.profiles.push(profile);
-                    count += 1;
-                    if count.is_multiple_of(25) {
-                        progress(t("SyncProcessed").replace("{0}", &count.to_string()));
-                    }
-                }
-            }
-        }
-
-        // An archive without a single tablet configuration is not an update (the
-        // repository layout changed, or the response was not the repository): the index
-        // on disk stays as it is.
-        if index.profiles.is_empty() {
-            return Err("no tablet configurations found in the downloaded archive".to_string());
-        }
-        index.profiles.sort_by(|a, b| a.name.cmp(&b.name));
+        index.profiles = read_archive(GzDecoder::new(network), &LIMITS, progress)?;
         index.save().map_err(|e| e.to_string())?;
         progress(t("SyncComplete").replace("{0}", &index.profiles.len().to_string()));
         log::write("OTD", &format!("Sync complete: {} profiles", index.profiles.len()));
@@ -102,13 +59,66 @@ impl OtdSyncService {
     }
 }
 
+/// The profiles of the unpacked repository archive, sorted by name. An error means "no update".
+fn read_archive(unpacked: impl Read, limits: &OtdLimits, progress: &dyn Fn(String)) -> Result<Vec<OtdPenProfile>, String> {
+    let mut archive = tar::Archive::new(Limited::new(unpacked, limits.unpacked_bytes, "the unpacked archive"));
+    let mut profiles = Vec::new();
+    let mut seen: HashSet<(i32, i32)> = HashSet::new();
+
+    for entry in archive.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let name = entry
+            .path()
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase();
+        if !name.contains(CONFIG_MARKER) || !name.ends_with(".json") {
+            continue;
+        }
+
+        if entry.size() > MAX_CONFIG_BYTES {
+            continue;
+        }
+        let mut data = Vec::new();
+        (&mut entry).take(MAX_CONFIG_BYTES).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        let json = String::from_utf8_lossy(&data);
+        let json = json.strip_prefix('\u{feff}').unwrap_or(&json);
+        let before = profiles.len();
+        add_config(json, limits, &mut seen, &mut profiles)?;
+        for count in before + 1..=profiles.len() {
+            if count.is_multiple_of(25) {
+                progress(t("SyncProcessed").replace("{0}", &count.to_string()));
+            }
+        }
+    }
+
+    // An archive without a single tablet configuration is not an update (the
+    // repository layout changed, or the response was not the repository): the index
+    // on disk stays as it is.
+    if profiles.is_empty() {
+        return Err("no tablet configurations found in the downloaded archive".to_string());
+    }
+    profiles.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(profiles)
+}
+
 // One OTD config can list several DigitizerIdentifiers (several VID/PID); we
-// emit one profile per identifier so lookup by either pair works.
-fn parse_config(json: &str) -> Vec<OtdPenProfile> {
+// emit one profile per identifier so lookup by either pair works. A broken or
+// foreign file adds nothing; a file above a limit refuses the whole update.
+fn add_config(
+    json: &str,
+    limits: &OtdLimits,
+    seen: &mut HashSet<(i32, i32)>,
+    profiles: &mut Vec<OtdPenProfile>,
+) -> Result<(), String> {
     let Ok(root) = serde_json::from_str::<Value>(json) else {
-        return Vec::new();
+        return Ok(());
     };
-    let name = root.get("Name").and_then(Value::as_str).unwrap_or("").to_string();
+    let name = root.get("Name").and_then(Value::as_str).unwrap_or("");
 
     let (mut button_count, mut max_x, mut max_y, mut max_pressure) = (0, 0, 0, 0);
     if let Some(spec) = root.get("Specifications") {
@@ -123,27 +133,32 @@ fn parse_config(json: &str) -> Vec<OtdPenProfile> {
     }
 
     let Some(ids) = root.get("DigitizerIdentifiers").and_then(Value::as_array) else {
-        return Vec::new();
+        return Ok(());
     };
+    limits.check_name(name)?;
+    if ids.len() > limits.ids_per_file {
+        return Err(format!("pen database refused: a file lists more than {} identifiers", limits.ids_per_file));
+    }
 
-    let mut profiles = Vec::new();
     for id in ids {
         let vid = read_int(id, "VendorID");
         let pid = read_int(id, "ProductID");
-        if vid == 0 && pid == 0 {
+        // Repeats are dropped before the name is copied for them.
+        if (vid == 0 && pid == 0) || !seen.insert((vid, pid)) {
             continue;
         }
+        limits.check_profiles(profiles.len() + 1)?;
         profiles.push(OtdPenProfile {
             vendor_id: vid,
             product_id: pid,
-            name: name.clone(),
+            name: name.to_string(),
             button_count,
             max_x,
             max_y,
             max_pressure,
         });
     }
-    profiles
+    Ok(())
 }
 
 fn read_int(element: &Value, property: &str) -> i32 {
@@ -152,4 +167,107 @@ fn read_int(element: &Value, property: &str) -> i32 {
         .and_then(Value::as_i64)
         .and_then(|v| i32::try_from(v).ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PATH: &str = "OpenTabletDriver-master/OpenTabletDriver.Configurations/Configurations/V";
+
+    /// Small numbers, so that the inputs stay tiny.
+    const SMALL: OtdLimits =
+        OtdLimits { unpacked_bytes: 64 * 1024, name_chars: 8, ids_per_file: 3, profiles: 4, index_bytes: 4096 };
+
+    fn config(name: &str, products: &[i32]) -> String {
+        let ids: Vec<String> = products.iter().map(|p| format!(r#"{{"VendorID":1,"ProductID":{p}}}"#)).collect();
+        format!(r#"{{"Name":"{name}","DigitizerIdentifiers":[{}]}}"#, ids.join(","))
+    }
+
+    fn add(builder: &mut tar::Builder<Vec<u8>>, kind: tar::EntryType, path: &str, data: &[u8]) {
+        let mut header = tar::Header::new_ustar();
+        if path.len() > 100 {
+            header = tar::Header::new_gnu(); // only GNU headers get a long-name entry
+        }
+        header.set_entry_type(kind);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, path, data).unwrap();
+    }
+
+    fn archive(configs: &[String]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (i, json) in configs.iter().enumerate() {
+            add(&mut builder, tar::EntryType::Regular, &format!("{PATH}/{i}.json"), json.as_bytes());
+        }
+        builder.into_inner().unwrap()
+    }
+
+    fn read(bytes: &[u8], limits: &OtdLimits) -> Result<Vec<OtdPenProfile>, String> {
+        read_archive(bytes, limits, &|_| {})
+    }
+
+    fn refusal(bytes: &[u8], limits: &OtdLimits) -> String {
+        read(bytes, limits).expect_err("the update must be refused")
+    }
+
+    #[test]
+    fn a_legal_archive_gives_its_profiles_sorted_by_name() {
+        let bytes = archive(&[config("b", &[1, 2, 3]), "not json".to_string(), config("a", &[4])]);
+        let profiles = read(&bytes, &SMALL).unwrap();
+        let got: Vec<(&str, i32)> = profiles.iter().map(|p| (p.name.as_str(), p.product_id)).collect();
+        assert_eq!(got, [("a", 4), ("b", 1), ("b", 2), ("b", 3)]);
+    }
+
+    #[test]
+    fn an_unpacked_stream_above_the_limit_refuses_the_update_instead_of_being_cut() {
+        let bytes = archive(&[config("a", &[1]), config("b", &[2])]);
+        // Two entries of a header and a data block each, then the block of zeros that ends the reading.
+        let whole = OtdLimits { unpacked_bytes: 5 * 512, ..SMALL };
+        assert_eq!(read(&bytes, &whole).unwrap().len(), 2);
+        // The limit falls between the two entries: a quiet end of file there would keep one profile.
+        let err = refusal(&bytes, &OtdLimits { unpacked_bytes: 2 * 512, ..SMALL });
+        assert!(err.contains("unpacked archive is larger"), "{err}");
+    }
+
+    #[test]
+    fn a_long_name_or_pax_entry_above_the_limit_refuses_the_update() {
+        let limits = OtdLimits { unpacked_bytes: 8 * 1024, ..SMALL };
+
+        let mut long_name = tar::Builder::new(Vec::new());
+        let path = format!("{PATH}/{}.json", "n".repeat(16 * 1024));
+        add(&mut long_name, tar::EntryType::Regular, &path, config("a", &[1]).as_bytes());
+
+        let mut pax = tar::Builder::new(Vec::new());
+        add(&mut pax, tar::EntryType::XHeader, "pax", &[b'x'; 16 * 1024]);
+        add(&mut pax, tar::EntryType::Regular, &format!("{PATH}/a.json"), config("a", &[1]).as_bytes());
+
+        for builder in [long_name, pax] {
+            let err = refusal(&builder.into_inner().unwrap(), &limits);
+            assert!(err.contains("unpacked archive is larger"), "{err}");
+        }
+    }
+
+    #[test]
+    fn one_value_above_a_limit_refuses_the_whole_update() {
+        let good = config("good", &[9]);
+        for (bad, said) in [
+            (config("ninechars", &[1]), "pen name"),
+            (config("a", &[1, 1, 1, 1]), "identifiers"),
+        ] {
+            let err = refusal(&archive(&[good.clone(), bad]), &SMALL);
+            assert!(err.contains(said), "{err}");
+        }
+        let err = refusal(&archive(&[config("a", &[1, 2, 3]), config("b", &[4, 5])]), &SMALL);
+        assert!(err.contains("pen profiles"), "{err}");
+    }
+
+    #[test]
+    fn repeats_of_an_identifier_are_one_profile_and_do_not_count_against_the_total() {
+        let limits = OtdLimits { profiles: 1, ..SMALL };
+        let bytes = archive(&[config("first", &[1, 1, 1]), config("second", &[1])]);
+        let profiles = read(&bytes, &limits).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "first");
+    }
 }
