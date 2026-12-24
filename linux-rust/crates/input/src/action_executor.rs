@@ -7,7 +7,7 @@ use crate::{pen_screen_mapper, screenshot_service};
 use evdev::uinput::VirtualDevice;
 use evdev::{AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent, KeyCode, UinputAbsSetup};
 use sky_feather_base::health::{self, Problem};
-use sky_feather_base::{log, ActionKind, Point};
+use sky_feather_base::{app_paths, log, ActionKind, Point};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -288,23 +288,35 @@ pub fn execute(kind: ActionKind, value: &str, at: Option<Point>) {
 }
 
 /// The file a program binding names, resolved; `None` when there is none.
-pub fn program_file(value: &str) -> Option<std::path::PathBuf> {
-    Path::new(value).canonicalize().ok().filter(|path| path.is_file())
+pub fn program_file(value: &str) -> Option<std::path::PathBuf> { program_file_in(value, &app_paths::home()) }
+
+/// A relative name is looked up in the home folder, where the started program stands, never
+/// in this process's working folder.
+fn program_file_in(value: &str, home: &Path) -> Option<std::path::PathBuf> {
+    home.join(value).canonicalize().ok().filter(|path| path.is_file())
 }
 
-/// Starts a program without waiting for it. The child is owned by a thread
-/// that reaps it when it exits, so no zombie is left behind.
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.metadata().is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
 }
 
+/// Starts a program without waiting for it. The child is owned by a thread
+/// that reaps it when it exits, so no zombie is left behind.
+///
+/// The program stands in the home folder, not in ours: its file dialogs begin there, and it
+/// does not keep the drive we were started from busy.
 pub(crate) fn spawn_detached(mut command: Command) -> std::io::Result<()> {
+    stand_in_home(&mut command);
     let mut child = command.spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
     Ok(())
+}
+
+fn stand_in_home(command: &mut Command) {
+    command.current_dir(app_paths::home());
 }
 
 fn key_event(key: KeyCode, down: bool) -> InputEvent {
@@ -483,5 +495,42 @@ mod tests {
         assert!(!chord_is_valid(""));
         assert!(!chord_is_valid("Ctrl++") && !chord_is_valid("Win+"));
         assert!(chord_is_valid("Alt+RMB"));
+    }
+
+    /// An empty folder of this test's own.
+    fn test_folder(test: &str) -> std::path::PathBuf {
+        let folder = std::env::temp_dir().join(format!("sky-feather-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn a_relative_program_name_is_looked_up_in_the_home_folder_only() {
+        let home = test_folder("relative-program");
+        std::fs::write(home.join("tool"), "").unwrap();
+        assert_eq!(program_file_in("tool", &home), Some(home.join("tool").canonicalize().unwrap()));
+        // Cargo runs the tests in the crate's folder, which has this file.
+        assert!(Path::new("Cargo.toml").is_file());
+        assert_eq!(program_file_in("Cargo.toml", &home), None);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn an_absolute_program_path_is_found_wherever_home_is() {
+        let folder = test_folder("absolute-program");
+        let home = folder.join("home");
+        let tool = folder.join("tool");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(&tool, "").unwrap();
+        assert_eq!(program_file_in(tool.to_str().unwrap(), &home), Some(tool.canonicalize().unwrap()));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_started_program_stands_in_the_home_folder() {
+        let mut command = Command::new("true");
+        stand_in_home(&mut command);
+        assert_eq!(command.get_current_dir(), Some(app_paths::home().as_path()));
     }
 }
