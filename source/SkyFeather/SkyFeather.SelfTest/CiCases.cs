@@ -335,7 +335,8 @@ internal static class CiCases
         User("NOINRANGE", false);
         var layouts = KnownPenProfiles.LayoutByPathKeyword;
         Check("16 complete user profile is used", layouts.ContainsKey("COMPLETE"));
-        Check("16 profile without inRangeMask is not used", !layouts.ContainsKey("NOINRANGE"));
+        // Its refusal was withdrawn: such a pen works, only its leaving of the range is never reported.
+        Check("16 profile without inRangeMask is used too", layouts.ContainsKey("NOINRANGE"));
     }
 
     private static void Case18()
@@ -486,12 +487,16 @@ internal static class CiCases
         var old = node.ToJsonString();
         int counting = 0, stop = 0, misses = 0;
         long spins = 0;
+        // Looked for in the folder's listing. File.Exists opens the file for an instant, and Windows refuses to
+        // replace a file that anyone holds open: the save itself then fails with "Access to the path is denied".
+        var folder = Path.GetDirectoryName(Config.ConfigPath)!;
+        var name = Path.GetFileName(Config.ConfigPath);
         var watcher = new Thread(() =>
         {
             while (Volatile.Read(ref stop) == 0)
             {
                 var inside = Volatile.Read(ref counting) == 1;
-                var there = File.Exists(Config.ConfigPath);
+                var there = Directory.EnumerateFiles(folder, name).Any();
                 // Counted only when the whole look fell into a save.
                 if (inside && !there && Volatile.Read(ref counting) == 1) misses++;
                 Interlocked.Increment(ref spins);
