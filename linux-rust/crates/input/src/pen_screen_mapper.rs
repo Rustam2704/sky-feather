@@ -236,12 +236,19 @@ fn apply_area(m: PenMapping, (x, y, w, h): (f64, f64, f64, f64)) -> PenMapping {
     };
     // 1 - 0.7 - 0.3 is a hair below zero.
     let (x, y) = (x.max(0.0), y.max(0.0));
-    let scale = |base: i32, size: i32, fraction: f64| base + (size as f64 * fraction).round() as i32;
+    // Both ends are rounded and the size is their difference: rounding the start and the size
+    // separately can end a pixel inside the neighbour. A sliver at the far edge keeps the last pixel.
+    let cut = |size: i32, from: f64, length: f64| {
+        let along = |fraction: f64| (f64::from(size) * fraction).round() as i32;
+        let start = along(from).min(size - 1);
+        (start, (along(from + length) - start).max(1))
+    };
+    let ((left, width), (top, height)) = (cut(m.width, x, w), cut(m.height, y, h));
     PenMapping {
-        left: scale(m.left, m.width, x),
-        top: scale(m.top, m.height, y),
-        width: ((m.width as f64 * w).round() as i32).max(1),
-        height: ((m.height as f64 * h).round() as i32).max(1),
+        left: m.left + left,
+        top: m.top + top,
+        width,
+        height,
         orientation: m.orientation,
     }
 }
@@ -496,5 +503,110 @@ mod tests {
         let wanted = !super::state().binding_source;
         let shown = health::active().iter().any(|(problem, _)| *problem == Problem::CompositorBinding);
         assert_eq!(shown, wanted);
+    }
+}
+
+#[cfg(test)]
+mod mapper_random {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545F4914F6CDD1D)
+        }
+        fn range(&mut self, a: i32, b: i32) -> i32 {
+            a + (self.next() % (b - a + 1) as u64) as i32
+        }
+        fn unit(&mut self) -> f64 {
+            (self.next() % 1_000_001) as f64 / 1e6
+        }
+    }
+
+    fn inside(m: PenMapping, p: Point) -> bool {
+        p.x >= m.left && p.x < m.left + m.width && p.y >= m.top && p.y < m.top + m.height
+    }
+
+    #[test]
+    fn to_screen_stays_inside_hits_corners_and_is_monotonic() {
+        let mut rng = Rng(21);
+        for case in 0..100_000 {
+            let m = PenMapping {
+                left: rng.range(-8000, 8000),
+                top: rng.range(-8000, 8000),
+                width: rng.range(1, 8000),
+                height: rng.range(1, 8000),
+                orientation: rng.range(0, 6) as u32,
+            };
+            let max = [1.0, 2.0, 100.0, 30000.0, 65535.0][(rng.next() % 5) as usize];
+            let (x, y) = (rng.range(-100, 70000), rng.range(-100, 70000));
+            let p = m.to_screen(x, y, max, max);
+            assert!(inside(m, p), "seed 21 case {case}: {m:?} {x},{y}/{max} -> {p:?}");
+            let q = m.to_screen(x.saturating_add(rng.range(0, 500)), y, max, max);
+            let (dx, dy) = (q.x - p.x, q.y - p.y);
+            let ok = match m.orientation {
+                2 => dx == 0 && dy <= 0,
+                3 => dx <= 0 && dy == 0,
+                4 => dx == 0 && dy >= 0,
+                _ => dx >= 0 && dy == 0,
+            };
+            assert!(ok, "seed 21 case {case}: along x {m:?} {p:?} {q:?}");
+            let max_i = max as i32;
+            let (r, b) = (m.left + m.width - 1, m.top + m.height - 1);
+            let (l, t) = (m.left, m.top);
+            let corners = [(0, 0), (max_i, 0), (max_i, max_i), (0, max_i)];
+            let turned = match m.orientation {
+                2 => [(l, b), (l, t), (r, t), (r, b)],
+                3 => [(r, b), (l, b), (l, t), (r, t)],
+                4 => [(r, t), (r, b), (l, b), (l, t)],
+                _ => [(l, t), (r, t), (r, b), (l, b)],
+            };
+            for (c, want) in corners.iter().zip(turned) {
+                let got = m.to_screen(c.0, c.1, max, max);
+                assert_eq!((got.x, got.y), want, "seed 21 case {case}: corner {c:?} {m:?}");
+            }
+            let (fx, fy) = m.fractions(Point::new(rng.range(-20000, 20000), rng.range(-20000, 20000)));
+            assert!((0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy), "seed 21 case {case}");
+        }
+    }
+
+    /// Any valid area, up to the far edge too, stays inside the output.
+    #[test]
+    fn areas_up_to_the_far_edge_stay_inside() {
+        let mut rng = Rng(22);
+        for case in 0..200_000 {
+            let m = PenMapping { left: rng.range(-4000, 4000), top: rng.range(-4000, 4000), width: rng.range(200, 8000), height: rng.range(200, 8000), orientation: 1 };
+            let (x, y) = (rng.unit().min(0.999_999), rng.unit().min(0.999_999));
+            let tiny = rng.next().is_multiple_of(5);
+            let to_edge = rng.next().is_multiple_of(3);
+            let length = |from: f64, part: f64| match (tiny, to_edge) {
+                (true, _) => 1e-6_f64.min(1.0 - from),
+                (_, true) => 1.0 - from,
+                _ => (part * (1.0 - from)).max(1e-9),
+            };
+            let (w, h) = (length(x, rng.unit()), length(y, rng.unit()));
+            let a = apply_area(m, (x, y, w, h));
+            let far = a.to_screen(100, 100, 100.0, 100.0);
+            assert!(inside(m, far) && inside(m, a.to_screen(0, 0, 100.0, 100.0)), "seed 22 case {case}: {m:?} {:?} -> {a:?}", (x, y, w, h));
+        }
+    }
+
+    /// The smallest realistic case: the right half of a 1.4-scaled 2880 px panel (2057 logical).
+    #[test]
+    fn a_right_half_area_ends_where_its_output_ends() {
+        let panel = PenMapping { left: 0, top: 0, width: 2057, height: 1286, orientation: 1 };
+        for width in [1280, 1366, 1440, 1536, 1600, 1707, 1920, 2048, 2057, 2194, 2560, 2880, 3440, 3840] {
+            for percent in 1..100 {
+                let x = f64::from(percent) / 100.0;
+                let a = apply_area(PenMapping { width, ..panel }, (x, 0.0, 1.0 - x, 1.0));
+                assert_eq!(a.left + a.width, width, "{width} px from {percent} %: {a:?}");
+            }
+        }
+        // A sliver that would round to the neighbour's first pixel keeps the output's last one.
+        let sliver = apply_area(panel, (0.9999, 0.0, 0.0001, 1.0));
+        assert_eq!((sliver.left, sliver.width), (2056, 1));
     }
 }

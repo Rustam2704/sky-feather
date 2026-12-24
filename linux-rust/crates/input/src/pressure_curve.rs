@@ -723,3 +723,69 @@ mod tests {
         assert_eq!(back, curve);
     }
 }
+
+#[cfg(test)]
+mod curve_random {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545F4914F6CDD1D)
+        }
+    }
+
+    #[test]
+    fn parse_never_panics_and_answers_finite_points() {
+        let mut rng = Rng(31);
+        let atoms = ["0", "1", ".", ",", ";", " ", "-", "e", "9999999999", "inf", "NaN", "é", "0.5", "+", "\n", "1e400"];
+        for case in 0..100_000 {
+            let mut text: String = if rng.next().is_multiple_of(2) { "0.223,0;0.58,0.074;".into() } else { String::new() };
+            for _ in 0..rng.next() % 12 {
+                let at = rng.next() as usize % (text.chars().count() + 1);
+                let byte = text.char_indices().nth(at).map_or(text.len(), |c| c.0);
+                if rng.next().is_multiple_of(4) && byte < text.len() {
+                    text.remove(byte);
+                } else {
+                    text.insert_str(byte, atoms[rng.next() as usize % atoms.len()]);
+                }
+            }
+            if let Ok(c) = Curve::parse(&text) {
+                assert!([c.p1.0, c.p1.1, c.p2.0, c.p2.1].iter().all(|v| v.is_finite()), "seed 31 case {case}: {text:?}");
+                assert!(Curve::parse(&c.serialize()).is_ok(), "seed 31 case {case}: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn valid_curves_survive_the_text_and_presets_are_monotonic() {
+        let mut rng = Rng(32);
+        let unit = |rng: &mut Rng| (rng.next() % 10_000_001) as f64 / 1e7;
+        for case in 0..100_000 {
+            let c = Curve { p1: (unit(&mut rng), unit(&mut rng)), p2: (unit(&mut rng), unit(&mut rng)) };
+            let back = Curve::parse(&c.serialize()).unwrap();
+            assert!(c.same_as(&back), "seed 32 case {case}: {c:?} {back:?}");
+        }
+        for preset in 0..7 {
+            let c = Curve::of_preset(preset);
+            let back = Curve::parse(&c.serialize());
+            let want = Controls::from_kwin(&Ok(c));
+            assert_eq!(Controls::from_kwin(&back), want, "preset {preset}");
+            assert_eq!(want.preset, (preset != LINEAR_PRESET).then_some(preset));
+            // KWin keeps six significant digits
+            let six = format!("{:.6},{:.6};{:.6},{:.6};", c.p1.0, c.p1.1, c.p2.0, c.p2.1);
+            assert_eq!(Controls::from_kwin(&Curve::parse(&six)), want);
+            let at = |t: f64, a: f64, b: f64| 3.0 * (1.0 - t) * (1.0 - t) * t * a + 3.0 * (1.0 - t) * t * t * b + t * t * t;
+            let mut last = (0.0, 0.0);
+            for i in 1..=10_000 {
+                let t = i as f64 / 10_000.0;
+                let now = (at(t, c.p1.0, c.p2.0), at(t, c.p1.1, c.p2.1));
+                assert!(now.0 >= last.0 && now.1 >= last.1, "preset {preset} t {t}");
+                last = now;
+            }
+        }
+    }
+}
