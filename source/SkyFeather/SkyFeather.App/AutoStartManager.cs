@@ -21,13 +21,17 @@ internal static class AutoStartManager
 
     public static void SetEnabled(bool enabled)
     {
-        using var key = Registry.CurrentUser.OpenSubKey(RunKey, true)
-            ?? throw new InvalidOperationException("Windows startup registry key is unavailable.");
         if (!enabled)
         {
-            key.DeleteValue(ValueName, false);
+            // An account that has never had an autostart entry has no Run key: nothing is on there.
+            using var existing = Registry.CurrentUser.OpenSubKey(RunKey, true);
+            existing?.DeleteValue(ValueName, false);
             return;
         }
+
+        // CreateSubKey opens the key, and makes it on an account that has none yet.
+        using var key = Registry.CurrentUser.CreateSubKey(RunKey)
+            ?? throw new InvalidOperationException("Windows startup registry key is unavailable.");
 
         // The person's own command already is the autostart that is asked for.
         if (!IsPersonsCommand(key.GetValue(ValueName) as string)) WriteEntry(key);
@@ -60,7 +64,7 @@ internal static class AutoStartManager
         try
         {
             if (!KeptSettingsSayOn()) return;
-            using var key = Registry.CurrentUser.OpenSubKey(RunKey, true)
+            using var key = Registry.CurrentUser.CreateSubKey(RunKey)
                 ?? throw new InvalidOperationException("Windows startup registry key is unavailable.");
             if (key.GetValue(ValueName) is not null) return;
             WriteEntry(key);

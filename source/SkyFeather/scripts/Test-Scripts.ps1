@@ -38,7 +38,11 @@ function Install-Build([string]$folder) {
     if ($result.Code -ne 0) { throw "Install-SkyFeather.ps1: expected exit code 0, found $($result.Code)" }
     return $result.Lines
 }
-function Get-RunValue { (Get-Item -LiteralPath $runKey).GetValue('SkyFeather') }
+# The runner's account has no Run key before the first install: the install script has to make it.
+function Get-RunValue {
+    $key = Get-Item -LiteralPath $runKey -ErrorAction SilentlyContinue
+    if ($null -ne $key) { $key.GetValue('SkyFeather') }
+}
 function Assert-RunValue($expected, [string]$when) {
     $found = Get-RunValue
     if ($found -cne $expected) { throw "${when}: expected the Run value [$expected], found [$found]" }

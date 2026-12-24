@@ -54,6 +54,7 @@ internal static class CiCases
         ("42-bad-eraser-mask", Case42),
         ("43-refused-is-persons", Case43),
         ("44-duplicate-keys", Case44),
+        ("autostart-without-run-key", AutoStartWithoutRunKey),
         ("raw-input-clock", RawInputClock),
     ];
 
@@ -1089,6 +1090,30 @@ internal static class CiCases
 
     // The program compares GetMessageTime() of a pen report's WM_INPUT with Environment.TickCount (PenTime).
     // A key that does nothing gives a real raw input message to prove that the two are one clock.
+    // Not from the harness. A fresh account (the runner's is one) has no Run key at all.
+    private static void AutoStartWithoutRunKey()
+    {
+        const string run = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        bool absent;
+        using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(run, false))
+        {
+            absent = key is null;
+            if (key is { ValueCount: 0, SubKeyCount: 0 })
+            {
+                Microsoft.Win32.Registry.CurrentUser.DeleteSubKey(run, false);
+                absent = true;
+            }
+        }
+        Console.WriteLine(absent ? "      no Run key on this account" : "      the Run key holds other entries: only the switch is checked");
+        Check("autostart is off to begin with", !AutoStartManager.IsEnabled());
+        AutoStartManager.SetEnabled(false);
+        Check("switching off without a Run key does nothing", !AutoStartManager.IsEnabled());
+        AutoStartManager.SetEnabled(true);
+        Check("switched on", AutoStartManager.IsEnabled());
+        AutoStartManager.SetEnabled(false);
+        Check("switched off again", !AutoStartManager.IsEnabled());
+    }
+
     private static void RawInputClock()
     {
         var window = new RawInputWindow();
