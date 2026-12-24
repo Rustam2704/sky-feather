@@ -2,7 +2,7 @@
 // running copy serves the standard `org.freedesktop.Application` interface on the session
 // bus, and a second launch asks it to show its settings window instead of doing nothing.
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use sky_feather_base::log;
@@ -23,9 +23,19 @@ struct Application;
 
 #[zbus::interface(name = "org.freedesktop.Application")]
 impl Application {
-    fn activate(&self, platform_data: HashMap<String, OwnedValue>) {
+    /// Answered by the UI thread, once it has acted: a copy whose window cannot open must not say it did.
+    /// Waiting holds a pool thread, not the bus: other calls are served meanwhile.
+    async fn activate(&self, platform_data: HashMap<String, OwnedValue>) -> zbus::fdo::Result<()> {
         let token = activation_token(&platform_data);
-        main_window::post(move |logic| logic.activate(token));
+        let (done, acted) = mpsc::channel();
+        main_window::post(move |logic| {
+            logic.activate(token);
+            let _ = done.send(());
+        });
+        // A request the loop drops (the program is closing) drops `done` with it.
+        blocking::unblock(move || acted.recv())
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("the window could not be asked to open".into()))
     }
 
     fn activate_action(&self, action_name: &str, _parameter: Vec<OwnedValue>, _platform_data: HashMap<String, OwnedValue>) {
@@ -95,6 +105,10 @@ pub fn is_name_taken(err: &zbus::Error) -> bool {
 /// (the same limit the updater gives a new copy to come up).
 const NAME_WAIT: Duration = Duration::from_secs(20);
 
+/// The limit on the running copy's answer: of a whole second start that waits for it, and of the
+/// `Activate` call itself. Longer than [`NAME_WAIT`], so a copy that takes the name late can still answer.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(25);
+
 /// Asks the running copy to show its settings window, handing over the launcher's
 /// activation token so the compositor lets that window come to the front. A copy that holds
 /// the lock but is still starting has no name yet: this waits for it (the bus's
@@ -108,7 +122,9 @@ pub fn activate_running(taken_over: &Mutex<bool>) -> Result<(), String> {
     if let Some(token) = std::env::var(ACTIVATION_TOKEN_VAR).ok().filter(|token| !token.is_empty()) {
         platform_data.insert(ACTIVATION_TOKEN_KEY, Value::from(token));
     }
-    let called = Connection::session().map_err(|err| err.to_string()).and_then(|connection| {
+    let connected = zbus::blocking::connection::Builder::session()
+        .and_then(|builder| builder.method_timeout(ANSWER_WAIT).build());
+    let called = connected.map_err(|err| err.to_string()).and_then(|connection| {
         let owner = updater::watch_owner(&connection, true)?;
         updater::wait_owner(&connection, owner, true, Instant::now() + NAME_WAIT, "the running copy did not take the bus name")?;
         let taken_over = taken_over.lock().unwrap_or_else(PoisonError::into_inner);
@@ -160,6 +176,12 @@ mod tests {
         let older = with_default_flags(&name).unwrap();
         assert!(matches!(&own_name(&name), Err(err) if is_name_taken(err)));
         assert_eq!(older.unique_name(), Some(&owner_of(&older, &name)));
+    }
+
+    #[test]
+    fn activate_is_not_answered_with_success_when_the_window_was_not_asked() {
+        // No event loop here: the request is dropped, as by a copy that is closing.
+        assert!(zbus::block_on(Application.activate(HashMap::new())).is_err());
     }
 
     #[test]

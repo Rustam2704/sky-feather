@@ -180,9 +180,35 @@ fn second_start(file: File, args: &[String]) -> Result<File, ExitCode> {
     });
     match receiver.recv_timeout(LOCK_WAIT) {
         Ok(Ok(file)) => Ok(file),
-        _ => {
-            let _ = app_service::activate_running(&Mutex::new(false));
-            Err(ExitCode::SUCCESS)
+        _ => Err(ask_running()),
+    }
+}
+
+/// What stderr gets when a second start ends without the running copy having answered.
+const NO_ANSWER: &str = "sky-feather: the running copy does not answer";
+
+/// Asks the running copy for its window; the exit code of a start that leaves it to that copy.
+fn ask_running() -> ExitCode {
+    // The reason is logged there.
+    match app_service::activate_running(&Mutex::new(false)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => {
+            eprintln!("{NO_ANSWER}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Waits for what ends a second start. `limit` counts from here and nothing restarts it: a copy that
+/// is stopped or stuck may never answer and never free its lock. Never returns `Next::Wait`.
+fn await_other<L>(receiver: &mpsc::Receiver<Seen<L>>, limit: Duration) -> Next<L> {
+    let deadline = Instant::now() + limit;
+    let mut failed = false;
+    loop {
+        let received = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        match next_step(received.unwrap_or(Seen::TimedOut), failed) {
+            Next::Wait => failed = true,
+            end => return end,
         }
     }
 }
@@ -240,30 +266,18 @@ fn activate_or_take_over(file: File) -> Result<File, ExitCode> {
         };
         let _ = sender.send(seen);
     });
-    let mut deadline: Option<Instant> = None;
-    let mut failed = false;
-    loop {
-        let received = match deadline {
-            None => receiver.recv().ok(),
-            Some(at) => receiver.recv_timeout(at.saturating_duration_since(Instant::now())).ok(),
-        };
-        let seen = received.unwrap_or(Seen::TimedOut);
-        if matches!(seen, Seen::ActivationFailed) {
-            deadline = Some(Instant::now() + LOCK_WAIT);
+    match await_other(&receiver, app_service::ANSWER_WAIT) {
+        Next::Leave => Err(ExitCode::SUCCESS),
+        Next::TakeOver(file) => {
+            // From here on the pending activation calls nothing: the name is about to be ours.
+            *taken_over.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            log::write("APP", "The running copy ended; this start takes its place");
+            Ok(file)
         }
-        match next_step(seen, failed) {
-            Next::Leave => return Err(ExitCode::SUCCESS),
-            Next::TakeOver(file) => {
-                // From here on the pending activation calls nothing: the name is about to be ours.
-                *taken_over.lock().unwrap_or_else(PoisonError::into_inner) = true;
-                log::write("APP", "The running copy ended; this start takes its place");
-                return Ok(file);
-            }
-            Next::Wait => failed = true,
-            Next::GiveUp => {
-                log::write("APP", "The running copy neither answered nor ended: nothing was started");
-                return Err(ExitCode::FAILURE);
-            }
+        Next::GiveUp | Next::Wait => {
+            log::write("APP", "The running copy neither answered nor ended: nothing was started");
+            eprintln!("{NO_ANSWER}");
+            Err(ExitCode::FAILURE)
         }
     }
 }
@@ -308,9 +322,7 @@ fn run(args: &[String]) -> ExitCode {
             log::write("APP", "Another copy owns the bus name: this one leaves");
             // The gesture and menu threads are up already.
             window.release_resources();
-            // A failure is logged there.
-            let _ = app_service::activate_running(&Mutex::new(false));
-            return ExitCode::SUCCESS;
+            return ask_running();
         }
         Err(err) => log::write_err("APP", "Activation service could not start", &err),
     }
@@ -380,6 +392,30 @@ mod second_start_tests {
         assert_eq!(next_step::<u8>(Seen::LockFailed, false), Next::Wait);
         assert_eq!(next_step::<u8>(Seen::LockFailed, true), Next::GiveUp);
         assert_eq!(next_step::<u8>(Seen::ActivationFailed, true), Next::GiveUp);
+    }
+
+    /// What the wait ends with; a wait that has no end fails the test instead of hanging it.
+    fn ending(seen: Vec<Seen<u8>>, limit: Duration) -> Next<u8> {
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            // The sender lives as long as the wait: the other copy stays silent, not gone.
+            let (sender, receiver) = mpsc::channel();
+            seen.into_iter().for_each(|seen| sender.send(seen).unwrap());
+            let _ = done.send(await_other(&receiver, limit));
+        });
+        ended.recv_timeout(Duration::from_secs(5)).expect("the second start waits without a limit")
+    }
+
+    #[test]
+    fn a_copy_that_never_answers_ends_the_second_start_at_the_limit() {
+        let limit = Duration::from_millis(20);
+        assert_eq!(ending(Vec::new(), limit), Next::GiveUp);
+        assert_eq!(ending(vec![Seen::ActivationFailed], limit), Next::GiveUp);
+    }
+
+    #[test]
+    fn a_copy_that_answers_ends_the_second_start_with_success() {
+        assert_eq!(ending(vec![Seen::Activated], Duration::from_secs(1)), Next::Leave);
     }
 }
 
