@@ -3,17 +3,22 @@ using HidSharp;
 namespace SkyFeather.Pens;
 
 /// <summary>
-/// Resolves the connected pen into <see cref="PenCapabilities"/> through the
-/// agreed fallback chain: our built-in profile → synced OTD metadata → a "bold"
-/// default for anything unidentified so it still works at all. (Live descriptor
-/// discovery — the Generic level — plugs in here later.)
+/// Resolves the connected pen into <see cref="PenCapabilities"/>. The pen that is
+/// read (it has a report layout) is the active one. If none is read: our built-in
+/// profile or synced OTD metadata, then live descriptor discovery (the Generic level).
 /// </summary>
 public sealed class PenProfileResolver
 {
     private readonly OtdProfileIndex _otd;
     private IReadOnlyList<HidDevice>? _devices;
+    private PenCapabilities? _connected;
 
-    public PenProfileResolver(OtdProfileIndex otd) => _otd = otd;
+    /// <param name="devices">Used instead of enumerating the machine's HID devices (for the self test).</param>
+    public PenProfileResolver(OtdProfileIndex otd, IReadOnlyList<HidDevice>? devices = null)
+    {
+        _otd = otd;
+        _devices = devices;
+    }
 
     /// <summary>
     /// The HID devices, enumerated once per resolver instance. A single rescan
@@ -37,44 +42,40 @@ public sealed class PenProfileResolver
     }
 
     /// <summary>
-    /// Finds the connected pen and resolves it. Prefers a device we recognise
-    /// (built-in or OTD) over an arbitrary digitizer.
+    /// The active pen. The pen whose reports are read (<see cref="ResolveActiveInput"/>) always wins, so what
+    /// is shown is what is read. Without one: a device we recognise (built-in or OTD), then an unlisted pen.
+    /// Kept for this resolver's snapshot, because probing opens devices.
     /// </summary>
-    public PenCapabilities ResolveConnected()
+    public PenCapabilities ResolveConnected() => _connected ??= FindConnected();
+
+    private PenCapabilities FindConnected()
     {
-        HidDevice? fallback = null;
+        if (ResolveActiveInput() is { } binding)
+            return KnownPenProfiles.ByPathKeyword[binding.DeviceKeyword];
+
         foreach (var device in Devices)
         {
-            // Path-keyword profiles first: integrated AES/I2C pens (WACF2200) have
-            // no normal VID/PID, so they are recognised by their device path.
-            var path = SafePath(device);
-            foreach (var (keyword, caps) in KnownPenProfiles.ByPathKeyword)
-                if (path.Contains(keyword, StringComparison.OrdinalIgnoreCase))
-                    return caps;
-
             int vid, pid;
             try { vid = device.VendorID; pid = device.ProductID; }
             catch { continue; }
 
             if (KnownPenProfiles.Profiles.ContainsKey((vid, pid)) || _otd.Find(vid, pid) is not null)
                 return Resolve(vid, pid, SafeName(device));
-
-            // Remember a plausible digitizer as a last resort.
-            if (fallback is null && LooksLikeDigitizer(device)) fallback = device;
         }
 
-        if (fallback is not null)
-            return GenericDigitizerProbe.Probe(fallback)
-                ?? Resolve(fallback.VendorID, fallback.ProductID, SafeName(fallback));
+        // The probe accepts only a top-level Pen collection, so touch screens, keyboards and mice are skipped.
+        foreach (var device in Devices)
+            if (GenericDigitizerProbe.Probe(device) is { } probed)
+                return probed;
 
         return new PenCapabilities(Localization.T("PenNotFound"), 0, 0, 0, 0, PenProfileSource.Unknown);
     }
 
     /// <summary>
     /// Lists the recognised pens currently connected — one entry per logical
-    /// device (a pen exposing several HID collections is collapsed to one). Only
-    /// pens we can identify (built-in or OTD) are listed; classifying an unknown
-    /// HID device as a pen needs the descriptor probe from the Generic level.
+    /// device (a pen exposing several HID collections is collapsed to one): those
+    /// we can identify (built-in or OTD) and unlisted ones the descriptor probe
+    /// accepts as a pen.
     /// </summary>
     public IReadOnlyList<PenCapabilities> ScanConnected()
     {
@@ -103,9 +104,9 @@ public sealed class PenProfileResolver
                 continue;
             }
 
-            // Unrecognised but looks like a pen: probe its descriptor so it still
-            // appears with a real button count.
-            if (LooksLikeDigitizer(device) && GenericDigitizerProbe.Probe(device) is { } probed)
+            // Unrecognised: probe its descriptor, so a pen still appears with a real
+            // button count. The path says nothing: a pen with one HID collection has no "col".
+            if (GenericDigitizerProbe.Probe(device) is { } probed)
                 found.TryAdd($"gen:{probed.Name}:{probed.ButtonCount}", probed);
         }
         return found.Values.ToList();
@@ -128,9 +129,6 @@ public sealed class PenProfileResolver
         }
         return null;
     }
-
-    private static bool LooksLikeDigitizer(HidDevice device) =>
-        SafePath(device).Contains("col", StringComparison.OrdinalIgnoreCase);
 
     private static string SafePath(HidDevice device)
     {
