@@ -37,6 +37,7 @@ and the settings window shows the command that installs them (this replaces the 
 lines again afterwards): `sudo sh ~/.local/share/SkyFeather/udev.sh`.
 One rule tags the program's virtual input device so that KWin does not count it as a mouse and can still enter
 tablet mode; a file that lacks only this line is not reported, so run the `sudo install` line above to get it.
+The tag reaches the virtual device when the device is made, so restart Sky Feather after installing the rules.
 
 Processes cargo starts (tests, `cargo run`) log into `target/logs`: `.cargo/config.toml` sets `SKY_FEATHER_LOG_DIR`. The installed app logs into `~/.local/share/SkyFeather/logs`.
 
