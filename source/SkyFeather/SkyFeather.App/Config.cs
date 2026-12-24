@@ -27,9 +27,9 @@ public sealed class Config
     /// what gets saved.</summary>
     public static Exception? ReadError { get; private set; }
 
-    // The word in the name under which the first save keeps the file it would replace;
-    // null when there is nothing to keep. Static like ReadError: a flag in the instance
-    // would be cloned and repeat this at every save.
+    // The word in the name under which the first save keeps the file it replaces (unread,
+    // ring or bad); null when there is nothing to keep. Static like ReadError: a flag in
+    // the instance would be cloned and repeat this at every save.
     private static string? _keepAs;
 
     public string Language { get; set; } = "EN";
@@ -57,7 +57,7 @@ public sealed class Config
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // Nothing is known to be wrong with the file: it stays where it is, and the
-            // first save moves it aside instead of replacing it.
+            // first save keeps it under another name.
             Log.Write("CONFIG", "Settings could not be read; defaults in use", ex);
             ReadError = ex;
             _keepAs = "unread";
@@ -71,17 +71,10 @@ public sealed class Config
         }
         catch (Exception ex)
         {
-            // The file is set aside, not lost: the next save would replace it. This
-            // is no first run, so nothing is switched on by default either.
-            Log.Write("CONFIG", "Invalid settings set aside; defaults loaded", ex);
-            try
-            {
-                File.Move(ConfigPath, $"{ConfigPath}.bad-{DateTime.Now:yyyyMMdd-HHmmss}", true);
-            }
-            catch (Exception moveError)
-            {
-                Log.Write("CONFIG", "Could not set the bad settings aside", moveError);
-            }
+            // The file stays where it is until the first save: without it the next start
+            // would count as a first run and switch on what the person had switched off.
+            Log.Write("CONFIG", "Invalid settings; defaults in use, the file is kept at the first save", ex);
+            _keepAs = "bad";
             return new Config();
         }
     }
@@ -177,23 +170,37 @@ public sealed class Config
             file.Write(Encoding.UTF8.GetBytes(ToJson()));
             file.Flush(true);
         }
-        if (_keepAs is not null)
+        if (_keepAs is null)
         {
-            // A file that could not be read, or whose ring was not taken over, is kept
-            // under another name. No File.Exists first, for the same reason as in Load.
-            try
+            File.Move(temporary, ConfigPath, true);
+            return;
+        }
+        // A file that could not be read, whose ring was not taken over, or that is not
+        // valid is kept under another name. It is COPIED there and synced first; only
+        // then the new file replaces settings.json in one move. At no moment is there no
+        // settings.json (the next start would take that for a first run), and a failure
+        // leaves it as it was. File.Replace is not used: it is not promised to be atomic,
+        // and one of its failures leaves the old file renamed.
+        var kept = $"{ConfigPath}.{_keepAs}-{DateTime.Now:yyyyMMdd-HHmmss}";
+        try
+        {
+            using (var old = new FileStream(ConfigPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var copy = File.Create(kept))
             {
-                var kept = $"{ConfigPath}.{_keepAs}-{DateTime.Now:yyyyMMdd-HHmmss}";
-                File.Move(ConfigPath, kept);
-                Log.Write("CONFIG", $"Previous settings kept as {Path.GetFileName(kept)}");
+                old.CopyTo(copy);
+                copy.Flush(true);
             }
-            catch (FileNotFoundException)
-            {
-            }
-            _keepAs = null;
-            ReadError = null;
+            Log.Write("CONFIG", $"Previous settings kept as {Path.GetFileName(kept)}");
+        }
+        catch (FileNotFoundException)
+        {
+            // There is no settings.json any more, so there is nothing to keep. No
+            // File.Exists first, for the same reason as in Load.
         }
         File.Move(temporary, ConfigPath, true);
+        // Only now: after a failure the next save tries again.
+        _keepAs = null;
+        ReadError = null;
     }
 
     /// <summary>The text that Save writes and Parse reads.</summary>
