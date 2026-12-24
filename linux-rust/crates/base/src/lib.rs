@@ -4,6 +4,7 @@
 pub mod app_paths;
 pub mod config;
 pub mod health;
+pub mod json_file;
 pub mod localization;
 pub mod log;
 pub mod pens;

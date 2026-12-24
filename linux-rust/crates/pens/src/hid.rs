@@ -367,3 +367,91 @@ mod tests {
         assert_eq!(d.input_items[0].usages, vec![0x0009_0001, 0x0009_0002]);
     }
 }
+
+#[cfg(test)]
+mod hid_random {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    const BASE: &[u8] = &[
+        0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x07, 0x09, 0x20, 0xA1, 0x00, 0x09, 0x42, 0x09, 0x44, 0x09, 0x5A,
+        0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02, 0xA4, 0x05, 0x01, 0x09, 0x30, 0x27, 0xFF, 0xFF,
+        0xFF, 0xFF, 0x77, 0xFF, 0xFF, 0xFF, 0xFF, 0x97, 0xFF, 0xFF, 0xFF, 0xFF, 0x81, 0x02, 0xB4, 0x1B, 0, 0, 0, 0,
+        0x2B, 0xFF, 0xFF, 0xFF, 0xFF, 0x81, 0x02, 0xC0, 0xC0,
+    ];
+    const SPANS: &[&[u8]] = &[
+        &[0x1B, 0xFF, 0xFF, 0xFF, 0xFF], &[0x2B, 0xFF, 0xFF, 0xFF, 0xFF], &[0xB4], &[0xA4], &[0xC0], &[0xA1, 0x01],
+        &[0xFE, 0xFF], &[0x19, 0x00], &[0x29, 0xFF], &[0x81, 0x02], &[0x97, 0xFF, 0xFF, 0xFF, 0xFF],
+    ];
+
+    fn mutate(rng: &mut Rng) -> Vec<u8> {
+        if rng.below(4) == 0 {
+            let n = rng.below(4097);
+            return (0..n).map(|_| rng.next() as u8).collect();
+        }
+        let mut d = BASE.to_vec();
+        for _ in 0..1 + rng.below(8) {
+            let at = rng.below(d.len() + 1);
+            let end = (at + rng.below(12)).min(d.len());
+            match rng.below(5) {
+                0 => d.truncate(at),
+                1 if at < d.len() => d[at] ^= 1 << rng.below(8),
+                2 => {
+                    let span = d[at..end].to_vec();
+                    d.splice(at..at, span);
+                }
+                3 => {
+                    d.drain(at..end);
+                }
+                _ => {
+                    let span = SPANS[rng.below(SPANS.len())];
+                    for _ in 0..1 + rng.below(20) {
+                        d.splice(at..at, span.iter().copied());
+                    }
+                }
+            }
+            d.truncate(4096);
+        }
+        d
+    }
+
+    fn check(d: &[u8], label: &str) {
+        let r = parse_report_descriptor(d);
+        let usages: usize = r.input_items.iter().map(|i| i.usages.len()).sum();
+        // 256 usages per two-byte Usage Maximum at the very most.
+        assert!(usages <= 128 * d.len(), "{label}: {usages} usages from {} bytes", d.len());
+        assert!(r.input_items.len() <= d.len() && r.application_usages.len() <= d.len(), "{label}");
+    }
+
+    #[test]
+    fn mutated_descriptors_never_panic_or_explode() {
+        let start = std::time::Instant::now();
+        let mut rng = Rng(0x5EED_0001);
+        for case in 0..20_000 {
+            let d = mutate(&mut rng);
+            check(&d, &format!("seed 5EED0001 case {case} {d:02X?}"));
+        }
+        // The worst 4096 bytes the kernel would pass on.
+        let mut worst = vec![0x19, 0x00];
+        while worst.len() + 4 <= 4096 {
+            worst.extend([0x29, 0xFF]);
+        }
+        worst.extend([0x81, 0x02]);
+        let r = parse_report_descriptor(&worst);
+        println!("worst case usages: {}", r.input_items[0].usages.len());
+        check(&worst, "worst");
+        assert!(start.elapsed().as_secs() < 60, "slow: {:?}", start.elapsed());
+    }
+}

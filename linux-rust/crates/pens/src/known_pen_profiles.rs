@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use sky_feather_base::{app_paths, log};
+use sky_feather_base::{app_paths, json_file, log};
 
 use crate::device_profile::DeviceProfileDto;
 use crate::{PenCapabilities, PenProfileSource, PenReportLayout};
@@ -165,9 +165,10 @@ fn load_profiles_from(directory: &Path) -> Vec<DeviceProfileDto> {
         .collect();
     files.sort();
     for file in files {
-        let loaded = std::fs::read_to_string(&file)
-            .map_err(|e| e.to_string())
-            .and_then(|text| parse_profile(&text));
+        let loaded = std::fs::read(&file).map_err(|e| e.to_string()).and_then(|bytes| {
+            let text = std::str::from_utf8(json_file::text(&bytes)).map_err(|e| e.to_string())?;
+            parse_profile(text)
+        });
         match loaded {
             Ok(dto) => result.push(dto),
             Err(err) => log::write_err("PROFILE", &format!("Failed to load profile {}", file.display()), &err),
@@ -229,5 +230,108 @@ mod tests {
             assert_ne!(bad, good, "{from} is not in the profile");
             assert!(parse_profile(&bad).is_err(), "accepted with {to}");
         }
+    }
+}
+
+#[cfg(test)]
+mod profile_random {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    const BASES: [&str; 4] = [
+        include_str!("../../../Profiles/elan2513.json"),
+        include_str!("../../../Profiles/elan9008.json"),
+        include_str!("../../../Profiles/elan9009.json"),
+        include_str!("../../../Profiles/wacf2200.json"),
+    ];
+    const ATOMS: &[&str] = &[
+        "0", "-1", "1", "255", "256", "4095", "4096", "65535", "2147483647", "2147483648", "4294967295",
+        "9007199254740993", "1e308", "1e999", "-0.0", "2.5", "\"7\"", "null", "[[[[]]]]", "{}", "true", "\"\"",
+        "\"é\"", ",", "}", "{", "\"TIPMASK\": 0,", "\u{feff}",
+    ];
+
+    fn mutate(rng: &mut Rng) -> String {
+        if rng.below(8) == 0 {
+            let n = rng.below(4097);
+            let bytes: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
+            return String::from_utf8_lossy(&bytes).into_owned();
+        }
+        let mut t: Vec<char> = BASES[rng.below(4)].chars().collect();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(t.len() + 1);
+            let end = (at + rng.below(30)).min(t.len());
+            match rng.below(6) {
+                0 => t.truncate(at),
+                1 => {
+                    let span = t[at..end].to_vec();
+                    t.splice(at..at, span);
+                }
+                2 => {
+                    t.drain(at..end);
+                }
+                3 => {
+                    let atom = ATOMS[rng.below(ATOMS.len())];
+                    t.splice(at..at, atom.chars());
+                }
+                _ => {
+                    // Replace one number by an atom.
+                    if let Some(first) = (at..t.len()).find(|&i| t[i].is_ascii_digit() && i > 0 && t[i - 1] == ' ') {
+                        let last = (first..t.len()).find(|&i| !t[i].is_ascii_digit()).unwrap_or(t.len());
+                        t.splice(first..last, ATOMS[rng.below(ATOMS.len())].chars());
+                    }
+                }
+            }
+        }
+        t.into_iter().collect()
+    }
+
+    #[test]
+    fn mutated_profiles_never_panic_and_accepted_ones_follow_the_rules() {
+        let mut rng = Rng(0x5EED_0002);
+        let mut accepted = 0;
+        for case in 0..20_000 {
+            let text = mutate(&mut rng);
+            let Ok(dto) = parse_profile(&text) else { continue };
+            accepted += 1;
+            let r = &dto.report;
+            let ok = |o: i32| (1..4096).contains(&o);
+            assert!(
+                r.tip_mask != 0
+                    && ok(r.status_byte_offset)
+                    && ok(r.x_offset)
+                    && ok(r.y_offset)
+                    && (r.pressure_offset == -1 || ok(r.pressure_offset))
+                    && dto.max_x > 0
+                    && dto.max_y > 0
+                    && dto.max_pressure >= 0
+                    && dto.path_keyword.trim().len() >= 3,
+                "seed 5EED0002 case {case}: {text}"
+            );
+        }
+        println!("accepted {accepted}");
+    }
+
+    /// Windows' File.ReadAllText, which the original used, drops a byte order mark.
+    #[test]
+    fn a_user_profile_with_a_byte_order_mark_is_read() {
+        let dir = std::env::temp_dir().join(format!("sf-profile-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pen.json"), format!("\u{feff}{}", BASES[1])).unwrap();
+        let loaded = load_profiles_from(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(loaded.len(), 1);
     }
 }

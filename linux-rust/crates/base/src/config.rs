@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::health::{self, Problem};
+use crate::json_file;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -133,7 +134,7 @@ impl Config {
 
     /// The settings in `bytes`, read from `path`; bytes that do not parse are set aside.
     fn parse(path: &Path, bytes: &[u8], keep: &mut Option<Keep>) -> Config {
-        match serde_json::from_slice::<Config>(bytes) {
+        match serde_json::from_slice::<Config>(json_file::text(bytes)) {
             Ok(mut loaded) => {
                 let defaults = default_radial();
                 if loaded.radial.len() != defaults.len() {
@@ -220,11 +221,17 @@ fn keep_old(path: &Path, keep: &mut Option<Keep>) -> std::io::Result<Option<Path
         }
         Some(Keep::Ring) => {
             let copy = dated_path(path, "ring", now);
-            fs::copy(path, &copy).map(|_| {
-                let message = format!("The ring of another length is kept in {}", copy.display());
-                crate::log::write("CONFIG", &message);
-                None
-            })
+            match fs::copy(path, &copy) {
+                Ok(_) => {
+                    // On the disk before the rename over the original: a power cut must not leave an empty copy
+                    // next to the new file. Its errors never mean "the original is gone", so they leave here.
+                    sync_with_folder(&copy)?;
+                    let message = format!("The ring of another length is kept in {}", copy.display());
+                    crate::log::write("CONFIG", &message);
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            }
         }
     };
     let moved = match done {
@@ -234,6 +241,13 @@ fn keep_old(path: &Path, keep: &mut Option<Keep>) -> std::io::Result<Option<Path
     };
     *keep = moved.clone().map(Keep::MovedTo);
     Ok(moved)
+}
+
+/// Syncs the file and the folder that names it.
+fn sync_with_folder(file: &Path) -> std::io::Result<()> {
+    fs::File::open(file)?.sync_all()?;
+    if let Some(parent) = file.parent() { fs::File::open(parent)?.sync_all()?; }
+    Ok(())
 }
 
 /// `<name>.bad-<YYYYMMDD-HHMMSS>` next to the settings file.
@@ -731,5 +745,149 @@ mod tests {
         assert_eq!(written["Radial"][2]["Kind"], "None");
         assert_eq!(written["LowerButton"]["FutureField"], true);
         assert_eq!(written["Radial"][2]["FutureField"], "x");
+    }
+}
+
+#[cfg(test)]
+mod config_random {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+        fn text(&mut self) -> String {
+            const CHARS: &[char] =
+                &['a', 'Z', '+', '"', '\\', '\n', '\r', '\t', '\0', '\u{1}', 'é', 'ї', '☃', '\u{2028}', '😀', ' ', '\u{feff}'];
+            (0..self.below(7)).map(|_| CHARS[self.below(CHARS.len())]).collect()
+        }
+        fn kind(&mut self) -> ActionKind {
+            [ActionKind::None, ActionKind::Keys, ActionKind::ScreenClip, ActionKind::RadialMenu, ActionKind::RightClick]
+                [self.below(5)]
+        }
+        fn binding(&mut self) -> ButtonBinding {
+            let (name, value) = (self.text(), self.text());
+            ButtonBinding::new(&name, self.kind(), &value)
+        }
+    }
+
+    fn random_config(rng: &mut Rng) -> Config {
+        let radial = default_radial()
+            .into_iter()
+            .map(|d| {
+                let b = rng.binding();
+                RadialBinding::new(&d.position, &b.name, b.kind, &b.value)
+            })
+            .collect();
+        Config {
+            version: rng.next() as i32,
+            auto_start_enabled: rng.below(2) == 0,
+            language: rng.text(),
+            system_title_bar: rng.below(2) == 0,
+            pressure_preset: rng.next() as i32,
+            pressure_custom: rng.below(2) == 0,
+            lower_button: rng.binding(),
+            upper_button: rng.binding(),
+            lower_button_hold: rng.binding(),
+            upper_button_hold: rng.binding(),
+            hold_delay_ms: 100 + rng.below(1901) as u32,
+            radial_center: rng.binding(),
+            radial,
+            ..Config::default()
+        }
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sf-config-random-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn text_of(c: &Config) -> String {
+        serde_json::to_string_pretty(c).unwrap()
+    }
+
+    #[test]
+    fn a_saved_config_loads_the_same() {
+        let dir = dir("roundtrip");
+        let path = dir.join("settings.json");
+        let mut rng = Rng(0x5EED_0005);
+        for case in 0..400 {
+            let config = random_config(&mut rng);
+            let text = text_of(&config);
+            config.write_to(&path, &mut None).unwrap();
+            let (loaded, _) = Config::load_from(&path, &mut None);
+            assert!(loaded.recovered_from.is_none(), "seed 5EED0005 case {case}: {text}");
+            assert_eq!(text_of(&loaded), text, "seed 5EED0005 case {case}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_mutated_file_loads_into_values_the_program_accepts() {
+        const ATOMS: &[&str] = &[
+            "0", "-1", "99", "4294967295", "9007199254740993", "1e308", "-0.0", "250.0", "\"7\"", "null", "[[[[]]]]",
+            "{}", "[]", ",", "}", "{", "\"Radial\": [],", "\"HoldDelayMs\": 5,",
+        ];
+        let dir = dir("mutated");
+        let path = dir.join("settings.json");
+        let mut rng = Rng(0x5EED_0006);
+        let (mut kept, mut set_aside) = (0, 0);
+        for case in 0..1_500 {
+            let mut t: Vec<char> = text_of(&random_config(&mut rng)).chars().collect();
+            for _ in 0..1 + rng.below(3) {
+                let at = rng.below(t.len() + 1);
+                let end = (at + rng.below(40)).min(t.len());
+                match rng.below(4) {
+                    0 => t.truncate(at),
+                    1 => {
+                        let span = t[at..end].to_vec();
+                        t.splice(at..at, span);
+                    }
+                    2 => {
+                        t.drain(at..end);
+                    }
+                    _ => {
+                        t.splice(at..end, ATOMS[rng.below(ATOMS.len())].chars());
+                    }
+                }
+            }
+            let text: String = t.into_iter().collect();
+            fs::write(&path, &text).unwrap();
+            let (c, _) = Config::load_from(&path, &mut None);
+            assert!(c.radial.len() == 8 && (100..=2000).contains(&c.hold_delay_ms), "case {case}: {text}");
+            match &c.recovered_from {
+                Some(backup) => {
+                    set_aside += 1;
+                    assert_eq!(fs::read_to_string(backup).unwrap(), text, "case {case}");
+                    let _ = fs::remove_file(backup);
+                }
+                None => kept += 1,
+            }
+        }
+        println!("kept {kept} set aside {set_aside}");
+        fs::write(&path, [0xFF, 0xFE, 0x00]).unwrap();
+        assert!(Config::load_from(&path, &mut None).0.recovered_from.is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Windows' File.ReadAllText, which the original used, drops a byte order mark.
+    #[test]
+    fn a_settings_file_with_a_byte_order_mark_is_read() {
+        let dir = dir("bom");
+        let path = dir.join("settings.json");
+        fs::write(&path, format!("\u{feff}{}", text_of(&Config { language: "RU".into(), ..Config::default() }))).unwrap();
+        let (c, _) = Config::load_from(&path, &mut None);
+        let _ = fs::remove_dir_all(dir);
+        assert!(c.recovered_from.is_none(), "a valid file with the mark was set aside: {:?}", c.recovered_from);
+        assert_eq!(c.language, "RU");
     }
 }
