@@ -287,7 +287,7 @@ fn start_worker(
         Ok(handle) => Some(handle),
         Err(e) => {
             log::write_err("RADIAL", "cannot start the radial menu thread", &e);
-            health::report(Problem::RadialMenu, e.to_string());
+            health::report(Problem::RadialMenu, format!("its thread did not start: {e}"));
             None
         }
     };
@@ -332,7 +332,7 @@ fn thread_main(
     };
     let mut event_loop: EventLoop<RadialWindow> = match EventLoop::try_new() {
         Ok(event_loop) => event_loop,
-        Err(e) => return unavailable("radial menu event loop", &e.to_string()),
+        Err(e) => return unavailable("radial menu event loop", &format!("its event loop did not start: {e}")),
     };
     let signal = event_loop.get_signal();
     let handle = event_loop.handle();
@@ -351,7 +351,7 @@ fn thread_main(
                 .map_err(|e| e.to_string())
         });
     if let Err(e) = wired {
-        return unavailable(&format!("event loop setup failed: {e}"), &e);
+        return unavailable(&format!("event loop setup failed: {e}"), &format!("its event loop did not start: {e}"));
     }
     serving.store(true, Ordering::SeqCst);
     health::clear(Problem::RadialMenu);
@@ -377,8 +377,8 @@ fn serve<D>(event_loop: &mut EventLoop<'_, D>, data: &mut D, conn: &Connection) 
         }
     });
     match backend.last_error() {
-        Some(error) => Err(format!("wayland connection: {error}")),
-        None => result.map_err(|e| e.to_string()),
+        Some(error) => Err(format!("the Wayland connection was lost: {error}")),
+        None => result.map_err(|e| format!("its event loop failed: {e}")),
     }
 }
 

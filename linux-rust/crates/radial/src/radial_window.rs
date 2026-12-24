@@ -391,7 +391,7 @@ impl RadialWindow {
         let compositor = CompositorState::bind(&globals, &qh)
             .map_err(|e| format!("wl_compositor unavailable: {e}"))?;
         let layer_shell =
-            LayerShell::bind(&globals, &qh).map_err(|e| format!("layer-shell unavailable: {e}"))?;
+            LayerShell::bind(&globals, &qh).map_err(|e| format!("no Wayland layer-shell: {e}"))?;
         let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm unavailable: {e}"))?;
         let pool = SlotPool::new((SIZE * SIZE) as usize * 4, &shm)
             .map_err(|e| format!("shm pool: {e}"))?;

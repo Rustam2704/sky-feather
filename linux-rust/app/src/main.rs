@@ -104,7 +104,18 @@ fn has_argument(args: &[String], name: &str) -> bool {
     args.iter().any(|argument| argument.eq_ignore_ascii_case(name))
 }
 
+/// A note that the updater words in English for every language: the key of its text and what follows the text.
+fn worded_note(note: &str) -> Option<(&'static str, String)> {
+    if let Some(reason) = note.strip_prefix(updater::UPDATE_FAILED_NOTE) {
+        return Some(("UpdateFailed", reason.to_string()));
+    }
+    (note == updater::UP_TO_DATE_NOTE).then(|| ("UpdateUpToDate", update_service::current_version().to_string()))
+}
+
 fn update_note_text(note: &str) -> String {
+    if let Some((key, rest)) = worded_note(note) {
+        return format!("{}{rest}", t(key));
+    }
     let Some((kind, version)) = note.split_once(' ') else { return note.to_string() };
     let key = match kind {
         "updated" => "UpdateDone",
@@ -339,6 +350,12 @@ mod update_note_tests {
         assert_eq!(update_note_text("updated 2.0"), t("UpdateDone").replace("{0}", "2.0"));
         assert_eq!(update_note_text("back 1.0"), t("UpdateBackDone").replace("{0}", "1.0"));
         assert_eq!(update_note_text("came-back 1.0"), t("UpdateCameBack").replace("{0}", "1.0"));
+        assert_eq!(update_note_text("Update failed: network failed"), format!("{}network failed", t("UpdateFailed")));
+        let current = format!("{}{}", t("UpdateUpToDate"), update_service::current_version());
+        assert_eq!(update_note_text("Already up to date"), current);
+        // By the key: the English text is the same as the note.
+        assert_eq!(worded_note("Update failed: network failed"), Some(("UpdateFailed", "network failed".to_string())));
+        assert_eq!(worded_note("Already up to date").map(|(key, _)| key), Some("UpdateUpToDate"));
         assert_eq!(update_note_text("from an older updater"), "from an older updater");
     }
 }

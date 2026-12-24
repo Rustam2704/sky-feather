@@ -559,19 +559,24 @@ pub fn update(mode: Mode, env: &dyn Fn(&str) -> Option<OsString>, exe: &Path, ma
     }
 }
 
+/// Two notes of `result_note` as they go to the copy started next, which may be older or newer than this
+/// one: the words stay as they are, and the copy that shows them puts them into its language.
+pub(crate) const UPDATE_FAILED_NOTE: &str = "Update failed: ";
+pub(crate) const UP_TO_DATE_NOTE: &str = "Already up to date";
+
 fn result_note(mode: Mode, events: &[Event], result: &Result<(), String>) -> String {
     if let Err(error) = result {
         let one_line = error.split_whitespace().collect::<Vec<_>>().join(" ");
-        return format!("Update failed: {}", one_line.chars().take(200).collect::<String>());
+        return format!("{UPDATE_FAILED_NOTE}{}", one_line.chars().take(200).collect::<String>());
     }
     if events.iter().any(|event| matches!(event, Event::UpToDate { .. })) {
-        return "Already up to date".into();
+        return UP_TO_DATE_NOTE.into();
     }
     if let Some(version) = events.iter().find_map(|event| match event {
         Event::NoBuild { version } => Some(version),
         _ => None,
     }) {
-        return format!("Update failed: no build for this platform in {version}");
+        return format!("{UPDATE_FAILED_NOTE}no build for this platform in {version}");
     }
     if let Some(label) = events.iter().rev().find_map(|event| match event {
         Event::Current { label, .. } => Some(label),
@@ -580,7 +585,7 @@ fn result_note(mode: Mode, events: &[Event], result: &Result<(), String>) -> Str
         let version = label.split_whitespace().next().unwrap_or(label);
         return format!("{} {version}", if mode == Mode::Back { "back" } else { "updated" });
     }
-    "Update failed: no result was reported".into()
+    format!("{UPDATE_FAILED_NOTE}no result was reported")
 }
 
 pub fn start_detached(args: &[&str]) -> Result<(), String> {

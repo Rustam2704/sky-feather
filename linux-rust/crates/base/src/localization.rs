@@ -71,6 +71,16 @@ static TEXT: &[(&str, [&str; 3])] = &[
     ("UpperHoldTarget", ["Upper side button — hold", "Верхня бічна кнопка — утримання", "Верхняя боковая кнопка — удержание"]),
     ("HoldHint", ["Keys stay pressed while the button is held. Mouse buttons: LMB, RMB, MMB (e.g. ALT+RMB).", "Клавіші натиснуті, поки кнопку утримують. Кнопки миші: LMB, RMB, MMB (напр. ALT+RMB).", "Клавиши нажаты, пока кнопку удерживают. Кнопки мыши: LMB, RMB, MMB (напр. ALT+RMB)."]),
     ("Center", ["center", "центр", "центр"]),
+    // The keys of the eight sectors are the position names of the settings file: the caller hands such a name
+    // to `t`, which returns one it does not know as it is.
+    ("North", ["top", "угорі", "сверху"]),
+    ("NorthEast", ["top right", "угорі праворуч", "сверху справа"]),
+    ("East", ["right", "праворуч", "справа"]),
+    ("SouthEast", ["bottom right", "унизу праворуч", "снизу справа"]),
+    ("South", ["bottom", "унизу", "снизу"]),
+    ("SouthWest", ["bottom left", "унизу ліворуч", "снизу слева"]),
+    ("West", ["left", "ліворуч", "слева"]),
+    ("NorthWest", ["top left", "угорі ліворуч", "сверху слева"]),
     ("PressureLive", ["Pressure", "Тиск", "Давление"]),
     ("SettingsSaved", ["Settings saved: ", "Налаштування збережено: ", "Настройки сохранены: "]),
     ("BindingSaved", ["Binding saved", "Призначення збережено", "Назначение сохранено"]),
@@ -78,11 +88,11 @@ static TEXT: &[(&str, [&str; 3])] = &[
     ("EditCenter", ["Edit center: ", "Змінити центр: ", "Изменить центр: "]),
     ("NoPens", ["No recognized pens found", "Розпізнаних пер не знайдено", "Опознанных перьев не найдено"]),
     ("Updated", ["Updated", "Оновлено", "Обновлено"]),
-    ("Devices", ["devices", "пристроїв", "устройств"]),
+    ("Devices", ["{0} devices", "пристроїв: {0}", "устройств: {0}"]),
     ("SyncDownloading", ["Downloading the OpenTabletDriver pen database…", "Завантаження бази пер OpenTabletDriver…", "Загрузка базы перьев OpenTabletDriver…"]),
     ("SyncParsing", ["Parsing configurations…", "Обробка конфігурацій…", "Разбор конфигураций…"]),
     ("SyncProcessed", ["Devices processed: {0}…", "Оброблено пристроїв: {0}…", "Обработано устройств: {0}…"]),
-    ("SyncComplete", ["Pen database updated: {0} devices", "Базу пер оновлено: {0} пристроїв", "База перьев обновлена: {0} устройств"]),
+    ("SyncComplete", ["Pen database updated: {0} devices", "Базу пер оновлено, пристроїв: {0}", "База перьев обновлена, устройств: {0}"]),
     ("SyncFailed", ["Synchronization failed: ", "Синхронізація не вдалася: ", "Синхронизация не удалась: "]),
     ("BuiltinProfile", ["built-in profile", "вбудований профіль", "встроенный профиль"]),
     ("Descriptor", ["descriptor", "дескриптор", "дескриптор"]),
@@ -90,12 +100,12 @@ static TEXT: &[(&str, [&str; 3])] = &[
     ("ButtonsUnsupported", ["side buttons not supported", "бічні кнопки не підтримуються", "боковые кнопки не поддерживаются"]),
     ("ButtonsShort", ["btn.", "кн.", "кн."]),
     ("DbOfferTitle", ["Sky Feather — feathers database", "Sky Feather — база пер", "Sky Feather — база перьев"]),
-    ("DbOfferBody", ["Download the OpenTabletDriver pen database? It names more pens in the list of detected pens; side buttons work only with the pens Sky Feather has a built-in profile for. You can do this later from the Pen database menu.", "Завантажити базу пер OpenTabletDriver? З нею у списку виявлених пер буде більше назв; бічні кнопки працюють лише з перами, для яких у Sky Feather є вбудований профіль. Пізніше це можна зробити через меню «База пер».", "Скачать базу перьев OpenTabletDriver? С ней в списке обнаруженных перьев будет больше названий; боковые кнопки работают только с перьями, для которых в Sky Feather есть встроенный профиль. Позже это можно сделать через меню «База перьев»."]),
+    ("DbOfferBody", ["Download the OpenTabletDriver pen database? It names more pens in the list of detected pens; side buttons work only with the pens Sky Feather has a built-in profile for. You can do this later from the Feathers database menu.", "Завантажити базу пер OpenTabletDriver? З нею у списку виявлених пер буде більше назв; бічні кнопки працюють лише з перами, для яких у Sky Feather є вбудований профіль. Пізніше це можна зробити через меню «База пер».", "Скачать базу перьев OpenTabletDriver? С ней в списке обнаруженных перьев будет больше названий; боковые кнопки работают только с перьями, для которых в Sky Feather есть встроенный профиль. Позже это можно сделать через меню «База перьев»."]),
     ("ButtonsRawInput", ["Side buttons via Linux hidraw", "Бічні кнопки через Linux hidraw", "Боковые кнопки через Linux hidraw"]),
     ("ButtonsRegisterFailed", ["hidraw registration failed", "Реєстрація hidraw не вдалася", "Регистрация hidraw не удалась"]),
     ("StartFailed", ["Sky Feather could not start: {0}.\nThe log has the details.", "Sky Feather не вдалося запустити: {0}.\nПодробиці в журналі.", "Sky Feather не удалось запустить: {0}.\nПодробности в журнале."]),
     ("ExitApp", ["Exit", "Вийти", "Выход"]),
-    ("ProgramMissing", ["No such file. Choose the program with Browse, or leave the field empty for a screenshot.", "Такого файлу немає. Виберіть програму кнопкою «Огляд» або залиште поле порожнім для знімка екрана.", "Такого файла нет. Выберите программу кнопкой «Обзор» или оставьте поле пустым для снимка экрана."]),
+    ("ProgramMissing", ["No such file. Give one full path without arguments, or nothing for a screenshot.", "Такого файлу немає. Потрібен повний шлях без аргументів; порожнє поле — знімок екрана.", "Такого файла нет. Нужен полный путь без аргументов; пустое поле — снимок экрана."]),
     ("ChordInvalid", ["Unknown or missing key. Use names like CTRL+Z, ALT+RMB or F5, joined with +.", "Невідома або пропущена клавіша. Пишіть, наприклад, CTRL+Z, ALT+RMB або F5 через +.", "Неизвестная или пропущенная клавиша. Пишите, например, CTRL+Z, ALT+RMB или F5 через +."]),
     ("RadialMenu", ["Radial Menu", "Радіальне меню", "Радиальное меню"]),
     ("SettingsSaveFailed", ["Could not save settings: ", "Не вдалося зберегти налаштування: ", "Не удалось сохранить настройки: "]),
@@ -106,18 +116,20 @@ static TEXT: &[(&str, [&str; 3])] = &[
     ("UpdateEndedRunning", ["The update ended and this copy kept running; the log has the details.", "Оновлення завершилося, а ця копія продовжує працювати; подробиці в журналі.", "Обновление завершилось, а эта копия продолжает работать; подробности в журнале."]),
     ("UpdateUntracked", ["The update was started, but its outcome will not be reported: ", "Оновлення запущено, але про його результат не буде повідомлено: ", "Обновление запущено, но о его результате не будет сообщено: "]),
     // Lasting problems (health.rs), shown next to the status message.
-    ("HealthRadialMenu", ["Radial menu unavailable: no Wayland layer-shell", "Радіальне меню недоступне: немає Wayland layer-shell", "Радиальное меню недоступно: нет Wayland layer-shell"]),
+    ("HealthRadialMenu", ["Radial menu unavailable", "Радіальне меню недоступне", "Радиальное меню недоступно"]),
     ("HealthVirtualInput", ["Cannot send keys: /dev/uinput is not writable", "Не можу надсилати клавіші: /dev/uinput недоступний", "Не могу отправлять клавиши: /dev/uinput недоступен"]),
     ("HealthPenReader", ["Pen is not read", "Перо не читається", "Перо не читается"]),
     ("HealthCompositorBinding", ["Pen-to-screen binding unavailable", "Прив'язка пера до екрана недоступна", "Привязка пера к экрану недоступна"]),
     ("HealthOutsideClick", ["Click outside does not close the menu: no access to mouse/touchpad", "Клік поза меню не закриває його: немає доступу до миші/тачпада", "Клик мимо меню не закрывает его: нет доступа к мыши/тачпаду"]),
     ("HealthConfig", ["Settings file unreadable, defaults in use; old file kept as", "Файл налаштувань не читається, діють типові; старий збережено як", "Файл настроек не читается, действуют стандартные; старый сохранён как"]),
-    ("HealthConfigUnread", ["Settings file cannot be read, defaults in use", "Файл налаштувань не вдається прочитати, діють типові", "Файл настроек не удаётся прочитать, действуют стандартные"]),
+    ("HealthConfigUnread", ["Could not read the settings, so the defaults are in use for now; at the first save your file is kept as", "Не вдалося прочитати налаштування, тому поки діють типові; під час першого збереження ваш файл залишиться під назвою", "Не удалось прочитать настройки, поэтому пока действуют стандартные; при первом сохранении ваш файл останется под именем"]),
+    ("HealthConfigBad", ["The settings file is damaged, so the defaults are in use for now; at the first save your file is kept as", "Файл налаштувань пошкоджено, тому поки діють типові; під час першого збереження ваш файл залишиться під назвою", "Файл настроек повреждён, поэтому пока действуют стандартные; при первом сохранении ваш файл останется под именем"]),
+    ("HealthConfigRing", ["The radial menu in the settings file does not have 8 sectors, so the default one is in use for now; at the first save your file is kept as", "Радіальне меню у файлі налаштувань має не 8 секторів, тому поки діє типове; під час першого збереження ваш файл залишиться під назвою", "Радиальное меню в файле настроек имеет не 8 секторов, поэтому пока действует стандартное; при первом сохранении ваш файл останется под именем"]),
     ("HealthConfigSave", ["Settings could not be saved at start", "Не вдалося зберегти налаштування під час запуску", "Не удалось сохранить настройки при запуске"]),
     ("HealthUdevRules", ["Access rules needed, run", "Потрібні правила доступу, виконайте", "Нужны правила доступа, выполните"]),
     ("HealthBindingWatch", ["A new pen screen setting applies only when the pen comes near or on Refresh", "Нове налаштування екрана пера діє лише з наближенням пера або після «Оновити»", "Новая настройка экрана пера действует только при поднесении пера или после «Обновить»"]),
     ("HealthActionThread", ["A button action did not start: the system refused a new thread", "Дію кнопки не запущено: система не дала створити потік", "Действие кнопки не запущено: система не дала создать поток"]),
-    ("HealthResumeWatch", ["Wake from sleep is not noticed; if a pen button misbehaves, press Refresh or restart", "Пробудження зі сну не помічається; якщо кнопка пера збоїть, натисніть «Оновити» або перезапустіть", "Пробуждение из сна не замечается; если кнопка пера сбоит, нажмите «Обновить» или перезапустите"]),
+    ("HealthResumeWatch", ["Wake from sleep is not noticed; if a pen button misbehaves after it, restart the program", "Пробудження зі сну не помічається; якщо після нього кнопка пера збоїть, перезапустіть програму", "Пробуждение из сна не замечается; если после него кнопка пера сбоит, перезапустите программу"]),
     ("UnknownStylus", ["Unknown stylus", "Невідомий стилус", "Неизвестный стилус"]),
     ("PenNotFound", ["No pen found", "Перо не знайдено", "Перо не найдено"]),
     ("Stylus", ["Stylus", "Стилус", "Стилус"]),
@@ -129,6 +141,7 @@ static TEXT: &[(&str, [&str; 3])] = &[
     ("UpdateNoBuild", ["Version {0} has no build for this computer", "Для цього комп’ютера немає збірки {0}", "Для этого компьютера нет сборки {0}"]),
     ("UpdateNoLinuxRelease", ["No Linux update has been published yet", "Оновлення для Linux ще не опубліковано", "Обновление для Linux ещё не опубликовано"]),
     ("UpdateStarting", ["Updating to {0}: the window will close and open again", "Оновлення до {0}: вікно закриється й відкриється знову", "Обновление до {0}: окно закроется и откроется снова"]),
+    ("UpdateBackStarting", ["Going back to {0}: the window will close and open again", "Повернення до {0}: вікно закриється й відкриється знову", "Возврат к {0}: окно закроется и откроется снова"]),
     ("UpdateDone", ["Updated to version {0}", "Оновлено до версії {0}", "Обновлено до версии {0}"]),
     ("UpdateBackDone", ["Back on version {0}", "Повернуто версію {0}", "Возвращена версия {0}"]),
     ("UpdateCameBack", ["The new version did not start; version {0} is back", "Нова версія не запустилась; повернуто {0}", "Новая версия не запустилась; возвращена {0}"]),
@@ -143,3 +156,18 @@ static TEXT: &[(&str, [&str; 3])] = &[
     ("Close", ["Close", "Закрити", "Закрыть"]),
 
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_key_is_unique_and_its_three_texts_take_the_same_values() {
+        let mut keys = std::collections::HashSet::new();
+        for (key, texts) in TEXT {
+            assert!(keys.insert(key), "'{key}' is twice in the table");
+            let [en, ua, ru] = texts.map(|text| ["{0}", "{1}"].map(|place| text.contains(place)));
+            assert_eq!((ua, ru), (en, en), "placeholders of '{key}'");
+        }
+    }
+}
