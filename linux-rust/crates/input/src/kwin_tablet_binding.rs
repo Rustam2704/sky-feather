@@ -12,12 +12,12 @@
 //! leave that file as it was, the pen coming into range of a digitizer ([`request_refresh`]):
 //! the binding is read when it is about to be needed.
 //!
-//! The pen's screen is identified by the UUID KWin saved for it (`OutputUuid=` in `kcminputrc`),
-//! not by `outputName`. That name can be empty although KWin draws on the right screen (a pen that
-//! KWin adds while its screen is off gets the screen back by UUID, its name on the bus stays empty;
-//! KWin 6.8.4, `Connection::applyScreenToDevice`), and it stays stale after the monitor comes back on
-//! another connector. The connector KWin saved with the UUID in `kwinoutputconfig.json` goes stale the
-//! same way. So the connector that holds that monitor now is found by its EDID ([`current_output`]).
+//! The pen's screen is found in KWin's own order: the UUID KWin saved for it (`OutputUuid=` in
+//! `kcminputrc`), then `outputName`, so the menu opens where the pen draws. The name alone is not
+//! enough: it can be empty although KWin draws on the right screen (a pen that KWin adds while its
+//! screen is off gets the screen back by UUID, its name on the bus stays empty; KWin 6.8.4,
+//! `Connection::applyScreenToDevice`), and it stays stale after the monitor comes back on another
+//! connector. The monitor behind the UUID is found by its EDID ([`current_output`]).
 //!
 //! KWin may not be on the bus yet when the app starts (login) or may restart: `start`
 //! does not fail for that. It subscribes to `NameOwnerChanged` of `org.kde.KWin`, so
@@ -337,29 +337,36 @@ fn saved_uuid<'a>(devices: &'a str, vendor: i32, product: i32, name: &str) -> Op
         .filter(|uuid| !uuid.is_empty())
 }
 
-/// The connector that has the monitor of the saved `uuid` now. `bus_name` is KWin's `outputName`,
-/// `outputs` is `kwinoutputconfig.json`, `monitors` are the connected ones (connector, EDID hash).
+/// The connector KWin binds the pen to. `bus_name` is KWin's `outputName`, `uuid` the saved
+/// `OutputUuid`, `outputs` is `kwinoutputconfig.json`, `monitors` are the connected ones (connector,
+/// EDID hash).
 ///
-/// Neither `bus_name` nor the entry's `connectorName` is trusted: KWin keeps both when the monitor
-/// comes back on another connector, and another monitor may hold the old one. The EDID decides.
-/// Among connectors with the same EDID (identical monitors) the entry's own wins, as KWin tells them
-/// apart by the connector, then `bus_name`. When no connector has it, the screen is not connected and
-/// the UUID itself is returned: no output is called so, so the mapper treats the pen as bound to an
-/// absent output (its policy applies) instead of taking a foreign monitor.
+/// The order is KWin's (6.8.4, `Connection::applyScreenToDevice`), right or wrong, so that the menu
+/// opens where the pen draws:
+/// `if (!device->outputUuid().isEmpty())` the output with that uuid, then
+/// `if (!deviceOutput && !device->outputName().isEmpty())` the output with that name.
+///
+/// 1. The monitor the UUID stands for, found by its EDID: on the connector its entry names, else on
+///    the only connector with that EDID, unless another saved entry has the same EDID (identical
+///    monitors: that connector is, or may be, the twin). KWin saves the entry at every hotplug, so
+///    its connector and EDID are current for a connected monitor and stale only for an absent one.
+/// 2. Else `bus_name`: KWin binds by that name whatever monitor is there.
+/// 3. Else the UUID itself: no output is called so, so the mapper treats the pen as bound to an
+///    absent output (its policy applies).
 ///
 /// Without an entry `bus_name` stays. Without an EDID hash in the entry, or with no monitor listed,
 /// nothing can be decided: `bus_name`, or the entry's connector when that is empty.
 fn current_output(bus_name: String, uuid: &str, outputs: &str, monitors: &[(String, String)]) -> String {
     let sections: serde_json::Value = serde_json::from_str(outputs).unwrap_or_default();
-    let Some(entry) = sections
+    let entries: Vec<&serde_json::Value> = sections
         .as_array()
         .into_iter()
         .flatten()
         .filter(|section| section["name"] == "outputs")
         .filter_map(|section| section["data"].as_array())
         .flatten()
-        .find(|output| output["uuid"] == uuid)
-    else {
+        .collect();
+    let Some(entry) = entries.iter().find(|output| output["uuid"] == uuid) else {
         return bus_name;
     };
     let own = entry["connectorName"].as_str().unwrap_or_default();
@@ -369,8 +376,15 @@ fn current_output(bus_name: String, uuid: &str, outputs: &str, monitors: &[(Stri
     }
     let holding: Vec<&str> =
         monitors.iter().filter(|(_, hash)| hash == edid).map(|(connector, _)| connector.as_str()).collect();
-    let preferred = [own, bus_name.as_str()].into_iter().find(|wanted| holding.contains(wanted));
-    preferred.or_else(|| holding.first().copied()).unwrap_or(uuid).to_owned()
+    if holding.contains(&own) {
+        return own.to_owned();
+    }
+    let twin_saved = entries.iter().any(|other| other["uuid"] != uuid && other["edidHash"] == edid);
+    match holding[..] {
+        [moved] if !twin_saved => moved.to_owned(),
+        _ if !bus_name.is_empty() => bus_name,
+        _ => uuid.to_owned(),
+    }
 }
 
 /// Every connector under `drm` (folders `card<N>-<connector>`) with a monitor, and the MD5 of its
@@ -446,8 +460,12 @@ mod tests {
                                                       {"connectorName":"DP-1","uuid":"old"}]}]"#;
 
     fn found(bus_name: &str, uuid: &str, monitors: &[(&str, &str)]) -> String {
+        found_in(BOUND, bus_name, uuid, monitors)
+    }
+
+    fn found_in(outputs: &str, bus_name: &str, uuid: &str, monitors: &[(&str, &str)]) -> String {
         let monitors: Vec<(String, String)> = monitors.iter().map(|&(c, h)| (c.to_owned(), h.to_owned())).collect();
-        current_output(bus_name.to_owned(), uuid, BOUND, &monitors)
+        current_output(bus_name.to_owned(), uuid, outputs, &monitors)
     }
 
     #[test]
@@ -458,14 +476,27 @@ mod tests {
 
     #[test]
     fn a_foreign_monitor_on_the_saved_connector_is_not_taken() {
-        assert_eq!(found("DP-3", "a0b2", &[("DP-3", "bbb"), ("eDP-1", "eee")]), "a0b2");
+        assert_eq!(found("", "a0b2", &[("DP-3", "bbb"), ("eDP-1", "eee")]), "a0b2");
+    }
+
+    #[test]
+    fn a_foreign_monitor_on_the_bus_name_is_taken_by_that_name_as_kwin_does() {
+        assert_eq!(found("DP-3", "a0b2", &[("DP-3", "bbb"), ("eDP-1", "eee")]), "DP-3");
+    }
+
+    #[test]
+    fn a_twin_with_its_own_entry_is_not_taken_for_the_unplugged_monitor() {
+        let twins = r#"[{"name":"outputs","data":[{"connectorName":"DP-3","uuid":"a0b2","edidHash":"aaa"},
+                                                  {"connectorName":"DP-4","uuid":"c3d4","edidHash":"aaa"}]}]"#;
+        assert_eq!(found_in(twins, "", "a0b2", &[("DP-4", "aaa")]), "a0b2");
+        assert_eq!(found_in(twins, "DP-3", "a0b2", &[("DP-4", "aaa")]), "DP-3");
     }
 
     #[test]
     fn identical_monitors_are_told_apart_by_the_connector() {
         assert_eq!(found("DP-4", "a0b2", &[("DP-2", "aaa"), ("DP-3", "aaa"), ("DP-4", "aaa")]), "DP-3");
         assert_eq!(found("DP-4", "a0b2", &[("DP-2", "aaa"), ("DP-4", "aaa")]), "DP-4");
-        assert_eq!(found("DP-9", "a0b2", &[("DP-2", "aaa"), ("DP-4", "aaa")]), "DP-2");
+        assert_eq!(found("DP-9", "a0b2", &[("DP-2", "aaa"), ("DP-4", "aaa")]), "DP-9");
     }
 
     #[test]
