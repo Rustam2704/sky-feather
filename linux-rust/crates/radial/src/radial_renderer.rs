@@ -753,3 +753,79 @@ fn new_font_system() -> FontSystem {
     }
     fs
 }
+
+#[cfg(test)]
+mod region_random {
+    use super::*;
+
+    /// Sector k is centred at -90 + 45k degrees; half-open borders.
+    fn model(deg: f64, r: f64) -> i32 {
+        if r > OUTER {
+            return -1;
+        }
+        if r < INNER {
+            return CENTER_REGION;
+        }
+        for k in 0..8 {
+            let d = (deg - (-90.0 + 45.0 * k as f64) + 180.0).rem_euclid(360.0) - 180.0;
+            if (-22.5..22.5).contains(&d) {
+                return k;
+            }
+        }
+        -2
+    }
+
+    #[test]
+    fn region_at_agrees_with_the_model_on_all_angles_and_radii() {
+        let e = 1e-6;
+        let radii = [0.0, INNER - e, INNER + e, (INNER + OUTER) / 2.0, OUTER - e, OUTER + e, 1e9];
+        for step in 0..36000 {
+            let deg = step as f64 * 0.01 - 180.0;
+            // exact borders: either neighbour is right
+            let border = (((deg + 112.5).rem_euclid(45.0) + 22.5) % 45.0 - 22.5).abs() < 1e-6;
+            for &r in &radii {
+                let (x, y) = point(CX, CY, r, deg);
+                let got = region_at(x, y);
+                assert!((-1..=8).contains(&got), "deg {deg} r {r}: {got}");
+                if !(border && r > INNER && r < OUTER) {
+                    assert_eq!(got, model(deg, r), "deg {deg} r {r}");
+                }
+            }
+        }
+        for v in [f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(region_at(v, 0.0), -1);
+            assert_eq!(region_at(0.0, v), -1);
+        }
+    }
+
+    #[test]
+    fn region_at_names_the_sector_whose_tile_is_drawn_there() {
+        let cache = build_bitmap_cache(&[], "×", 20.0);
+        let alpha = |t: &RadialBitmapTile, x: f64, y: f64| {
+            let s = cache.render_scale;
+            let (px, py) = (((x - t.bounds.x) * s).floor(), ((y - t.bounds.y) * s).floor());
+            // `Pixmap::pixel` does not check x against the width
+            if px < 0.0 || py < 0.0 || px >= t.source.width() as f64 {
+                return 0;
+            }
+            t.source.pixel(px as u32, py as u32).map_or(0, |p| p.alpha())
+        };
+        for deg10 in 0..3600 {
+            let deg = deg10 as f64 / 10.0;
+            for r in [INNER + 4.0, 50.0, 90.0, 120.0, OUTER - 4.0] {
+                let (x, y) = point(CX, CY, r, deg);
+                let k = region_at(x, y);
+                // the highlight's 2 DIP neon stroke and anti-aliasing reach over a border
+                let off = 22.5 - ((deg + 112.5).rem_euclid(45.0) - 22.5).abs();
+                if r * off.to_radians().sin() < 2.5 {
+                    continue;
+                }
+                for (tiles, name) in [(&cache.normal_regions, "normal"), (&cache.highlights, "highlight")] {
+                    for (i, t) in tiles.iter().enumerate() {
+                        assert_eq!(alpha(t, x, y) > 0, i as i32 == k, "{name} tile {i} deg {deg} r {r} region {k}");
+                    }
+                }
+            }
+        }
+    }
+}

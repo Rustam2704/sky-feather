@@ -242,8 +242,8 @@ fn touch_down_decision(closing: bool, shown: bool, armed: bool, on_disc: Option<
 struct Opening {
     /// `PenContact::changes` as it was when the menu was asked to show.
     contacts_at_show: u64,
-    /// The first picture is on the screen: hover and touches count from here on. Before it KWin gives a touch
-    /// to the program below.
+    /// The first picture is on the screen: hover and touches count from here on. KWin gives a touch to the
+    /// program below only until the picture is committed, a moment earlier (see [`Finger::down`]).
     armed: bool,
 }
 
@@ -297,9 +297,13 @@ fn lift_decision(closing: bool, armed: bool, touch_on_menu: bool, region: i32) -
 struct Finger(Option<(i32, (f64, f64))>);
 
 impl Finger {
-    /// A further finger changes nothing.
-    fn down(&mut self, id: i32, position: (f64, f64)) {
-        self.0.get_or_insert((id, position));
+    /// A further finger changes nothing. A finger that lands before the menu is `armed` is not the menu's, and
+    /// its lift does nothing: the surface takes input from its first commit, before anyone has seen it, so a palm
+    /// settling then would otherwise choose a sector when lifted. It does not cancel the menu, unlike the pen.
+    fn down(&mut self, id: i32, position: (f64, f64), closing: bool, armed: bool) {
+        if !closing && armed {
+            self.0.get_or_insert((id, position));
+        }
     }
 
     fn motion(&mut self, id: i32, position: (f64, f64)) {
@@ -1138,8 +1142,8 @@ impl TouchHandler for RadialWindow {
         &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch, _serial: u32,
         _time: u32, surface: wl_surface::WlSurface, id: i32, position: (f64, f64),
     ) {
-        if !self.closing && self.owns_surface(&surface) {
-            self.finger.down(id, position);
+        if self.owns_surface(&surface) {
+            self.finger.down(id, position, self.closing, self.opening.armed);
         }
     }
 
@@ -1290,7 +1294,7 @@ mod tests {
     #[test]
     fn a_finger_chooses_the_region_under_its_last_position() {
         let mut finger = Finger::default();
-        finger.down(3, (CX, CY));
+        finger.down(3, (CX, CY), false, true);
         finger.motion(3, (CX + OUTER - 2.0, CY));
         let (x, y) = finger.up(3).expect("the tracked finger");
         assert_eq!((x, y), (CX + OUTER - 2.0, CY));
@@ -1301,8 +1305,8 @@ mod tests {
     #[test]
     fn a_second_finger_changes_nothing() {
         let mut finger = Finger::default();
-        finger.down(0, (10.0, 20.0));
-        finger.down(1, (30.0, 40.0));
+        finger.down(0, (10.0, 20.0), false, true);
+        finger.down(1, (30.0, 40.0), false, true);
         finger.motion(1, (50.0, 60.0));
         assert_eq!(finger.up(1), None);
         assert_eq!(finger.up(0), Some((10.0, 20.0)));
@@ -1312,9 +1316,22 @@ mod tests {
     fn a_lift_without_a_finger_down_and_a_cancelled_finger_choose_nothing() {
         let mut finger = Finger::default();
         assert_eq!(finger.up(0), None);
-        finger.down(0, (10.0, 20.0));
+        finger.down(0, (10.0, 20.0), false, true);
         finger.forget();
         assert_eq!(finger.up(0), None);
+    }
+
+    #[test]
+    fn a_finger_down_before_the_menu_is_armed_chooses_nothing_and_a_later_one_chooses() {
+        let mut opening = Opening::asked(4);
+        let mut finger = Finger::default();
+        finger.down(0, (CX, CY), false, opening.armed);
+        assert!(opening.at_picture(4));
+        finger.motion(0, (CX + OUTER - 2.0, CY));
+        // the first still rests
+        finger.down(1, (CX, CY), false, opening.armed);
+        assert_eq!(finger.up(0), None);
+        assert_eq!(finger.up(1), Some((CX, CY)));
     }
 
     #[test]
@@ -1344,5 +1361,239 @@ mod tests {
         // Left of the lower output, below the upper one: nearer to the upper one's corner.
         assert_eq!(pick(100, 1150), Some(outputs[0]));
         assert_eq!(nearest_output(&[] as &[OutputRect], |r| *r, Point::new(0, 0)), None);
+    }
+}
+
+#[cfg(test)]
+mod window_random {
+    use super::*;
+    use crate::radial_menu_host::PenContact;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545F4914F6CDD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn range(&mut self, a: i32, b: i32) -> i32 {
+            a + self.below((b - a + 1) as u64) as i32
+        }
+    }
+
+    #[test]
+    fn the_input_region_is_the_disc_up_to_a_pixel() {
+        let radius = OUTER.ceil() as i32;
+        let rows = disc_rows(CX as i32, CY as i32, radius);
+        let mut rng = Rng(11);
+        for case in 0..200_000 {
+            let x = rng.below(378_000) as f64 / 1000.0;
+            let y = rng.below(378_000) as f64 / 1000.0;
+            let hit = rows.iter().any(|&(rx, ry, rw, rh)| x >= rx as f64 && x < (rx + rw) as f64 && y >= ry as f64 && y < (ry + rh) as f64);
+            let r = (x - CX).hypot(y - CY);
+            if region_at(x, y) >= 0 && !hit {
+                assert!(OUTER - r < 1.0, "seed 11 case {case}: ({x},{y}) r {r} left out of the input region");
+            }
+            if region_at(x, y) < 0 && hit {
+                assert!(r - OUTER < 1.5, "seed 11 case {case}: ({x},{y}) r {r} swallows clicks");
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Cmd {
+        Show(u64),
+        Tap(i32),
+        Contact(bool, Option<bool>, Option<u64>),
+        Close,
+        Refresh,
+    }
+
+    /// Places a finger is put down on, with the region there.
+    const PLACES: [((f64, f64), i32); 3] = [((CX, CY), CENTER_REGION), ((CX, CY - 100.0), 0), ((0.0, 0.0), -1)];
+
+    #[derive(Default)]
+    struct Window {
+        shown: bool,
+        opening: Opening,
+        configured: bool,
+        touch_on_menu: bool,
+        finger: Finger,
+        generation: u64,
+        ran: u64,
+    }
+
+    impl Window {
+        fn hide(&mut self) {
+            self.shown = false;
+            self.opening.armed = false;
+            self.configured = false;
+            self.touch_on_menu = false;
+            self.finger.forget();
+        }
+    }
+
+    #[test]
+    fn random_interleavings_of_button_thread_and_pen() {
+        let (mut runs, mut closes, mut cancels) = (0, 0, 0);
+        let (mut finger_runs, mut early_fingers) = (0, 0);
+        // A choice needs a long run of the right steps: many and long sequences, or the counts below stay near zero.
+        for seed in 1..=120_000u64 {
+            let mut rng = Rng(seed * 7919);
+            let contact = PenContact::default();
+            let mut w = Window::default();
+            let mut queue = std::collections::VecDeque::new();
+            let (mut stamp, mut last_close) = (0u64, 0u64);
+            let (mut down, mut placed) = (false, false);
+            // generation that was on screen when the physical touch began
+            let mut began: Option<u64> = None;
+            let mut current_began: Option<u64> = None;
+            let mut trace = Vec::new();
+            // fingers on the glass: id, place, and the menu that was armed when it landed
+            let mut fingers: Vec<(i32, usize, Option<u64>)> = Vec::new();
+            let mut next_finger = 0;
+            for _ in 0..rng.range(5, 120) {
+                let action = rng.below(16);
+                trace.push((action, queue.len()));
+                match action {
+                    0 => {
+                        stamp += 1;
+                        if contact.changes().is_multiple_of(2) {
+                            queue.push_back(Cmd::Show(stamp));
+                        }
+                    }
+                    1 if !down => {
+                        down = true;
+                        placed = rng.below(3) != 0;
+                        began = w.opening.armed.then_some(w.generation);
+                        contact.set(true);
+                        queue.push_back(Cmd::Contact(true, placed.then(|| rng.below(2) == 0), began));
+                    }
+                    2 if down && !placed => {
+                        placed = true;
+                        queue.push_back(Cmd::Contact(true, Some(rng.below(2) == 0), began));
+                    }
+                    3 if down => {
+                        down = false;
+                        if rng.below(5) != 0 {
+                            queue.push_back(Cmd::Tap(rng.below(10) as i32 - 1));
+                        }
+                        contact.set(false);
+                        queue.push_back(Cmd::Contact(false, None, None));
+                    }
+                    4 => {
+                        stamp += 1;
+                        last_close = stamp;
+                        queue.push_back(Cmd::Close);
+                    }
+                    5 if rng.below(3) == 0 => queue.push_back(Cmd::Refresh),
+                    6 if rng.below(3) == 0 => w.hide(), // output removed / mouse dismiss
+                    // Wayland events: calloop drains the command channel first. The configure draws the first
+                    // picture; its frame callback arms.
+                    7 if queue.is_empty() && w.shown && !w.configured => {
+                        w.configured = true;
+                        if !w.opening.at_configure(contact.changes()) {
+                            cancels += 1;
+                            w.hide();
+                        }
+                    }
+                    8 if queue.is_empty() && w.shown && w.configured => {
+                        let was_armed = w.opening.armed;
+                        if !w.opening.at_picture(contact.changes()) {
+                            cancels += 1;
+                            w.hide();
+                        } else {
+                            assert!(was_armed || !down, "seed {seed}: armed under a touching pen {trace:?}");
+                        }
+                    }
+                    // A finger lands on the surface, which takes input from its first commit.
+                    12 | 13 if queue.is_empty() && w.shown && w.configured => {
+                        let place = rng.below(PLACES.len() as u64) as usize;
+                        early_fingers += u32::from(!w.opening.armed);
+                        fingers.push((next_finger, place, w.opening.armed.then_some(w.generation)));
+                        w.finger.down(next_finger, PLACES[place].0, false, w.opening.armed);
+                        next_finger += 1;
+                    }
+                    14 | 15 if queue.is_empty() && !fingers.is_empty() => {
+                        let (id, place, landed) = fingers.remove(rng.below(fingers.len() as u64) as usize);
+                        let Some(position) = w.finger.up(id) else { continue };
+                        assert_eq!(position, PLACES[place].0, "seed {seed} {trace:?}");
+                        match lift_decision(false, w.opening.armed, true, region_at(position.0, position.1)) {
+                            Lift::Ignore => {}
+                            Lift::Close => w.hide(),
+                            Lift::Run(region) => {
+                                assert_eq!(region, PLACES[place].1, "seed {seed} {trace:?}");
+                                assert_eq!(landed, Some(w.generation), "seed {seed}: ran for a finger that did not land on this armed menu {trace:?}");
+                                assert!(w.ran < w.generation, "seed {seed}: twice in one opening {trace:?}");
+                                w.ran = w.generation;
+                                finger_runs += 1;
+                                w.hide();
+                            }
+                        }
+                    }
+                    _ => {
+                        let Some(cmd) = queue.pop_front() else { continue };
+                        match cmd {
+                            Cmd::Show(s) => {
+                                let contacts = contact.changes();
+                                if !contacts.is_multiple_of(2) || s < last_close {
+                                    continue;
+                                }
+                                w.hide();
+                                w.shown = true;
+                                w.opening = Opening::asked(contacts);
+                                w.generation += 1;
+                            }
+                            Cmd::Contact(false, ..) => w.touch_on_menu = false,
+                            Cmd::Contact(true, on_disc, touch) => {
+                                match touch_down_decision(false, w.shown, w.opening.armed, on_disc) {
+                                    TouchDown::Ignore => {}
+                                    TouchDown::Close => w.hide(),
+                                    TouchDown::Cancel => {
+                                        cancels += 1;
+                                        w.hide();
+                                    }
+                                    TouchDown::Mark => {
+                                        w.touch_on_menu = true;
+                                        current_began = touch;
+                                    }
+                                }
+                            }
+                            Cmd::Tap(region) => {
+                                let mark = std::mem::take(&mut w.touch_on_menu);
+                                match lift_decision(false, w.opening.armed, mark, region) {
+                                    Lift::Ignore => {}
+                                    Lift::Close => {
+                                        closes += 1;
+                                        w.hide();
+                                    }
+                                    Lift::Run(_) => {
+                                        assert_eq!(current_began, Some(w.generation), "seed {seed}: ran for a touch that did not begin on this menu {trace:?}");
+                                        assert!(w.ran < w.generation, "seed {seed}: twice in one opening {trace:?}");
+                                        w.ran = w.generation;
+                                        runs += 1;
+                                        w.hide();
+                                    }
+                                }
+                            }
+                            Cmd::Close | Cmd::Refresh => w.hide(),
+                        }
+                        assert!(!w.opening.armed || w.shown, "seed {seed} {trace:?}");
+                        assert!(w.shown || !w.touch_on_menu, "seed {seed}: a mark outlives its menu {trace:?}");
+                        // a menu in use can always be closed by a touch beside it
+                        if w.opening.armed {
+                            assert_eq!(touch_down_decision(false, w.shown, w.opening.armed, Some(false)), TouchDown::Close);
+                        }
+                    }
+                }
+            }
+        }
+        println!("seed all: runs {runs} closes {closes} cancels {cancels} finger runs {finger_runs} early {early_fingers}");
+        assert!(runs > 100 && closes > 10 && cancels > 100);
+        assert!(finger_runs > 100 && early_fingers > 100);
     }
 }
