@@ -21,21 +21,17 @@ public sealed class OtdSyncService
     private const string TarballUrl =
         "https://codeload.github.com/OpenTabletDriver/OpenTabletDriver/tar.gz/refs/heads/master";
     private const string ConfigMarker = "/OpenTabletDriver.Configurations/Configurations/";
+    private static readonly TimeSpan DownloadDeadline = TimeSpan.FromSeconds(180);
+    // The repository archive is a few megabytes: a wrong response must not grow the process without bound.
+    private const long MaxArchiveBytes = 256L * 1024 * 1024;
+    // A real configuration is a few KB with a few identifiers; one file must not fill the memory either.
+    private const int MaxConfigBytes = 1024 * 1024;
+    private const int MaxIdentifiersPerFile = 256;
 
     public async Task<OtdProfileIndex> SyncAsync(IProgress<string>? progress, CancellationToken token)
     {
         progress?.Report(SkyFeather.Localization.T("SyncDownloading"));
-        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("PenMenu/1.0");
-
-        // Decompress the whole archive into memory first. TarReader misparses
-        // headers when driven asynchronously over GitHub's non-seekable network
-        // stream; a seekable MemoryStream read synchronously is reliable.
-        using var archive = new MemoryStream();
-        await using (var network = await http.GetStreamAsync(TarballUrl, token).ConfigureAwait(false))
-        await using (var gzip = new GZipStream(network, CompressionMode.Decompress))
-            await gzip.CopyToAsync(archive, token).ConfigureAwait(false);
-        archive.Position = 0;
+        using var archive = await DownloadArchiveAsync(token).ConfigureAwait(false);
 
         progress?.Report(SkyFeather.Localization.T("SyncParsing"));
         using var tar = new TarReader(archive);
@@ -51,24 +47,84 @@ public sealed class OtdSyncService
             if (!name.Contains(ConfigMarker, StringComparison.OrdinalIgnoreCase) ||
                 !name.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) continue;
             if (entry.DataStream is null) continue;
+            if (entry.Length > MaxConfigBytes)
+                throw new InvalidDataException("A tablet configuration file is larger than 1 MB.");
 
             using var reader = new StreamReader(entry.DataStream, System.Text.Encoding.UTF8, true, 1024, leaveOpen: true);
             var json = reader.ReadToEnd();
-            foreach (var profile in ParseConfig(json))
+            List<OtdPenProfile> profiles;
+            // One more than allowed is enough to tell: the parser is lazy.
+            try { profiles = ParseConfig(json).Take(MaxIdentifiersPerFile + 1).ToList(); }
+            catch (InvalidOperationException ex)
+            {
+                // Valid JSON of an unexpected shape: that one file is lost, not the whole sync.
+                Log.Write("OTD", $"Skipped {name}", ex);
+                continue;
+            }
+            if (profiles.Count > MaxIdentifiersPerFile)
+                throw new InvalidDataException(
+                    $"A tablet configuration lists more than {MaxIdentifiersPerFile} devices.");
+            foreach (var profile in profiles)
             {
                 if (seen.Add((profile.VendorId, profile.ProductId)))
                 {
                     index.Profiles.Add(profile);
+                    // Stop here, not after the whole archive: the list must not keep growing.
+                    if (index.Profiles.Count > OtdProfileIndex.MaxProfiles)
+                        throw new InvalidDataException(
+                            $"The tablet database has more than {OtdProfileIndex.MaxProfiles} profiles.");
                     if (++count % 25 == 0) progress?.Report(string.Format(SkyFeather.Localization.T("SyncProcessed"), count));
                 }
             }
         }
 
+        // Not an update (the repository layout changed, or this was not the repository): the index
+        // on disk stays as it is.
+        if (index.Profiles.Count == 0)
+            throw new InvalidDataException("No tablet configurations found in the downloaded archive.");
+
+        // Refused as a whole, never cut: the index on disk stays as it is.
+        index.CheckLimits();
         index.Profiles.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
         index.Save();
         progress?.Report(string.Format(SkyFeather.Localization.T("SyncComplete"), index.Profiles.Count));
         Log.Write("OTD", $"Sync complete: {index.Profiles.Count} profiles");
         return index;
+    }
+
+    // Decompresses the whole archive into memory first. TarReader misparses headers when driven
+    // asynchronously over GitHub's non-seekable network stream; a seekable MemoryStream read
+    // synchronously is reliable.
+    private static async Task<MemoryStream> DownloadArchiveAsync(CancellationToken token)
+    {
+        // HttpClient.Timeout stops counting at the headers, so a stalled body would never end:
+        // one deadline of our own covers the whole transfer instead.
+        using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("PenMenu/1.0");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(DownloadDeadline);
+
+        var archive = new MemoryStream();
+        try
+        {
+            await using var network = await http.GetStreamAsync(TarballUrl, deadline.Token).ConfigureAwait(false);
+            await using var gzip = new GZipStream(network, CompressionMode.Decompress);
+            var buffer = new byte[81920];
+            int read;
+            while ((read = await gzip.ReadAsync(buffer, deadline.Token).ConfigureAwait(false)) > 0)
+            {
+                if (archive.Length + read > MaxArchiveBytes)
+                    throw new InvalidDataException("The downloaded archive is larger than 256 MB.");
+                archive.Write(buffer, 0, read);
+            }
+        }
+        catch (OperationCanceledException ex) when (!token.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                "The download did not finish within 3 minutes. Check the connection and try again.", ex);
+        }
+        archive.Position = 0;
+        return archive;
     }
 
     // One OTD config can list several DigitizerIdentifiers (several VID/PID); we

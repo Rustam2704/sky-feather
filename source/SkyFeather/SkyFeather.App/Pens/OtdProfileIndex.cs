@@ -30,6 +30,14 @@ public sealed class OtdProfileIndex
     public DateTimeOffset? Updated { get; set; }
     public List<OtdPenProfile> Profiles { get; set; } = [];
 
+    // What an index may be: the downloaded data is not trusted, and every start reads the saved file before the
+    // main window is up.
+    public const int MaxProfiles = 5000;
+    public const int MaxNameLength = 128;
+    // A real index has several hundred profiles and is tens of KB. The largest one within the two limits above
+    // fits, also with every character escaped as \uXXXX.
+    private const int MaxFileBytes = 8 * 1024 * 1024;
+
     [JsonIgnore] private Dictionary<(int, int), OtdPenProfile>? _byId;
 
     public static string Directory => AppPaths.PensDirectory;
@@ -56,13 +64,36 @@ public sealed class OtdProfileIndex
         try
         {
             if (File.Exists(IndexFile))
-                return JsonSerializer.Deserialize<OtdProfileIndex>(File.ReadAllText(IndexFile), JsonOptions) ?? new();
+            {
+                // Before reading, so an oversized file costs no memory and no time.
+                if (new FileInfo(IndexFile).Length > MaxFileBytes)
+                    throw new InvalidDataException("The profile index file is larger than 8 MB.");
+                var index = JsonSerializer.Deserialize<OtdProfileIndex>(File.ReadAllText(IndexFile), JsonOptions);
+                if (index is not null)
+                {
+                    index.CheckLimits();
+                    return index;
+                }
+            }
         }
         catch (Exception ex)
         {
             Log.Write("OTD", "Failed to load profile index; using empty", ex);
         }
         return new OtdProfileIndex();
+    }
+
+    public void CheckLimits()
+    {
+        if (Profiles is null) throw new InvalidDataException("The tablet database has no profile list.");
+        if (Profiles.Count > MaxProfiles)
+            throw new InvalidDataException($"The tablet database has more than {MaxProfiles} profiles.");
+        foreach (var p in Profiles)
+        {
+            if (p?.Name is null) throw new InvalidDataException("The tablet database has a profile without a name.");
+            if (p.Name.Length > MaxNameLength)
+                throw new InvalidDataException($"A tablet name is longer than {MaxNameLength} characters.");
+        }
     }
 
     public void Save()
