@@ -65,6 +65,13 @@ enum Keep {
     MovedTo(PathBuf),
 }
 
+/// How a folder that is open for it is synced: a parameter, so that a test can answer for the file system.
+type FolderSync<'a> = &'a dyn Fn(&fs::File) -> std::io::Result<()>;
+
+// Linux's numbers; a file system without folder sync answers one of them.
+const EINVAL: i32 = 22;
+const EOPNOTSUPP: i32 = 95; // the same number as ENOTSUP
+
 /// It belongs to the file, not to a `Config`: those are cloned.
 static KEEP: Mutex<Option<Keep>> = Mutex::new(None);
 
@@ -206,13 +213,17 @@ impl Config {
     /// failed one moved it. The new one is complete under its temporary name before the old one is moved or
     /// copied, so a full disk leaves what was there in its place.
     fn write_to(&self, path: &Path, keep: &mut Option<Keep>) -> std::io::Result<Option<PathBuf>> {
+        self.write_with(path, keep, &fs::File::sync_all)
+    }
+
+    fn write_with(&self, path: &Path, keep: &mut Option<Keep>, sync: FolderSync) -> std::io::Result<Option<PathBuf>> {
         if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
         let temporary = path.with_extension("json.tmp");
         let mut file = fs::File::create(&temporary)?;
         file.write_all(serde_json::to_string_pretty(self).map_err(std::io::Error::other)?.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        let moved = keep_old(path, keep)?;
+        let moved = keep_old(path, keep, sync)?;
         fs::rename(&temporary, path)?;
         *keep = None;
         Ok(moved)
@@ -241,7 +252,7 @@ fn told(keep: Option<&Keep>, unread: Option<String>) -> [(Problem, Option<String
 /// Before a write over a file of which something must be kept: moves an unread or bad file aside and returns
 /// where to (again if an earlier save moved it and then failed), or copies one with another ring. A move or
 /// copy that fails fails the save, so the file is never written over. A file that is gone needs neither.
-fn keep_old(path: &Path, keep: &mut Option<Keep>) -> std::io::Result<Option<PathBuf>> {
+fn keep_old(path: &Path, keep: &mut Option<Keep>, sync: FolderSync) -> std::io::Result<Option<PathBuf>> {
     let done = match keep {
         None => return Ok(None),
         Some(Keep::MovedTo(aside)) => return Ok(Some(aside.clone())),
@@ -253,7 +264,8 @@ fn keep_old(path: &Path, keep: &mut Option<Keep>) -> std::io::Result<Option<Path
                 Ok(_) => {
                     // On the disk before the rename over the original: a power cut must not leave an empty copy
                     // next to the new file. Its errors never mean "the original is gone", so they leave here.
-                    sync_with_folder(copy)?;
+                    // A retry after a failure here writes the same name again, so there is never a second copy.
+                    sync_with_folder(copy, sync)?;
                     let message = format!("The ring of another length is kept in {}", copy.display());
                     crate::log::write("CONFIG", &message);
                     Ok(None)
@@ -272,9 +284,24 @@ fn keep_old(path: &Path, keep: &mut Option<Keep>) -> std::io::Result<Option<Path
 }
 
 /// Syncs the file and the folder that names it.
-fn sync_with_folder(file: &Path) -> std::io::Result<()> {
+fn sync_with_folder(file: &Path, sync: FolderSync) -> std::io::Result<()> {
     fs::File::open(file)?.sync_all()?;
-    if let Some(parent) = file.parent() { fs::File::open(parent)?.sync_all()?; }
+    if let Some(parent) = file.parent() { sync_folder(parent, sync)?; }
+    Ok(())
+}
+
+/// A folder that may not be opened, or that its file system cannot sync, is logged and passed: otherwise no save
+/// would ever succeed there. A real I/O error is returned.
+fn sync_folder(folder: &Path, sync: FolderSync) -> std::io::Result<()> {
+    let error = match fs::File::open(folder) {
+        Ok(opened) => match sync(&opened) {
+            Err(error) if matches!(error.raw_os_error(), Some(EINVAL | EOPNOTSUPP)) => error,
+            done => return done,
+        },
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => error,
+        Err(error) => return Err(error),
+    };
+    crate::log::write_err("CONFIG", "The settings folder could not be synced", &error);
     Ok(())
 }
 
@@ -717,7 +744,7 @@ mod tests {
         let path = dir.join("file").join("settings.json");
         for before in [Keep::Unread(dir.join("aside")), Keep::Bad(dir.join("aside"))] {
             let mut keep = Some(before.clone());
-            assert!(keep_old(&path, &mut keep).is_err());
+            assert!(keep_old(&path, &mut keep, &fs::File::sync_all).is_err());
             assert_eq!(keep, Some(before));
         }
         let _ = fs::remove_dir_all(dir);
@@ -755,6 +782,89 @@ mod tests {
         fs::remove_file(&kept[0]).unwrap();
         config.write_to(&path, &mut keep).unwrap();
         assert!(copies().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A settings file with a ring of seven, its text, and the state of a load with a name no clock gives.
+    fn other_ring(dir: &Path) -> (PathBuf, String, Option<Keep>) {
+        let path = dir.join("settings.json");
+        let old = format!(r#"{{"Radial":[{}]}}"#, ["{}"; 7].join(","));
+        fs::write(&path, &old).unwrap();
+        (path, old, Some(Keep::Ring(dir.join("settings.json.ring-20000101-000000"))))
+    }
+
+    fn ring_copies(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("settings.json.ring-"))
+            .collect()
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_synced_does_not_fail_the_save() {
+        for code in [EINVAL, EOPNOTSUPP] {
+            let dir = dir(&format!("nosync-{code}"));
+            let (path, old, mut keep) = other_ring(&dir);
+            let refuses = |_: &fs::File| Err(std::io::Error::from_raw_os_error(code));
+            Config::default().write_with(&path, &mut keep, &refuses).unwrap();
+            assert_ne!(fs::read_to_string(&path).unwrap(), old);
+            let kept = ring_copies(&dir);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(fs::read_to_string(&kept[0]).unwrap(), old);
+            assert_eq!(keep, None);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_folder_that_may_not_be_opened_does_not_fail_the_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir("noopen");
+        let (path, old, mut keep) = other_ring(&dir);
+        // May be entered and written, not read. Root opens it all the same and then this shows nothing.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        let saved = Config::default().write_to(&path, &mut keep);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        saved.unwrap();
+        assert_ne!(fs::read_to_string(&path).unwrap(), old);
+        assert_eq!(ring_copies(&dir).len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_io_error_of_the_folder_fails_the_save_and_retries_keep_one_copy() {
+        let dir = dir("eio");
+        let (path, old, mut keep) = other_ring(&dir);
+        let before = keep.clone();
+        let broken = |_: &fs::File| Err(std::io::Error::from_raw_os_error(5));
+        for _ in 0..2 {
+            assert!(Config::default().write_with(&path, &mut keep, &broken).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), old);
+            assert_eq!(ring_copies(&dir).len(), 1);
+            assert_eq!(keep, before);
+        }
+        Config::default().write_to(&path, &mut keep).unwrap();
+        let kept = ring_copies(&dir);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read_to_string(&kept[0]).unwrap(), old);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_that_fails_after_the_copy_does_not_copy_again() {
+        let dir = dir("aftercopy");
+        let (path, old, mut keep) = other_ring(&dir);
+        // The new file is gone by the time it is to be renamed over the old one.
+        let loses = |_: &fs::File| fs::remove_file(dir.join("settings.json.tmp"));
+        assert!(Config::default().write_with(&path, &mut keep, &loses).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        let kept = ring_copies(&dir);
+        assert_eq!(kept.len(), 1);
+        // Removed, so that another copy would show.
+        fs::remove_file(&kept[0]).unwrap();
+        Config::default().write_to(&path, &mut keep).unwrap();
+        assert!(ring_copies(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -825,7 +935,7 @@ mod tests {
         fs::write(&path, "old").unwrap();
         keep = Some(Keep::Unread(dir.join("moved")));
         health::report(Problem::ConfigUnread, "denied");
-        let aside = keep_old(&path, &mut keep).unwrap().expect("moved aside");
+        let aside = keep_old(&path, &mut keep, &fs::File::sync_all).unwrap().expect("moved aside");
         assert!(!path.exists());
         config.save_to(&path, &mut keep).unwrap();
         assert!(!unread());
