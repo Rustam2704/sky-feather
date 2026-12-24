@@ -1,7 +1,9 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using HidSharp;
 using SkyFeather;
 using SkyFeather.Pens;
+using Key = System.Windows.Input.Key;
 
 // Standalone sanity checks for the parts of Sky Feather that need no hardware:
 // the configuration defaults and the pen profiles loaded from Profiles/*.json.
@@ -116,5 +118,91 @@ foreach (var (keyword, capabilities) in KnownPenProfiles.ByPathKeyword)
         capabilities.Source == PenProfileSource.Builtin);
 }
 
+// --- which pen is the active one ---------------------------------------------
+
+// Report descriptors: a pen with tip and two barrel buttons, and a three-button mouse.
+var penDescriptor = Convert.FromHexString(
+    "050D0902A10185010920A10009420944095A150025017501950381029505810305010930261027751095018102" +
+    "0931261027" + "8102C0C0");
+var mouseDescriptor = Convert.FromHexString(
+    "05010902A1010901A10005091901290315002501950375018102950175058103050109300931158125" +
+    "7F750895028106C0C0");
+
+var penKeyword = KnownPenProfiles.ByPathKeyword.Keys.First();
+var mouse = new FakeHidDevice(@"\\?\hid#mouse&col01", 0x046D, 0xC077, "Mouse", mouseDescriptor);
+var builtinPen = new FakeHidDevice($@"\\?\hid#{penKeyword}&col02", 0x1111, 0x0001, "Built-in pen", penDescriptor);
+var unlistedPen = new FakeHidDevice(@"\\?\hid#unlisted&col02", 0x2222, 0x0002, "Unlisted pen", penDescriptor);
+var singlePen = new FakeHidDevice(@"\\?\hid#single", 0x3333, 0x0003, "Single pen", penDescriptor);
+var tablet = new FakeHidDevice(@"\\?\hid#tablet", 0x4444, 0x0004, "Tablet", mouseDescriptor);
+
+PenProfileResolver Resolver(OtdProfileIndex database, params HidDevice[] devices) => new(database, devices);
+
+var mouseListed = new OtdProfileIndex
+{
+    Profiles = [new OtdPenProfile(0x046D, 0xC077, "Listed mouse", 0, 100, 100, 100)],
+};
+var readPen = Resolver(mouseListed, mouse, builtinPen);
+Check("a pen that is read wins over an earlier listed device",
+    readPen.ResolveConnected() == KnownPenProfiles.ByPathKeyword[penKeyword],
+    $"got {readPen.ResolveConnected().Name}");
+Check("the active pen and the read pen are the same",
+    readPen.ResolveActiveInput()?.DeviceKeyword == penKeyword);
+
+var behindMouse = Resolver(new OtdProfileIndex(), mouse, unlistedPen).ResolveConnected();
+Check("an unlisted pen behind a mouse is found",
+    behindMouse is { Source: PenProfileSource.Generic, ButtonCount: 2, Name: "Unlisted pen" },
+    $"got {behindMouse.Name}, {behindMouse.ButtonCount} buttons");
+
+var mouseOnly = Resolver(new OtdProfileIndex(), mouse).ResolveConnected();
+Check("a mouse alone is no pen", mouseOnly.ButtonCount == 0, $"got {mouseOnly.ButtonCount} buttons");
+
+var single = Resolver(new OtdProfileIndex(), singlePen);
+Check("a pen with one HID collection is listed and active",
+    single.ScanConnected().Contains(single.ResolveConnected()) &&
+    single.ResolveConnected() is { Source: PenProfileSource.Generic, Name: "Single pen" });
+
+var tabletListed = new OtdProfileIndex
+{
+    Profiles = [new OtdPenProfile(0x4444, 0x0004, "Listed tablet", 2, 100, 100, 100)],
+};
+var listed = Resolver(tabletListed, unlistedPen, tablet).ResolveConnected();
+Check("with no pen read, a listed device wins over an unlisted pen",
+    listed is { Source: PenProfileSource.Otd, Name: "Listed tablet" }, $"got {listed.Name}");
+
+// --- key capture -------------------------------------------------------------
+
+// What the editor writes for a key must be a chord that can be sent.
+var unsendable = Enum.GetValues<Key>()
+    .Where(key => BindingEditorWindow.KeyToken(key) is { } token && !ActionExecutor.IsValidChord(token))
+    .ToList();
+Check("every captured key name is a valid chord", unsendable.Count == 0, string.Join(", ", unsendable));
+
+foreach (var key in new[] { Key.CapsLock, Key.Pause, Key.ImeProcessed, Key.DeadCharProcessed, Key.VolumeUp, Key.Oem102 })
+    Check($"{key} is not captured", BindingEditorWindow.KeyToken(key) is null, BindingEditorWindow.KeyToken(key));
+
+foreach (var (key, name) in new[]
+    { (Key.A, "A"), (Key.D1, "1"), (Key.F5, "F5"), (Key.PageUp, "PAGEUP"), (Key.PrintScreen, "PRINT") })
+    Check($"{key} is captured as {name}", BindingEditorWindow.KeyToken(key) == name, BindingEditorWindow.KeyToken(key));
+
 Console.WriteLine(failures == 0 ? "SELF_TEST_OK" : $"SELF_TEST_FAILED ({failures})");
 return failures == 0 ? 0 : 1;
+
+// A HID device that exists only here: a path, ids, a name and a report descriptor.
+sealed class FakeHidDevice(string path, int vendorId, int productId, string name, byte[] descriptor) : HidDevice
+{
+    public override string DevicePath => path;
+    public override int VendorID => vendorId;
+    public override int ProductID => productId;
+    public override string GetProductName() => name;
+    public override byte[] GetRawReportDescriptor() => descriptor;
+
+    public override int ReleaseNumberBcd => throw new NotSupportedException();
+    public override string GetManufacturer() => throw new NotSupportedException();
+    public override string GetSerialNumber() => throw new NotSupportedException();
+    public override string GetFileSystemName() => throw new NotSupportedException();
+    public override int GetMaxInputReportLength() => throw new NotSupportedException();
+    public override int GetMaxOutputReportLength() => throw new NotSupportedException();
+    public override int GetMaxFeatureReportLength() => throw new NotSupportedException();
+    protected override DeviceStream OpenDeviceDirectly(OpenConfiguration openConfig) =>
+        throw new NotSupportedException();
+}

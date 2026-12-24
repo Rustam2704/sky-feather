@@ -96,7 +96,8 @@ public partial class BindingEditorWindow : Window
 
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         _modifiersAlone = ModifierOf(key) != ModifierKeys.None;
-        if (!_modifiersAlone) EndCapture(Keyboard.Modifiers, KeyToken(key));
+        // A key without a name writes nothing: the capture goes on waiting.
+        if (!_modifiersAlone && KeyToken(key) is { } token) EndCapture(HeldModifiers(), token);
     }
 
     private void BindingValue_OnPreviewKeyUp(object sender, KeyEventArgs e)
@@ -108,17 +109,23 @@ public partial class BindingEditorWindow : Window
         // Windows announces only the release of Print Screen.
         if (key == Key.PrintScreen)
         {
-            EndCapture(Keyboard.Modifiers, KeyToken(key));
+            EndCapture(HeldModifiers(), KeyToken(key));
             return;
         }
         var released = ModifierOf(key);
         if (released == ModifierKeys.None || !_modifiersAlone) return;
         _modifiersAlone = false;
-        var held = Keyboard.Modifiers | released;
+        var held = HeldModifiers() | released;
         // Windows keeps many Win shortcuts to itself and only the Win key arrives here:
         // a lone WIN would be a chord nobody meant.
         if (!held.HasFlag(ModifierKeys.Windows)) EndCapture(held, null);
     }
+
+    // WPF leaves WIN out of Keyboard.Modifiers: the Windows keys have to be asked for themselves.
+    private static ModifierKeys HeldModifiers() =>
+        Keyboard.IsKeyDown(Key.LWin) || Keyboard.IsKeyDown(Key.RWin)
+            ? Keyboard.Modifiers | ModifierKeys.Windows
+            : Keyboard.Modifiers;
 
     private static ModifierKeys ModifierOf(Key key) => key switch
     {
@@ -142,23 +149,40 @@ public partial class BindingEditorWindow : Window
         _capturing = false;
     }
 
-    private static string KeyToken(Key key) => key switch
+    // The key's name in a chord, or null for a key that SendChord has no name for.
+    public static string? KeyToken(Key key)
     {
-        Key.Escape => "ESC", Key.Back => "BACKSPACE", Key.Return => "ENTER",
-        Key.Space => "SPACE", Key.PageUp => "PAGEUP", Key.PageDown => "PAGEDOWN",
-        Key.OemPlus => "OEM_PLUS", Key.OemMinus => "OEM_MINUS",
-        Key.OemComma => "OEM_COMMA", Key.OemPeriod => "OEM_PERIOD",
-        Key.NumPad0 => "NUM0", Key.NumPad1 => "NUM1", Key.NumPad2 => "NUM2",
-        Key.NumPad3 => "NUM3", Key.NumPad4 => "NUM4", Key.NumPad5 => "NUM5",
-        Key.NumPad6 => "NUM6", Key.NumPad7 => "NUM7", Key.NumPad8 => "NUM8",
-        Key.NumPad9 => "NUM9", Key.Add => "NUM_ADD", Key.Subtract => "NUM_SUBTRACT",
-        Key.Multiply => "NUM_MULTIPLY", Key.Divide => "NUM_DIVIDE",
-        >= Key.D0 and <= Key.D9 => ((char)('0' + (key - Key.D0))).ToString(),
-        Key.OemSemicolon => ";", Key.OemQuestion => "/", Key.OemTilde => "`",
-        Key.OemOpenBrackets => "[", Key.OemPipe => "\\", Key.OemCloseBrackets => "]",
-        Key.OemQuotes => "'", Key.PrintScreen => "PRINT",
-        _ => key.ToString().ToUpperInvariant()
-    };
+        var name = key switch
+        {
+            Key.Escape => "ESC", Key.Back => "BACKSPACE", Key.Return => "ENTER",
+            Key.Space => "SPACE", Key.PageUp => "PAGEUP", Key.PageDown => "PAGEDOWN",
+            Key.OemPlus => "OEM_PLUS", Key.OemMinus => "OEM_MINUS",
+            Key.OemComma => "OEM_COMMA", Key.OemPeriod => "OEM_PERIOD",
+            Key.NumPad0 => "NUM0", Key.NumPad1 => "NUM1", Key.NumPad2 => "NUM2",
+            Key.NumPad3 => "NUM3", Key.NumPad4 => "NUM4", Key.NumPad5 => "NUM5",
+            Key.NumPad6 => "NUM6", Key.NumPad7 => "NUM7", Key.NumPad8 => "NUM8",
+            Key.NumPad9 => "NUM9", Key.Add => "NUM_ADD", Key.Subtract => "NUM_SUBTRACT",
+            Key.Multiply => "NUM_MULTIPLY", Key.Divide => "NUM_DIVIDE",
+            >= Key.D0 and <= Key.D9 => ((char)('0' + (key - Key.D0))).ToString(),
+            Key.OemSemicolon => ";", Key.OemQuestion => "/", Key.OemTilde => "`",
+            Key.OemOpenBrackets => "[", Key.OemPipe => "\\", Key.OemCloseBrackets => "]",
+            Key.OemQuotes => "'", Key.PrintScreen => "PRINT",
+            _ => key.ToString().ToUpperInvariant()
+        };
+        return ActionExecutor.IsValidChord(name) ? name : null;
+    }
+
+    /// <summary>A program name followed by something else: "explorer.exe /n". A path with spaces that exists is not one.</summary>
+    internal static bool HasArguments(string value)
+    {
+        var space = value.IndexOf(' ');
+        if (space <= 0 || File.Exists(value) || Directory.Exists(value)) return false;
+        var first = value[..space];
+        return first.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            || first.EndsWith(".com", StringComparison.OrdinalIgnoreCase)
+            || first.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)
+            || first.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase);
+    }
 
     private void Save_OnClick(object sender, RoutedEventArgs e)
     {
@@ -172,8 +196,10 @@ public partial class BindingEditorWindow : Window
         // "Copy as path" in Explorer puts the path in quotes.
         var value = BindingValue.Text.Trim();
         if (choice.Kind == ActionKind.ScreenClip) value = value.Trim('"');
-        // Only a full path can be checked: Windows itself finds "calc" or opens a link.
-        if (choice.Kind == ActionKind.ScreenClip && Path.IsPathRooted(value) && !File.Exists(value) && !Directory.Exists(value))
+        // Only a full path can be checked: Windows itself finds "calc" or opens a link. The value is started as ONE
+        // file, so a program followed by arguments ("explorer.exe /n") would only log an error at every press.
+        if (choice.Kind == ActionKind.ScreenClip
+            && ((Path.IsPathRooted(value) && !File.Exists(value) && !Directory.Exists(value)) || HasArguments(value)))
         {
             MessageBox.Show(this, Localization.T("ProgramMissing"), Title, MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
