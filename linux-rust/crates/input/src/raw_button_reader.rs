@@ -409,6 +409,52 @@ impl Buttons {
     }
 }
 
+/// The log trace of each digitizer's own claims on the buttons. Before the merge gets another rule
+/// for two digitizers, the lag between them has to be measured; this only writes down, it decides
+/// nothing. Its own memory, not `Buttons::reported`: rule 2 of the merge drops and renews entries
+/// there while the digitizer's reports say the same all along.
+#[derive(Default)]
+struct HingeTrace {
+    /// What each digitizer's latest report claimed.
+    claimed: HashSet<(TabletId, i32)>,
+    /// The read time of the previous line.
+    last: Option<Instant>,
+}
+
+impl HingeTrace {
+    /// The lines for one report of `id`: one per button whose own claim changed, or on which the
+    /// merge made a press or a release (`events`, after the merge) although it did not.
+    fn lines(&mut self, id: TabletId, claims: [bool; 2], owner: Option<TabletId>, from: Claims, at: Instant, events: &[Event]) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (button, claimed) in (0..).zip(claims) {
+            let changed = if claimed { self.claimed.insert((id, button)) } else { self.claimed.remove(&(id, button)) };
+            let made = events.iter().find_map(|event| match event {
+                Event::SideButton(of, ButtonChange::Down, ..) if *of == button => Some("press"),
+                Event::SideButton(of, ..) if *of == button => Some("release"),
+                _ => None,
+            });
+            if !changed && made.is_none() {
+                continue;
+            }
+            let still = if changed { "" } else { "still " };
+            let word = if claimed { "claims" } else { "lets go" };
+            let unsaid = if from == Claims::MadeUp { " (no report says so)" } else { "" };
+            // The reader threads race for the lock: a line may be of an earlier read than the one before it.
+            let since = self.last.replace(at).map_or_else(String::new, |last| {
+                let ms = match at.checked_duration_since(last) {
+                    Some(later) => later.as_secs_f64() * 1000.0,
+                    None => -last.duration_since(at).as_secs_f64() * 1000.0,
+                };
+                format!("{ms:+.1} ms; ")
+            });
+            let owner = owner.map_or_else(|| "nobody".to_owned(), |owner| owner.to_string());
+            let made = made.unwrap_or("nothing");
+            lines.push(format!("{id} button {button} {still}{word}{unsaid}; {since}owner {owner}; merge: {made}"));
+        }
+        lines
+    }
+}
+
 /// What the digitizers say of the one pen.
 #[derive(Default)]
 struct Pen {
@@ -422,6 +468,26 @@ struct Pen {
     buttons: Buttons,
     /// Set only when several digitizers see the pen; `None` passes every event.
     arbiter: Option<Box<dyn DigitizerArbiter>>,
+    /// Written only while an arbiter is set.
+    trace: HingeTrace,
+}
+
+impl Pen {
+    /// Merges the buttons of one report (or made-up release) of `id` under the present owner and,
+    /// with an arbiter, returns the lines the trace has to say about it.
+    fn put_edges(&mut self, id: TabletId, from: Claims, point: Point, at: Instant, events: &mut Vec<Event>) -> Vec<String> {
+        let owner = self.arbiter.as_ref().and_then(|arbiter| arbiter.owner());
+        // Read before the merge replaces the level by its changes.
+        let level = events.iter().find_map(|event| match event {
+            Event::Buttons(claims) => Some(*claims),
+            _ => None,
+        });
+        self.buttons.put_edges(id, owner, from, point, at, events);
+        match level {
+            Some(claims) if self.arbiter.is_some() => self.trace.lines(id, claims, owner, from, at, events),
+            _ => Vec::new(),
+        }
+    }
 }
 
 // Lock order: `Inner::running` -> a digitizer's state -> `Shared::pen` -> whatever a handler
@@ -525,9 +591,10 @@ impl Shared {
                 arbiter.forget(state.id);
             }
         }
-        let owner = pen.arbiter.as_ref().and_then(|arbiter| arbiter.owner());
         let at = Instant::now();
-        pen.buttons.put_edges(state.id, owner, Claims::MadeUp, state.last_pen_point.unwrap_or_default(), at, events);
+        for line in pen.put_edges(state.id, Claims::MadeUp, state.last_pen_point.unwrap_or_default(), at, events) {
+            log::write("HINGE", &line);
+        }
         self.dispatch(&mut pen, events, at);
     }
 
@@ -545,9 +612,10 @@ impl Shared {
         if !admitted {
             filter_rejected(events);
         }
-        let owner = pen.arbiter.as_ref().and_then(|arbiter| arbiter.owner());
         let from = Claims::Report { placed: point.is_some() };
-        pen.buttons.put_edges(id, owner, from, point.unwrap_or_default(), at, events);
+        for line in pen.put_edges(id, from, point.unwrap_or_default(), at, events) {
+            log::write("HINGE", &line);
+        }
     }
 
     /// Tells the arbiter, if one is set, that every digitizer of `ids` stopped reporting.
@@ -769,7 +837,10 @@ impl RawButtonReader {
     /// Sets (or with `None` removes) the arbiter that decides which digitizer's
     /// input counts when several see the pen. Without one every event passes.
     pub fn set_arbiter(&self, arbiter: Option<Box<dyn DigitizerArbiter>>) {
-        self.inner.shared.pen().arbiter = arbiter;
+        let mut pen = self.inner.shared.pen();
+        pen.arbiter = arbiter;
+        // Other digitizers from here on: nothing of the old trace is about them.
+        pen.trace = HingeTrace::default();
     }
 
     /// Binds the reader to the given digitizers. A digitizer whose binding is unchanged
@@ -1701,5 +1772,714 @@ mod tests {
         assert!(!range_left(&mut set, A, false));
         assert!(range_left(&mut set, B, false));
         assert!(!range_left(&mut set, B, false));
+    }
+
+    /// One report the way `Shared::arbitrate` treats it, at `ms` after `base`; returns the trace.
+    fn traced(pen: &mut Pen, state: &State, bits: u8, base: Instant, ms: u64) -> Vec<String> {
+        let mut state = lock(state);
+        let mut events = Vec::new();
+        state.process_report(&report(bits), &screen, &mut events);
+        if let Some(arbiter) = pen.arbiter.as_mut() {
+            arbiter.admit(state.id, Some(bits & 0x20 != 0));
+        }
+        let from = Claims::Report { placed: true };
+        pen.put_edges(state.id, from, Point::new(100, 100), base + Duration::from_millis(ms), &mut events)
+    }
+
+    #[test]
+    fn with_an_arbiter_every_change_of_an_own_claim_and_every_edge_is_traced() {
+        let mut pen = Pen { arbiter: Some(Box::new(Hinge(None))), ..Pen::default() };
+        let (a, b) = (state(A), state(B));
+        let base = Instant::now();
+        let mut feed = |state: &State, bits: u8, ms: u64| traced(&mut pen, state, bits, base, ms);
+        assert!(feed(&a, 0x20, 0).is_empty());
+        assert!(feed(&b, 0x20, 1).is_empty());
+        assert_eq!(feed(&a, 0x22, 10), ["04F3:4063 button 0 claims; owner 04F3:4063; merge: press"]);
+        assert_eq!(feed(&b, 0x22, 14), ["04F3:4068 button 0 claims; +4.0 ms; owner 04F3:4063; merge: nothing"]);
+        assert_eq!(feed(&a, 0x20, 30), ["04F3:4063 button 0 lets go; +16.0 ms; owner 04F3:4063; merge: release"]);
+        // The merge dropped B's claim and takes it again here; B's reports say nothing new.
+        assert!(feed(&b, 0x22, 34).is_empty());
+        assert_eq!(feed(&b, 0x20, 40), ["04F3:4068 button 0 lets go; +10.0 ms; owner 04F3:4063; merge: nothing"]);
+        assert_eq!(feed(&b, 0x22, 50), ["04F3:4068 button 0 claims; +10.0 ms; owner 04F3:4063; merge: nothing"]);
+        // A leaves and B's claim begins to count.
+        assert_eq!(feed(&a, 0x00, 58), ["04F3:4063 button 0 still lets go; +8.0 ms; owner nobody; merge: press"]);
+        // A made-up release, read before the line above was.
+        let mut events = Vec::new();
+        lock(&b).release_buttons(&mut events);
+        let at = base + Duration::from_millis(55);
+        assert_eq!(
+            pen.put_edges(B, Claims::MadeUp, Point::new(100, 100), at, &mut events),
+            ["04F3:4068 button 0 lets go (no report says so); -3.0 ms; owner nobody; merge: release"]
+        );
+    }
+
+    #[test]
+    fn without_an_arbiter_nothing_is_traced() {
+        let mut pen = Pen::default();
+        let a = state(A);
+        let base = Instant::now();
+        for (ms, bits) in (0..).zip([0x22, 0x20, 0x26, 0x00]) {
+            assert!(traced(&mut pen, &a, bits, base, ms).is_empty());
+        }
+    }
+}
+
+/// Randomized runs of the merge behind the hinge arbiter; seeds are fixed, so a failure repeats.
+#[cfg(test)]
+mod hinge_random {
+    use super::*;
+    use std::time::Duration;
+
+    const IDS: [TabletId; 3] = [TabletId::new(0x04F3, 0x4063), TabletId::new(0x04F3, 0x4068), TabletId::new(0x04F3, 0x4069)];
+
+    struct Rng(u64);
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn chance(&mut self, percent: u64) -> bool {
+            self.below(100) < percent
+        }
+    }
+
+    /// The real `multipen::HingeArbiter`, line by line.
+    struct Hinge(Option<TabletId>);
+    impl DigitizerArbiter for Hinge {
+        fn admit(&mut self, id: TabletId, in_range: Option<bool>) -> bool {
+            match self.0 {
+                Some(owner) if owner == id => {
+                    if in_range == Some(false) {
+                        self.0 = None;
+                    }
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    if in_range == Some(true) {
+                        self.0 = Some(id);
+                    }
+                    true
+                }
+            }
+        }
+        fn forget(&mut self, id: TabletId) {
+            if self.0 == Some(id) {
+                self.0 = None;
+            }
+        }
+        fn owner(&self) -> Option<TabletId> {
+            self.0
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Call {
+        Side(i32, ButtonChange, Point, Option<Instant>),
+        Contact(bool, Option<Point>),
+        Tap(Point),
+        Entered,
+        Left,
+    }
+    type Log = Arc<Mutex<Vec<Call>>>;
+
+    fn shared(log: &Log) -> Shared {
+        let (a, b, c, d, e) = (log.clone(), log.clone(), log.clone(), log.clone(), log.clone());
+        Shared {
+            handlers: Handlers {
+                pen_tapped: Box::new(move |p| a.lock().unwrap().push(Call::Tap(p))),
+                pen_contact_changed: Box::new(move |on, p| b.lock().unwrap().push(Call::Contact(on, p))),
+                pen_moved: Box::new(|_| {}),
+                pen_data_changed: Box::new(|_| {}),
+                pen_entered_range: Box::new(move || c.lock().unwrap().push(Call::Entered)),
+                pen_left_range: Box::new(move || d.lock().unwrap().push(Call::Left)),
+                side_button_changed: Box::new(move |i, ch, p, at| e.lock().unwrap().push(Call::Side(i, ch, p, Some(at)))),
+                status_changed: Box::new(|_| {}),
+            },
+            pen: Mutex::default(),
+            status: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn layout() -> PenReportLayout {
+        PenReportLayout {
+            report_id: 7,
+            status_byte_offset: 1,
+            button0_mask: 0x02,
+            button1_mask: 0x04,
+            tip_mask: 0x01,
+            eraser_mask: 0x10,
+            x_offset: 2,
+            y_offset: 4,
+            max_x: 20000.0,
+            max_y: 10000.0,
+            pressure_offset: None,
+            max_pressure: 0,
+            in_range_mask: 0x20,
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Op {
+        /// `len` 6 is whole; less than 2 carries nothing, 2..6 only the status byte.
+        Rep { d: usize, bits: u8, x: u8, mapped: bool, bad_id: bool, len: usize },
+        Resume,
+        Death(usize),
+        ArbOff,
+        ArbOn,
+    }
+
+    fn point_of(d: usize, x: u8) -> Point {
+        Point::new(x as i32 + d as i32 * 1000, x as i32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn feed(shared: &Shared, state: &Mutex<DigitizerState>, d: usize, bits: u8, x: u8, mapped: bool, bad_id: bool, len: usize, at: Instant) {
+        let full = [if bad_id { 8 } else { 7 }, bits, x, 0, x, 0];
+        let map = |x: i32, _y: i32| mapped.then(|| point_of(d, x as u8));
+        shared.take_report(state, &full[..len], &map, at, &mut Vec::new());
+    }
+
+    fn random_op(rng: &mut Rng, n: usize, last: &mut [u8; 3], extras: bool) -> Op {
+        let d = rng.below(n as u64) as usize;
+        match rng.below(100) {
+            0..=2 => Op::Resume,
+            3..=6 => Op::Death(d),
+            7..=8 if extras => Op::ArbOff,
+            9..=10 if extras => Op::ArbOn,
+            _ => {
+                // Levels persist: flip one bit now and then.
+                for bit in [0x01u8, 0x02, 0x04, 0x10, 0x20] {
+                    let p = match bit {
+                        0x20 => 18,
+                        0x10 => 4,
+                        0x01 => 12,
+                        _ => 22,
+                    };
+                    if rng.chance(p) {
+                        last[d] ^= bit;
+                    }
+                }
+                Op::Rep {
+                    d,
+                    bits: last[d],
+                    x: if rng.chance(6) { 0 } else { 1 + rng.below(200) as u8 },
+                    mapped: !rng.chance(10),
+                    bad_id: rng.chance(3),
+                    len: if rng.chance(8) { rng.below(6) as usize } else { 6 },
+                }
+            }
+        }
+    }
+
+    fn shrink(ops: &[Op], run: &dyn Fn(&[Op]) -> Result<(), String>) -> (Vec<Op>, String) {
+        let mut ops = ops.to_vec();
+        let mut message = run(&ops).unwrap_err();
+        let mut i = 0;
+        while i < ops.len() {
+            let mut shorter = ops.clone();
+            shorter.remove(i);
+            match run(&shorter) {
+                Err(m) => {
+                    ops = shorter;
+                    message = m;
+                    i = 0;
+                }
+                Ok(()) => i += 1,
+            }
+        }
+        (ops, message)
+    }
+
+    /// Exact reference for one digitizer without an arbiter.
+    fn single(ops: &[Op]) -> Result<(), String> {
+        let log: Log = Arc::default();
+        let shared = shared(&log);
+        let state = Mutex::new(DigitizerState::new(IDS[0], layout()));
+        let base = Instant::now();
+        let (mut point, mut bit, mut claim, mut out) = (None::<Point>, [false; 2], [false; 2], [false; 2]);
+        let (mut tip, mut in_range, mut touching, mut placed) = (false, false, false, false);
+        for (step, &op) in ops.iter().enumerate() {
+            let at = base + Duration::from_millis(step as u64);
+            let mut want = Vec::new();
+            log.lock().unwrap().clear();
+            match op {
+                Op::Rep { bits, x, mapped, bad_id, len, .. } => {
+                    feed(&shared, &state, 0, bits, x, mapped, bad_id, len, at);
+                    if !bad_id && len >= 2 {
+                        if len == 6 {
+                            let mut on = bits & 0x20 != 0;
+                            if x != 0 {
+                                point = mapped.then(|| point_of(0, x));
+                                on &= mapped;
+                            }
+                            if on && !in_range {
+                                want.push(Call::Entered);
+                            }
+                            if !on && in_range {
+                                want.push(Call::Left);
+                            }
+                            in_range = on;
+                        }
+                        let now_tip = bits & 0x11 != 0;
+                        if now_tip && (!touching || (point.is_some() && !placed)) {
+                            touching = true;
+                            placed |= point.is_some();
+                            want.push(Call::Contact(true, point));
+                        }
+                        for b in 0..2 {
+                            let down = bits & (2 << b) != 0;
+                            if down != bit[b] {
+                                bit[b] = down;
+                                claim[b] = down && point.is_some();
+                            }
+                            if let (true, false, Some(place)) = (claim[b], out[b], point) {
+                                out[b] = true;
+                                want.push(Call::Side(b as i32, ButtonChange::Down, place, Some(at)));
+                            } else if !claim[b] && out[b] {
+                                out[b] = false;
+                                want.push(Call::Side(b as i32, ButtonChange::Up, point.unwrap_or_default(), None));
+                            }
+                        }
+                        if !now_tip && tip {
+                            if let Some(p) = point {
+                                want.push(Call::Tap(p));
+                            }
+                            if touching {
+                                want.push(Call::Contact(false, None));
+                            }
+                            touching = false;
+                            placed = false;
+                        }
+                        tip = now_tip;
+                    }
+                }
+                Op::Resume | Op::Death(_) => {
+                    let gone = matches!(op, Op::Death(_));
+                    if !gone {
+                        shared.reset_range();
+                        shared.forget_all(&[IDS[0]]);
+                        if in_range {
+                            want.push(Call::Left);
+                            in_range = false;
+                        }
+                    }
+                    shared.take_release(&state, gone, &mut Vec::new());
+                    for (b, was_down) in out.into_iter().enumerate() {
+                        if was_down {
+                            want.push(Call::Side(b as i32, ButtonChange::Cancelled, point.unwrap_or_default(), None));
+                        }
+                    }
+                    (bit, claim, out) = ([false; 2], [false; 2], [false; 2]);
+                    if tip && touching {
+                        want.push(Call::Contact(false, None));
+                    }
+                    (tip, touching, placed) = (false, false, false);
+                    if in_range {
+                        want.push(Call::Left);
+                        in_range = false;
+                    }
+                }
+                Op::ArbOff | Op::ArbOn => {}
+            }
+            let got: Vec<Call> = log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&c| match c {
+                    Call::Side(i, ch, p, _) if ch != ButtonChange::Down => Call::Side(i, ch, p, None),
+                    c => c,
+                })
+                .collect();
+            if got != want {
+                return Err(format!("step {step} {op:?}: got {got:?} want {want:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The invariants (a)-(h) for `n` digitizers behind the hinge arbiter.
+    fn invariants(n: usize, ops: &[Op], stats: &std::cell::Cell<u32>) -> Result<(), String> {
+        let log: Log = Arc::default();
+        let shared = shared(&log);
+        shared.pen().arbiter = Some(Box::new(Hinge(None)));
+        let states: Vec<_> = (0..n).map(|d| Mutex::new(DigitizerState::new(IDS[d], layout()))).collect();
+        let base = Instant::now();
+        let mut point = [None::<Point>; 3];
+        let mut bit = [[false; 2]; 3];
+        let mut tip = [false; 3];
+        // The latest report of the digitizer had no point: its claim has no place.
+        let mut unplaced = [false; 3];
+        let mut range = [false; 3];
+        let (mut since, mut out) = ([false; 2], [false; 2]);
+        // 0 no contact, 1 true without place, 2 true with place
+        let mut contact = 0;
+        let mut sources: Vec<(usize, Point, Instant)> = Vec::new();
+        for (step, &op) in ops.iter().enumerate() {
+            let at = base + Duration::from_millis(step as u64);
+            let fail = |why: &str, got: &[Call]| Err(format!("{why} at step {step} {op:?}; calls {got:?}"));
+            log.lock().unwrap().clear();
+            let had = range.iter().any(|&r| r);
+            let (mut entered, mut released, mut tapper, mut owner_before) = (false, false, None, None);
+            match op {
+                Op::Rep { d, bits, x, mapped, bad_id, len } => {
+                    owner_before = shared.pen().arbiter.as_ref().and_then(|a| a.owner());
+                    feed(&shared, &states[d], d, bits, x, mapped, bad_id, len, at);
+                    if !bad_id && len >= 2 {
+                        if len == 6 {
+                            let mut on = bits & 0x20 != 0;
+                            if x != 0 {
+                                point[d] = mapped.then(|| point_of(d, x));
+                                on &= mapped;
+                            }
+                            entered = on && !range[d];
+                            range[d] = on;
+                        }
+                        unplaced[d] = point[d].is_none();
+                        for b in 0..2 {
+                            bit[d][b] = bits & (2 << b) != 0;
+                            since[b] |= bit[d][b];
+                            if let (true, Some(p)) = (bit[d][b], point[d]) {
+                                sources.push((b, p, at));
+                            }
+                        }
+                        if tip[d] && bits & 0x11 == 0 {
+                            tapper = Some(d);
+                        }
+                        tip[d] = bits & 0x11 != 0;
+                    }
+                }
+                Op::Resume => {
+                    released = true;
+                    shared.reset_range();
+                    shared.forget_all(&IDS[..n]);
+                    for s in &states {
+                        shared.take_release(s, false, &mut Vec::new());
+                    }
+                    (bit, tip, range) = ([[false; 2]; 3], [false; 3], [false; 3]);
+                }
+                Op::Death(d) => {
+                    released = true;
+                    shared.take_release(&states[d], true, &mut Vec::new());
+                    (bit[d], tip[d], range[d]) = ([false; 2], false, false);
+                }
+                Op::ArbOff => shared.pen().arbiter = None,
+                Op::ArbOn => shared.pen().arbiter = Some(Box::new(Hinge(None))),
+            }
+            let got = log.lock().unwrap().clone();
+            for &call in &got {
+                match call {
+                    Call::Side(i, ch, p, t) => {
+                        let b = i as usize;
+                        if ch == ButtonChange::Down {
+                            if out[b] {
+                                return fail("(a) Down twice", &got);
+                            }
+                            if released {
+                                return fail("(d) Down from a release", &got);
+                            }
+                            if !since[b] && !(0..n).any(|d| bit[d][b]) {
+                                return fail("(b) Down nobody reported", &got);
+                            }
+                            let bare = (0..n).any(|d| bit[d][b] && unplaced[d]) && t == Some(at);
+                            if !bare && !sources.iter().any(|&(sb, sp, st)| sb == b && sp == p && Some(st) == t) {
+                                return fail("(h) Down point/time", &got);
+                            }
+                            out[b] = true;
+                        } else {
+                            if !out[b] {
+                                return fail("(a) release without Down", &got);
+                            }
+                            if released != (ch == ButtonChange::Cancelled) {
+                                return fail("(d) wrong kind of release", &got);
+                            }
+                            out[b] = false;
+                            since[b] = false;
+                        }
+                    }
+                    Call::Contact(on, p) => {
+                        let next = match (on, p) {
+                            (false, _) => 0,
+                            (true, None) => 1,
+                            (true, Some(_)) => 2,
+                        };
+                        if (next == 0 && contact == 0) || (next != 0 && next <= contact) {
+                            // A second placed touch-down is allowed once the first digitizer lifted.
+                            if !(next == 2 && contact == 2) {
+                                return fail("(f) contact sequence", &got);
+                            }
+                            stats.set(stats.get() + 1);
+                        }
+                        contact = next;
+                    }
+                    Call::Tap(_) => {
+                        let ok = tapper.is_some_and(|d| owner_before.is_none_or(|o| o == IDS[d]));
+                        if !ok {
+                            return fail("(g) tap", &got);
+                        }
+                    }
+                    Call::Entered | Call::Left => {}
+                }
+            }
+            let has = range.iter().any(|&r| r);
+            let lefts = got.iter().filter(|c| **c == Call::Left).count();
+            if lefts != usize::from(had && !has) {
+                return fail("(e) left", &got);
+            }
+            if got.contains(&Call::Entered) != entered {
+                return fail("(e) entered", &got);
+            }
+            for b in 0..2 {
+                if out[b] && !(0..n).any(|d| bit[d][b]) {
+                    return fail("(c) stuck button", &got);
+                }
+            }
+            if contact != 0 && !tip.iter().any(|&t| t) {
+                return fail("(f) contact stuck", &got);
+            }
+        }
+        Ok(())
+    }
+
+    fn drive(n: usize, extras: bool, sequences: u64, run: &dyn Fn(&[Op]) -> Result<(), String>) {
+        for seed in 0..sequences {
+            let mut rng = Rng::new(seed);
+            let mut last = [0x20u8; 3];
+            let steps = 5 + rng.below(36) as usize;
+            let ops: Vec<Op> = (0..steps).map(|_| random_op(&mut rng, n, &mut last, extras)).collect();
+            if run(&ops).is_err() {
+                let (short, message) = shrink(&ops, run);
+                panic!("seed {seed}: {message}\n seed shortest {short:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_digitizer_matches_the_edge_detector() {
+        drive(1, false, 1_500, &single);
+    }
+
+    #[test]
+    fn two_digitizers_keep_the_invariants() {
+        let second = std::cell::Cell::new(0);
+        drive(2, false, 1_500, &|ops| invariants(2, ops, &second));
+        println!("seed second placed touch-downs: {}", second.get());
+    }
+
+    #[test]
+    fn three_digitizers_keep_the_invariants() {
+        let second = std::cell::Cell::new(0);
+        drive(3, false, 800, &|ops| invariants(3, ops, &second));
+    }
+
+    #[test]
+    fn arbiter_removed_and_set_keeps_the_invariants() {
+        let second = std::cell::Cell::new(0);
+        drive(2, true, 1_200, &|ops| invariants(2, ops, &second));
+    }
+
+    /// One real pen over two overlapping screens, each digitizer sampling it `lag` steps late.
+    #[test]
+    fn a_physical_pen_over_the_hinge() {
+        let mut differ = [0u32; 3];
+        let mut split_holds = 0;
+        let mut shortest: [Option<(usize, u64, String)>; 3] = [None, None, None];
+        // Extra presses raised by a report that says the pen left (bits 0) or by one that says "up".
+        const CASES: u64 = 1_000;
+        for seed in 0..CASES {
+            let mut rng = Rng::new(seed ^ 0xABCD);
+            let lag = [rng.below(4) as usize, rng.below(4) as usize];
+            let steps = 20 + rng.below(60) as usize;
+            let (mut x, mut v) = (rng.below(201) as i32, 4i32);
+            let (mut down, mut hold) = (false, 6u64);
+            let mut truth = Vec::new();
+            let mut presses = 0;
+            let mut nth = Vec::new();
+            for t in 0..steps + 12 {
+                if rng.chance(15) {
+                    v = rng.below(13) as i32 - 6;
+                }
+                x = (x + v).clamp(0, 200);
+                if hold > 0 {
+                    hold -= 1;
+                } else if t < steps && (down || t + 8 <= steps) {
+                    down = !down;
+                    presses += u32::from(down);
+                    // A person holds a button far longer than the digitizers lag (8+ samples).
+                    hold = if down { 8 + rng.below(30) } else { 8 + rng.below(12) };
+                }
+                if t >= steps {
+                    down = false;
+                }
+                truth.push((x, down));
+                nth.push(presses);
+            }
+            let log: Log = Arc::default();
+            let shared = shared(&log);
+            shared.pen().arbiter = Some(Box::new(Hinge(None)));
+            let states = [Mutex::new(DigitizerState::new(IDS[0], layout())), Mutex::new(DigitizerState::new(IDS[1], layout()))];
+            let mut seen = [false; 2];
+            let mut trace = String::new();
+            let (mut splits, mut cut_at) = (0u32, None);
+            let base = Instant::now();
+            for t in 0..truth.len() {
+                let first = rng.below(2) as usize;
+                for d in [first, 1 - first] {
+                    let (x, down) = truth[t.saturating_sub(lag[d])];
+                    let visible = if d == 0 { x <= 120 } else { x >= 80 };
+                    if !visible && !seen[d] {
+                        continue;
+                    }
+                    seen[d] = visible;
+                    let bits = if visible { 0x20 | if down { 2 } else { 0 } } else { 0 };
+                    let before = log.lock().unwrap().len();
+                    feed(&shared, &states[d], d, bits, 1 + x as u8, true, false, 6, base + Duration::from_millis(t as u64));
+                    let new: Vec<_> = log.lock().unwrap()[before..]
+                        .iter()
+                        .filter_map(|c| match c {
+                            Call::Side(_, ch, ..) => Some(*ch),
+                            _ => None,
+                        })
+                        .collect();
+                    let of = nth[t.saturating_sub(lag[d])];
+                    for change in &new {
+                        if *change == ButtonChange::Up {
+                            // The owner leaves while the button is truly held.
+                            cut_at = (bits == 0 && down).then_some(of);
+                        } else if cut_at.take() == Some(of) {
+                            splits += 1;
+                        }
+                    }
+                    trace += &format!("t{t} {}:x{x} {bits:02x} {new:?}; ", ['A', 'B'][d]);
+                }
+            }
+            let calls = log.lock().unwrap().clone();
+            let downs = calls.iter().filter(|c| matches!(c, Call::Side(_, ButtonChange::Down, ..))).count() as u32;
+            let ups = calls.iter().filter(|c| matches!(c, Call::Side(_, ButtonChange::Up, ..))).count() as u32;
+            let class = if downs < presses {
+                Some(0)
+            } else if downs > presses + splits {
+                Some(1)
+            } else if ups != downs {
+                Some(2)
+            } else {
+                None
+            };
+            split_holds += splits;
+            if let Some(class) = class {
+                differ[class] += 1;
+                if shortest[class].as_ref().is_none_or(|s| trace.len() < s.0) {
+                    shortest[class] = Some((trace.len(), seed, format!("steps {}", steps)));
+                    shortest[class] = Some((trace.len(), seed, format!("lag {lag:?} true presses {presses} downs {downs} ups {ups}: {trace}")));
+                }
+            }
+        }
+        for (class, case) in shortest.iter().enumerate() {
+            if let Some((_, seed, text)) = case {
+                let cut: Vec<&str> = text.split("; ").collect();
+                println!("seed {seed} class {class}: {}", cut.iter().take(24).copied().collect::<Vec<_>>().join("; "));
+            }
+        }
+        println!("seed [lost, extra, unreleased] of {CASES}: {differ:?}, holds split by the leaving owner: {split_holds}");
+        // Extra presses (a press the lagging digitizer has not seen yet when the owner leaves is
+        // released and pressed again) are only counted: without a delay nothing can tell.
+        assert_eq!(differ, [0; 3], "seed: lost, extra or unreleased");
+    }
+
+    #[test]
+    fn random_bytes_and_layouts_never_panic() {
+        for seed in 0..2_000u64 {
+            let mut rng = Rng::new(seed ^ 0x5555);
+            let mut l = layout();
+            l.report_id = if rng.chance(30) { 0 } else { 7 };
+            l.status_byte_offset = rng.below(65) as _;
+            l.x_offset = rng.below(65) as _;
+            l.y_offset = rng.below(65) as _;
+            l.pressure_offset = rng.chance(50).then(|| rng.below(65) as _);
+            l.in_range_mask = rng.next() as u8;
+            l.button0_mask = rng.next() as u8;
+            l.button1_mask = rng.next() as u8;
+            l.tip_mask = rng.next() as u8;
+            let sizes = [0.0, 1e-300, 1.0, 65535.0, 1e300, f64::NAN];
+            l.max_x = sizes[rng.below(6) as usize];
+            l.max_y = sizes[rng.below(6) as usize];
+            let mapping = crate::pen_screen_mapper::PenMapping { left: -5000, top: 0, width: rng.below(3) as i32 * 4000, height: 1000, orientation: 1 + rng.below(4) as u32 };
+            let map = |x: i32, y: i32| Some(mapping.to_screen(x, y, l.max_x, l.max_y));
+            let mut state = DigitizerState::new(IDS[0], l);
+            let log: Log = Arc::default();
+            let shared = shared(&log);
+            let mutex = Mutex::new(DigitizerState::new(IDS[0], l));
+            for _ in 0..20 {
+                let len = rng.below(71) as usize;
+                let fill = rng.below(3);
+                let mut report: Vec<u8> = (0..len).map(|_| if fill == 0 { 0xFF } else { rng.next() as u8 }).collect();
+                if let Some(first) = report.first_mut() {
+                    if rng.chance(70) {
+                        *first = 7;
+                    }
+                }
+                state.process_report(&report, &map, &mut Vec::new());
+                shared.take_report(&mutex, &report, &map, Instant::now(), &mut Vec::new());
+            }
+        }
+    }
+
+    // The next two show the open finding H-1 of the bug hunt of 2026-12-24: one click at the hinge gives two
+    // actions when the second digitizer is later than the click lasts. The "HINGE" trace of real clicks at the
+    // hinge would settle it: it shows whether the lag is ever that long.
+
+    /// One click, seen by the non-owner a sample late, as the pen leaves the owner: two presses.
+    #[test]
+    #[ignore = "open finding H-1: needs the HINGE trace of real clicks to show whether the lag is that long"]
+    fn defect_late_claim_after_the_owners_release() {
+        let log: Log = Arc::default();
+        let shared = shared(&log);
+        shared.pen().arbiter = Some(Box::new(Hinge(None)));
+        let (a, b) = (Mutex::new(DigitizerState::new(IDS[0], layout())), Mutex::new(DigitizerState::new(IDS[1], layout())));
+        let f = |s: &Mutex<DigitizerState>, d: usize, bits: u8| feed(&shared, s, d, bits, 100, true, false, 6, Instant::now());
+        f(&a, 0, 0x20);
+        f(&b, 1, 0x20);
+        f(&a, 0, 0x22); // the click as the owner sees it
+        f(&a, 0, 0x20);
+        f(&b, 1, 0x22); // the same click, a sample late: not void, nothing to void at the release
+        f(&a, 0, 0x00); // the pen leaves the owner
+        f(&b, 1, 0x20);
+        let changes: Vec<ButtonChange> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| match c {
+                Call::Side(_, change, ..) => Some(*change),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changes, [ButtonChange::Down, ButtonChange::Up], "seed none (fixed sequence): one click");
+    }
+
+    /// The other digitizer's reader is late by a whole click: its queue is read when the owner has left.
+    #[test]
+    #[ignore = "open finding H-1: needs the HINGE trace of real clicks to show whether the lag is that long"]
+    fn defect_late_backlog_after_the_owner_left() {
+        let log: Log = Arc::default();
+        let shared = shared(&log);
+        shared.pen().arbiter = Some(Box::new(Hinge(None)));
+        let (a, b) = (Mutex::new(DigitizerState::new(IDS[0], layout())), Mutex::new(DigitizerState::new(IDS[1], layout())));
+        let f = |s: &Mutex<DigitizerState>, d: usize, bits: u8| feed(&shared, s, d, bits, 100, true, false, 6, Instant::now());
+        for bits in [0x20, 0x22, 0x20, 0x00] {
+            f(&a, 0, bits);
+        }
+        for bits in [0x20, 0x22, 0x20, 0x00] {
+            f(&b, 1, bits);
+        }
+        let downs = log.lock().unwrap().iter().filter(|c| matches!(c, Call::Side(_, ButtonChange::Down, ..))).count();
+        assert_eq!(downs, 1, "seed none (fixed sequence): one click");
     }
 }
