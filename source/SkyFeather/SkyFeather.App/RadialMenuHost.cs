@@ -31,6 +31,11 @@ public sealed class RadialMenuHost : IDisposable
     private long _latestHover;
     private long _renderedHover;
     private bool _hoverRendering;
+    // Builds in a row that failed. Touched only on the menu thread.
+    private int _failedBuilds;
+
+    /// <summary>The menu could not be built twice in a row. Raised on the menu thread, once until a build succeeds.</summary>
+    public event Action<Exception>? BuildFailed;
 
     public RadialMenuHost(Config config)
     {
@@ -44,24 +49,67 @@ public sealed class RadialMenuHost : IDisposable
     private void ThreadMain()
     {
         _dispatcher = Dispatcher.CurrentDispatcher;
-        Rebuild();
+        _dispatcher.UnhandledException += OnUnhandledException;
+        // Posted, not called: only what runs inside a dispatcher operation reaches that handler.
+        _dispatcher.BeginInvoke(Rebuild);
         _ready.Set();
         Dispatcher.Run();
     }
 
     private void Rebuild()
     {
-        _window?.Destroy();
-        _preparing?.Destroy();
-        _window = null;
+        Drop();
         var next = new RadialWindow(_config);
         _preparing = next;
+        // A window closed from outside (WM_CLOSE) cannot be shown again; the next Show builds another.
+        // Our own Destroy comes after the fields are cleared, so it does not match.
+        next.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_window, next)) _window = null;
+            if (ReferenceEquals(_preparing, next)) _preparing = null;
+        };
         // Never called for a window destroyed meanwhile.
         next.Prepare(() =>
         {
             _preparing = null;
             _window = next;
+            _failedBuilds = 0;
         });
+    }
+
+    private void Drop()
+    {
+        StopHoverRendering();
+        var window = _window;
+        var preparing = _preparing;
+        // The fields first, so a window whose closing fails is let go all the same.
+        _window = null;
+        _preparing = null;
+        window?.Destroy();
+        preparing?.Destroy();
+    }
+
+    // Without this an exception on the menu thread ends the whole process without a word: the application's
+    // handler hears only the main thread's dispatcher.
+    private void OnUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs args)
+    {
+        // Read now: the dispatcher reuses one args object, so an exception thrown while the window closes
+        // would replace this one.
+        args.Handled = true;
+        var error = args.Exception;
+        Log.Write("RADIAL", "Menu failed; the next press builds a new one", error);
+        // No ready window: it was a build that failed.
+        if (_window is null) _failedBuilds++;
+        try
+        {
+            Drop();
+        }
+        catch (Exception ex)
+        {
+            // An exception out of this handler would end the process.
+            Log.Write("RADIAL", "The broken window could not be closed", ex);
+        }
+        if (_failedBuilds == 2) BuildFailed?.Invoke(error);
     }
 
     /// <summary>Shows the already-rendered menu at a screen point.</summary>
@@ -85,6 +133,8 @@ public sealed class RadialMenuHost : IDisposable
             }
             if (_window is null)
             {
+                // After a failure or a close from outside nothing is being prepared; this press builds a new one.
+                if (_preparing is null) Rebuild();
                 Log.Write("RADIAL", "menu not shown: it is still being drawn");
                 return;
             }
@@ -174,19 +224,13 @@ public sealed class RadialMenuHost : IDisposable
         });
     }
 
-    public void Refresh() => Post(() =>
-    {
-        StopHoverRendering();
-        Rebuild();
-    });
+    public void Refresh() => Post(Rebuild);
 
     private void Post(Action action) => _dispatcher?.BeginInvoke(action);
 
     public void Dispose() => _dispatcher?.BeginInvoke(() =>
     {
-        StopHoverRendering();
-        _window?.Destroy();
-        _preparing?.Destroy();
+        Drop();
         Dispatcher.CurrentDispatcher.InvokeShutdown();
     });
 }

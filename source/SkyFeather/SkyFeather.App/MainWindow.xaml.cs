@@ -86,6 +86,8 @@ public partial class MainWindow : Window
         _rawButtons.PenDataChanged += data =>
             UpdateLiveStatus(data.X, data.Y, data.Pressure, data.MaxPressure);
         _rawButtons.StatusChanged += text => Dispatcher.BeginInvoke(() => DeviceStatus.Text = text);
+        // Raised on the menu's own thread.
+        _radialMenu.BuildFailed += error => Dispatcher.BeginInvoke(() => DeviceStatus.Text = Localization.T("MenuFailed") + error.Message);
         _rawButtons.Start();
         // Queued behind the status that Start has just queued, so that this one stays.
         if (Config.ReadError is { } readError)
@@ -150,6 +152,9 @@ public partial class MainWindow : Window
         base.OnSourceInitialized(e);
         var hwnd = new WindowInteropHelper(this).Handle;
         HwndSource.FromHwnd(hwnd)?.AddHook(DeviceChangeHook);
+        // WM_POINTERDEVICECHANGE is sent only to a window registered for it.
+        if (!RegisterPointerDeviceNotifications(hwnd, false))
+            Log.Write("PEN-MAP", $"RegisterPointerDeviceNotifications failed: {Marshal.GetLastWin32Error()}");
     }
 
     private const int WmDeviceChange = 0x0219;
@@ -158,6 +163,9 @@ public partial class MainWindow : Window
     private const int WmNcHitTest = 0x0084;
     private const int HtLeft = 10, HtRight = 11, HtTop = 12, HtTopLeft = 13,
         HtTopRight = 14, HtBottom = 15, HtBottomLeft = 16, HtBottomRight = 17;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool RegisterPointerDeviceNotifications(IntPtr window, bool notifyRange);
 
     private IntPtr DeviceChangeHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {

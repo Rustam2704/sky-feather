@@ -47,6 +47,7 @@ internal static class Localization
         ["StartFailed"] = L("Sky Feather could not start: ", "Не вдалося запустити Sky Feather: ", "Не удалось запустить Sky Feather: "),
         ["SettingsSaveFailed"] = L("Could not save settings: ", "Не вдалося зберегти налаштування: ", "Не удалось сохранить настройки: "),
         ["SettingsUnread"] = L("Could not read the settings, so the defaults are in use for now; your file is kept: ", "Не вдалося прочитати налаштування, тому поки діють стандартні; ваш файл збережено: ", "Не удалось прочитать настройки, поэтому пока действуют стандартные; ваш файл сохранён: "),
+        ["MenuFailed"] = L("The radial menu cannot be drawn: ", "Не вдається намалювати Radial Menu: ", "Не удаётся нарисовать Radial Menu: "),
         ["AutostartFailed"] = L("Could not apply autostart: ", "Не вдалося застосувати автозапуск: ", "Не удалось применить автозапуск: "),
         ["ProgramMissing"] = L("No such file. Choose the program with Browse, without arguments, or leave the field empty for a screenshot.", "Такого файлу немає. Виберіть програму кнопкою «Огляд», без аргументів, або залиште поле порожнім для знімка екрана.", "Такого файла нет. Выберите программу кнопкой «Обзор», без аргументов, или оставьте поле пустым для снимка экрана."),
         ["BindingSaved"] = L("Binding saved", "Призначення збережено", "Назначение сохранено"),

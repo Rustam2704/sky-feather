@@ -16,21 +16,24 @@ namespace SkyFeather;
 /// under screen rotation, multiple monitors and display scaling: we never
 /// hard-code an orientation, we read Windows' current mapping.
 ///
-/// The result is cached and rebuilt via <see cref="Invalidate"/> (called on
-/// WM_DISPLAYCHANGE / WM_POINTERDEVICECHANGE). If no pointer device is exposed it
-/// falls back to a plain stretch onto the primary screen so the app still works.
+/// A successful lookup is cached and rebuilt via <see cref="Invalidate"/> (called
+/// on WM_DISPLAYCHANGE / WM_POINTERDEVICECHANGE). While the lookup gives nothing
+/// (no pointer device, or Windows still settling after a display change) points
+/// are stretched onto the primary screen and every next one asks again.
 /// </summary>
 internal static class PenScreenMapper
 {
     private static readonly object Sync = new();
     private static PenMapping? _mapping;
-    private static bool _resolved;
+    // A failed lookup is retried at every pen report, so it is logged only once
+    // until the next success or Invalidate.
+    private static bool _failureLogged;
 
     /// <summary>Drop the cached mapping so the next <see cref="Map"/> re-reads it
     /// from Windows. Call when the display or pointer devices change.</summary>
     public static void Invalidate()
     {
-        lock (Sync) { _mapping = null; _resolved = false; }
+        lock (Sync) { _mapping = null; _failureLogged = false; }
     }
 
     public static System.Drawing.Point Map(int x, int y, double maxX, double maxY)
@@ -38,7 +41,8 @@ internal static class PenScreenMapper
         PenMapping? mapping;
         lock (Sync)
         {
-            if (!_resolved) { _mapping = Resolve(); _resolved = true; }
+            // Only a success is kept: a failure may be over by the next report.
+            _mapping ??= Resolve();
             mapping = _mapping;
         }
         return mapping is { } m ? m.ToScreen(x, y, maxX, maxY) : PrimaryStretch(x, y, maxX, maxY);
@@ -55,21 +59,22 @@ internal static class PenScreenMapper
             bounds.Top + (int)Math.Round(Math.Clamp(y / maxY, 0, 1) * Math.Max(0, bounds.Height - 1)));
     }
 
+    // Called under Sync.
     private static PenMapping? Resolve()
     {
         try
         {
             uint count = 0;
-            if (!GetPointerDevices(ref count, null) || count == 0) return null;
+            if (!GetPointerDevices(ref count, null) || count == 0) return NoScreen();
 
             var devices = new PointerDeviceInfo[count];
-            if (!GetPointerDevices(ref count, devices)) return null;
+            if (!GetPointerDevices(ref count, devices)) return NoScreen();
 
             // Prefer a pen digitizer, then touch, then whatever is present.
             var chosen = Pick(devices, PointerDeviceType.IntegratedPen, PointerDeviceType.ExternalPen)
                       ?? Pick(devices, PointerDeviceType.Touch)
                       ?? (devices.Length > 0 ? devices[0] : (PointerDeviceInfo?)null);
-            if (chosen is not { } device || device.Monitor == IntPtr.Zero) return null;
+            if (chosen is not { } device || device.Monitor == IntPtr.Zero) return NoScreen();
 
             // rcMonitor is the display's rectangle on the virtual desktop in
             // physical pixels: its Left/Top place a non-primary touchscreen
@@ -77,20 +82,32 @@ internal static class PenScreenMapper
             // size. (displayRect from GetPointerDeviceRects gives only the
             // resolution with a 0,0 origin, so it cannot place a second monitor.)
             var info = new MonitorInfo { CbSize = Marshal.SizeOf<MonitorInfo>() };
-            if (!GetMonitorInfo(device.Monitor, ref info)) return null;
+            if (!GetMonitorInfo(device.Monitor, ref info)) return NoScreen();
             var r = info.RcMonitor;
             var width = r.Right - r.Left;
             var height = r.Bottom - r.Top;
-            if (width <= 0 || height <= 0) return null;
+            if (width <= 0 || height <= 0) return NoScreen();
 
             Log.Write("PEN-MAP", $"monitor=({r.Left},{r.Top} {width}x{height}) orientation={device.DisplayOrientation} type={device.PointerDeviceType}");
+            _failureLogged = false;
             return new PenMapping(r.Left, r.Top, width, height, device.DisplayOrientation);
         }
         catch (Exception ex)
         {
-            Log.Write("PEN-MAP", "Pointer-device mapping unavailable; using primary-screen stretch", ex);
+            if (!_failureLogged)
+                Log.Write("PEN-MAP", "Pointer-device mapping unavailable; using primary-screen stretch", ex);
+            _failureLogged = true;
             return null;
         }
+    }
+
+    // Called under Sync.
+    private static PenMapping? NoScreen()
+    {
+        if (!_failureLogged)
+            Log.Write("PEN-MAP", "No screen found for the pen; using the primary screen until one is");
+        _failureLogged = true;
+        return null;
     }
 
     private static PointerDeviceInfo? Pick(PointerDeviceInfo[] devices, params PointerDeviceType[] types)
