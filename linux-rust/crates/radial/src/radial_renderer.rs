@@ -1,6 +1,6 @@
 use cosmic_text::{
-    Align, Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache,
-    Weight, Wrap,
+    Align, Attrs, Buffer, Color as TextColor, Ellipsize, EllipsizeHeightLimit, Family, FontSystem,
+    Metrics, Shaping, SwashCache, Weight, Wrap,
 };
 use sky_feather_base::RadialBinding;
 use tiny_skia::{
@@ -392,6 +392,12 @@ fn draw_text(
     let mut buffer = Buffer::new(fs, Metrics::new(font_px, line_height));
     // WPF's `TextWrapping.Wrap`: by word, and a word wider than the box breaks inside.
     buffer.set_wrap(if wrap_width.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
+    if wrap_width.is_some() {
+        // A name longer than its box ends in an ellipsis on the last line that fits, as WPF's
+        // `TextTrimming.CharacterEllipsis` does: it does not run over the neighbours and the ring.
+        let fit = ((box_h / line_height).floor() as usize).max(1);
+        buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(fit)));
+    }
     buffer.set_size(wrap_width, None);
     let attrs = Attrs::new().family(Family::SansSerif).weight(Weight(weight));
     buffer.set_text(text, &attrs, Shaping::Advanced, Some(Align::Center));
@@ -752,6 +758,37 @@ fn new_font_system() -> FontSystem {
         None => sky_feather_base::log::write("RADIAL", "fc-match gave no sans-serif family; fontdb default used"),
     }
     fs
+}
+
+#[cfg(test)]
+mod label_fit {
+    use super::*;
+
+    #[test]
+    fn a_name_longer_than_its_box_stays_inside_the_box() {
+        let mut fs = new_font_system();
+        let mut swash = SwashCache::new();
+        let (box_w, box_h) = (LABEL_BOX_WIDTH as f32, LABEL_BOX_HEIGHT as f32);
+        let origin = (100.0, 100.0);
+        let mut painted = |caption: &str| {
+            let mut pix = Pixmap::new(300, 300).unwrap();
+            draw_text(
+                &mut pix, &mut fs, &mut swash, caption, 600, LABEL_FONT_SIZE as f32, origin, box_w, box_h, Some(box_w),
+            )
+        };
+        // A machine without a font paints nothing: there is nothing to measure on it.
+        let Some(short) = painted("Undo") else { return };
+        assert!(short.height() <= box_h, "{short:?}");
+        for caption in [
+            "A very long name of an action that no sector has room for at all",
+            "Supercalifragilisticexpialidocious",
+            "Отменить последнее действие в редакторе",
+        ] {
+            let long = painted(caption).unwrap();
+            assert!(long.top() >= origin.1 && long.bottom() <= origin.1 + box_h, "{caption}: {long:?}");
+            assert!(long.left() >= origin.0 - 1.0 && long.right() <= origin.0 + box_w + 1.0, "{caption}: {long:?}");
+        }
+    }
 }
 
 #[cfg(test)]

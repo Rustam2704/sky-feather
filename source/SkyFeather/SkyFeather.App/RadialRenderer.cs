@@ -142,7 +142,7 @@ public static class RadialRenderer
                 Text = caption,
                 Foreground = Brushes.White, FontFamily = new FontFamily("Segoe UI"), FontSize = LabelFontSize,
                 FontWeight = FontWeights.SemiBold, TextAlignment = TextAlignment.Center,
-                TextWrapping = TextWrapping.Wrap,
+                TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis,
                 HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
             };
             var box = new Grid { Width = LabelBoxWidth, Height = LabelBoxHeight, Opacity = NormalOpacity, IsHitTestVisible = false, CacheMode = new BitmapCache(HoverScale) };
@@ -156,7 +156,7 @@ public static class RadialRenderer
             {
                 Text = caption, Foreground = Brushes.White, FontFamily = new FontFamily("Segoe UI"), FontSize = LabelFontSize,
                 FontWeight = FontWeights.SemiBold, TextAlignment = TextAlignment.Center,
-                TextWrapping = TextWrapping.Wrap,
+                TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis,
                 HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
             };
             var highlightBox = new Grid { Width = box.Width, Height = box.Height, Opacity = DormantOpacity, IsHitTestVisible = false, CacheMode = new BitmapCache(HoverScale) };
