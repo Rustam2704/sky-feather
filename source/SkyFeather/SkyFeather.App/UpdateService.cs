@@ -31,6 +31,11 @@ internal static class UpdateService
 
     private const string RepositoryUrl = "https://github.com/Rustam2704/sky-feather";
 
+    // HttpClient's own timeout covers only the time up to the headers: a download whose connection
+    // died silently would never end, and the settings would stay locked. Velopack 1.2.0 reports
+    // progress only every 3 % of the package, so this is the limit for each 3 %, not for each byte.
+    private static readonly TimeSpan SilenceLimit = TimeSpan.FromSeconds(60);
+
     public static string CurrentVersion =>
         typeof(UpdateService).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
 
@@ -70,12 +75,24 @@ internal static class UpdateService
     /// </summary>
     public static async Task<string?> DownloadAndStartUpdaterAsync(UpdateInfo info, Action<int> progress)
     {
+        using var silence = new CancellationTokenSource(SilenceLimit);
         try
         {
             var manager = CreateManager();
-            await manager.DownloadUpdatesAsync(info, progress).ConfigureAwait(false);
+            // Every report renews the deadline. While Velopack applies delta packages locally it does
+            // not look at the token.
+            await manager.DownloadUpdatesAsync(info, percent =>
+            {
+                silence.CancelAfter(SilenceLimit);
+                progress(percent);
+            }, silence.Token).ConfigureAwait(false);
             manager.WaitExitThenApplyUpdates(info.TargetFullRelease, silent: false, restart: true, [PostUpdateArgument]);
             return null;
+        }
+        catch (OperationCanceledException ex) when (silence.IsCancellationRequested)
+        {
+            Log.Write("UPDATE", "Update download or apply failed", ex);
+            return "The download made no progress for 60 seconds. Check the connection and try again.";
         }
         catch (Exception ex)
         {

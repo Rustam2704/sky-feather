@@ -21,7 +21,7 @@ public sealed class OtdSyncService
     private const string TarballUrl =
         "https://codeload.github.com/OpenTabletDriver/OpenTabletDriver/tar.gz/refs/heads/master";
     private const string ConfigMarker = "/OpenTabletDriver.Configurations/Configurations/";
-    private static readonly TimeSpan DownloadDeadline = TimeSpan.FromSeconds(180);
+    private static readonly TimeSpan SilenceLimit = TimeSpan.FromSeconds(60);
     // The repository archive is a few megabytes: a wrong response must not grow the process without bound.
     private const long MaxArchiveBytes = 256L * 1024 * 1024;
     // A real configuration is a few KB with a few identifiers; one file must not fill the memory either.
@@ -98,21 +98,22 @@ public sealed class OtdSyncService
     private static async Task<MemoryStream> DownloadArchiveAsync(CancellationToken token)
     {
         // HttpClient.Timeout stops counting at the headers, so a stalled body would never end:
-        // one deadline of our own covers the whole transfer instead.
+        // a limit of our own on silence replaces it, so a slow link that still delivers is not cut off.
         using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("PenMenu/1.0");
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(DownloadDeadline);
+        using var silence = CancellationTokenSource.CreateLinkedTokenSource(token);
+        silence.CancelAfter(SilenceLimit);
 
         var archive = new MemoryStream();
         try
         {
-            await using var network = await http.GetStreamAsync(TarballUrl, deadline.Token).ConfigureAwait(false);
+            await using var network = await http.GetStreamAsync(TarballUrl, silence.Token).ConfigureAwait(false);
             await using var gzip = new GZipStream(network, CompressionMode.Decompress);
             var buffer = new byte[81920];
             int read;
-            while ((read = await gzip.ReadAsync(buffer, deadline.Token).ConfigureAwait(false)) > 0)
+            while ((read = await gzip.ReadAsync(buffer, silence.Token).ConfigureAwait(false)) > 0)
             {
+                silence.CancelAfter(SilenceLimit);
                 if (archive.Length + read > MaxArchiveBytes)
                     throw new InvalidDataException("The downloaded archive is larger than 256 MB.");
                 archive.Write(buffer, 0, read);
@@ -121,7 +122,7 @@ public sealed class OtdSyncService
         catch (OperationCanceledException ex) when (!token.IsCancellationRequested)
         {
             throw new TimeoutException(
-                "The download did not finish within 3 minutes. Check the connection and try again.", ex);
+                "No data arrived for 60 seconds. Check the connection and try again.", ex);
         }
         archive.Position = 0;
         return archive;
