@@ -41,6 +41,8 @@ internal static class AppPaths
     /// Takes over the data of a version up to 1.0.4. Called once at startup, before
     /// anything reads the settings. If the copy fails, this run keeps working in the
     /// old folder, so nothing is replaced by defaults, and the next start tries again.
+    /// Once the data is in the new folder, the old settings are renamed, so deleting
+    /// the new settings later does not bring them back.
     /// </summary>
     public static void AdoptOldData()
     {
@@ -52,6 +54,24 @@ internal static class AppPaths
         {
             Root = OldRoot;
             Log.Write("CONFIG", "Moving the data to the new folder failed", ex);
+            return;
+        }
+        RetireOldSettings();
+    }
+
+    // The old file's name is the record that it was taken over, also by an earlier version.
+    // A failed rename does not send this run to the old folder; the next start tries again.
+    // RescueReplacedCopy looks for "settings.json", so it does not rescue a renamed one either.
+    private static void RetireOldSettings()
+    {
+        try
+        {
+            var old = Path.Combine(OldRoot, "settings.json");
+            if (File.Exists(Settings) && File.Exists(old)) File.Move(old, old + ".taken-over", overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            Log.Write("CONFIG", "Renaming the old settings failed", ex);
         }
     }
 
@@ -92,13 +112,13 @@ internal static class AppPaths
         }
     }
 
-    // The settings go last: once they are there, the data counts as taken over.
+    // The settings go last: once they are there, the data counts as taken over. A folder without them has none to give.
     private static void CopyData(string from)
     {
-        if (File.Exists(Settings)) return;
-        foreach (var file in FolderFiles(from)) CopyFile(file, InRoot(from, file));
         var settings = Path.Combine(from, "settings.json");
-        if (File.Exists(settings)) CopyFile(settings, Settings);
+        if (File.Exists(Settings) || !File.Exists(settings)) return;
+        foreach (var file in FolderFiles(from)) CopyFile(file, InRoot(from, file));
+        CopyFile(settings, Settings);
     }
 
     // The data beside the settings.
@@ -112,9 +132,11 @@ internal static class AppPaths
 
     private static void CopyFile(string source, string target)
     {
-        if (File.Exists(target)) return;
+        // An older target is what a half-failed move left behind: that run went on in the old
+        // folder and may have changed the source since. File.Copy keeps the source's time.
+        if (File.Exists(target) && File.GetLastWriteTimeUtc(target) >= File.GetLastWriteTimeUtc(source)) return;
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         File.Copy(source, target + ".part", overwrite: true);
-        File.Move(target + ".part", target);
+        File.Move(target + ".part", target, overwrite: true);
     }
 }
