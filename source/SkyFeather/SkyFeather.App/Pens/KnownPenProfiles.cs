@@ -37,13 +37,16 @@ public static class KnownPenProfiles
 
         foreach (var profile in LoadProfiles())
         {
+            // Problem has refused a profile without one of these numbers.
+            var maxPressure = profile.MaxPressure.GetValueOrDefault();
             caps[profile.PathKeyword] = new PenCapabilities(
-                profile.Name, profile.ButtonCount, profile.MaxX, profile.MaxY, profile.MaxPressure, PenProfileSource.Builtin);
+                profile.Name, profile.ButtonCount.GetValueOrDefault(), profile.MaxX, profile.MaxY, maxPressure, PenProfileSource.Builtin);
 
             var r = profile.Report;
             layouts[profile.PathKeyword] = new PenReportLayout(
-                r.ReportId, r.StatusByteOffset, r.Button0Mask, r.Button1Mask, r.TipMask,
-                r.XOffset, r.YOffset, profile.MaxX, profile.MaxY, r.PressureOffset, profile.MaxPressure, r.InRangeMask);
+                r.ReportId.GetValueOrDefault(), r.StatusByteOffset, r.Button0Mask.GetValueOrDefault(),
+                r.Button1Mask.GetValueOrDefault(), r.TipMask.GetValueOrDefault(),
+                r.XOffset, r.YOffset, profile.MaxX, profile.MaxY, r.PressureOffset, maxPressure, r.InRangeMask);
         }
 
         ByPathKeyword = caps;
@@ -92,8 +95,10 @@ public static class KnownPenProfiles
         }
     }
 
-    // A profile's numbers become report indexes and divisors, and its keyword selects
-    // which devices are read. A field that is missing from the file is null or 0 here.
+    // A profile's numbers become report indexes, bit masks and divisors, and its keyword
+    // selects which devices are read. It also replaces the shipped profile of the same
+    // pen, so one that cannot be right must not get through. A field that is missing
+    // from the file is null or 0 here.
     private static string? Problem(DeviceProfileDto? profile)
     {
         // No HID report is longer than this many bytes.
@@ -102,9 +107,13 @@ public static class KnownPenProfiles
         if (string.IsNullOrWhiteSpace(profile.Name)) return "name is missing";
         if (profile.PathKeyword is not { } keyword || keyword.Trim().Length < 3)
             return "pathKeyword must be at least 3 characters (an empty one would match every device)";
-        if (profile.MaxX <= 0 || profile.MaxY <= 0 || profile.MaxPressure < 0)
+        if (profile.ButtonCount is null) return "buttonCount is missing";
+        if (profile.MaxX <= 0 || profile.MaxY <= 0 || profile.MaxPressure is null or < 0)
             return "maxX and maxY must be positive, maxPressure not negative";
         if (profile.Report is not { } report) return "report is missing";
+        if (report.ReportId is null) return "reportId is missing";
+        if (report.Button0Mask is null || report.Button1Mask is null) return "button0Mask or button1Mask is missing";
+        if (report.TipMask is null or 0) return "tipMask is missing or 0: the menu must know when the pen touches the screen";
         // Byte 0 is the report id, so data starts at 1.
         foreach (var offset in new[] { report.StatusByteOffset, report.XOffset, report.YOffset })
             if (offset is < 1 or >= maxOffset) return $"offset {offset} is outside 1..{maxOffset}";

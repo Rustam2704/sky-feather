@@ -3,7 +3,8 @@
 Puts key shortcuts and a radial menu on the side buttons of a pen (stylus). The menu opens while the pen
 is above the screen, not while it touches it. Windows, and Linux with a Wayland desktop (made on KDE Plasma 6).
 
-Side buttons work with the pens that have a built-in profile: WACF2200, ELAN2513, ELAN9008 and ELAN9009.
+Side buttons work with the pens that have a built-in profile: WACF2200 on Windows; WACF2200, ELAN2513, ELAN9008 and
+ELAN9009 on Linux.
 
 ## Windows
 

@@ -199,8 +199,35 @@ fn validate(profile: &DeviceProfileDto) -> Result<(), String> {
             return Err(format!("{name} {offset} is outside 1..{MAX_OFFSET}"));
         }
     }
+    if report.tip_mask == 0 {
+        return Err("tipMask is 0: the menu must know when the pen touches the screen".into());
+    }
     if !(-1..MAX_OFFSET).contains(&report.pressure_offset) || report.pressure_offset == 0 {
         return Err(format!("pressureOffset {} is neither -1 nor inside 1..{MAX_OFFSET}", report.pressure_offset));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A user profile replaces the shipped one of the same pen: one without the tip bit would
+    /// open the menu while the pen touches the screen, one without a field would silence the pen.
+    #[test]
+    fn a_profile_that_cannot_be_right_is_refused() {
+        let good = include_str!("../../../Profiles/elan9008.json");
+        assert!(parse_profile(good).is_ok());
+        for (from, to) in [
+            ("\"tipMask\": 2", "\"tipMask\": 0"),
+            ("\"tipMask\"", "\"tipMsk\""),
+            ("\"reportId\"", "\"reportld\""),
+            ("\"button1Mask\"", "\"button1\""),
+            ("\"xOffset\": 2", "\"xOffset\": 0"),
+        ] {
+            let bad = good.replacen(from, to, 1);
+            assert_ne!(bad, good, "{from} is not in the profile");
+            assert!(parse_profile(&bad).is_err(), "accepted with {to}");
+        }
+    }
 }

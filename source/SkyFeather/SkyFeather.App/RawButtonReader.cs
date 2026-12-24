@@ -162,7 +162,7 @@ public sealed class RawButtonReader : IDisposable
                 var report = reports + i * reportSize;
                 if (Marshal.ReadByte(report) != layout.ReportId) continue;
                 var bits = Marshal.ReadByte(report, layout.StatusByteOffset);
-                if (reportSize > layout.YOffset + 1)
+                if (reportSize > Math.Max(layout.XOffset, layout.YOffset) + 1)
                 {
                     var x = (ushort)(Marshal.ReadByte(report, layout.XOffset) | Marshal.ReadByte(report, layout.XOffset + 1) << 8);
                     var y = (ushort)(Marshal.ReadByte(report, layout.YOffset) | Marshal.ReadByte(report, layout.YOffset + 1) << 8);
