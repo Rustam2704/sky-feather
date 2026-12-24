@@ -43,6 +43,15 @@ public partial class App : System.Windows.Application
             Shutdown();
             return;
         }
+        // Without its folder the program would take this for a first run. It must not run at all.
+        // No log line: the log lives in that folder.
+        if (!AppPaths.IsAvailable)
+        {
+            MessageBox.Show(Localization.T("StartFailed") + Localization.T("NoSettingsFolder"),
+                "Sky Feather", MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown(1);
+            return;
+        }
         // The previous copy is gone now, so nobody writes to the old folder any more.
         AppPaths.AdoptOldData();
         base.OnStartup(e);
@@ -86,7 +95,8 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        Log.Write("APP", "Stopped");
+        // A second launch that only handed over must not write into the running copy's log.
+        if (_ownsMutex) Log.Write("APP", "Stopped");
         _showSettingsWait?.Unregister(null);
         _showSettings?.Dispose();
         if (_ownsMutex) _singleInstance?.ReleaseMutex();

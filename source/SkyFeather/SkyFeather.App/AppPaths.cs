@@ -11,12 +11,25 @@ internal static class AppPaths
     /// %LOCALAPPDATA%\SkyFeather (the package id), and Setup.exe run over an
     /// existing copy deletes that whole folder.
     /// </summary>
-    public static string Root { get; private set; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SkyFeather");
+    /// <remarks>Throws while Windows names no such folder; see <see cref="IsAvailable"/>.
+    /// Not an IOException: the settings reader takes a missing file or folder for a first run.</remarks>
+    public static string Root => _root
+        ?? throw new InvalidOperationException("The application data folder (%APPDATA%) is not available.");
+
+    internal static bool IsAvailable => _root is not null;
+
+    private static string? _root = AppFolder(Environment.SpecialFolder.ApplicationData);
 
     /// <summary>Where versions up to 1.0.4 kept the data: the installation folder.</summary>
-    private static string OldRoot { get; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SkyFeather");
+    private static string? OldRoot { get; } = AppFolder(Environment.SpecialFolder.LocalApplicationData);
+
+    // GetFolderPath answers "" for a folder that is not there, as a redirected one on an absent
+    // network share. Combined with the name it would be a folder below the working directory.
+    private static string? AppFolder(Environment.SpecialFolder parent)
+    {
+        var path = Environment.GetFolderPath(parent);
+        return path.Length == 0 ? null : Path.Combine(path, "SkyFeather");
+    }
 
     public static string Settings => Path.Combine(Root, "settings.json");
     public static string LogDirectory => Path.Combine(Root, "logs");
@@ -46,27 +59,29 @@ internal static class AppPaths
     /// </summary>
     public static void AdoptOldData()
     {
+        // No such folder, no old data.
+        if (OldRoot is not { } oldRoot) return;
         try
         {
-            CopyData(OldRoot);
+            CopyData(oldRoot);
         }
         catch (Exception ex)
         {
-            Root = OldRoot;
+            _root = oldRoot;
             Log.Write("CONFIG", "Moving the data to the new folder failed", ex);
             return;
         }
-        RetireOldSettings();
+        RetireOldSettings(oldRoot);
     }
 
     // The old file's name is the record that it was taken over, also by an earlier version.
     // A failed rename does not send this run to the old folder; the next start tries again.
     // RescueReplacedCopy looks for "settings.json", so it does not rescue a renamed one either.
-    private static void RetireOldSettings()
+    private static void RetireOldSettings(string oldRoot)
     {
         try
         {
-            var old = Path.Combine(OldRoot, "settings.json");
+            var old = Path.Combine(oldRoot, "settings.json");
             if (File.Exists(Settings) && File.Exists(old)) File.Move(old, old + ".taken-over", overwrite: true);
         }
         catch (Exception ex)
@@ -82,9 +97,10 @@ internal static class AppPaths
     /// </summary>
     public static void RescueReplacedCopy()
     {
+        if (OldRoot is not { } oldRoot) return;
         try
         {
-            var replaced = Directory.EnumerateDirectories(Path.GetDirectoryName(OldRoot)!, "SkyFeather.*")
+            var replaced = Directory.EnumerateDirectories(Path.GetDirectoryName(oldRoot)!, "SkyFeather.*")
                 .Where(directory => File.Exists(Path.Combine(directory, "settings.json")))
                 .OrderByDescending(directory => File.GetLastWriteTimeUtc(Path.Combine(directory, "settings.json")))
                 .FirstOrDefault();
