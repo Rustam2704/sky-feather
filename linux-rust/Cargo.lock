@@ -4583,7 +4583,6 @@ name = "sky-feather-tools"
 version = "1.0.9"
 dependencies = [
  "chrono",
- "serde_json",
  "sky-feather-base",
  "sky-feather-pens",
 ]

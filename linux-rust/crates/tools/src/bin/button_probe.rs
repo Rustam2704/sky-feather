@@ -6,6 +6,8 @@
 //! same node. The Windows Raw Input registration, the low level mouse/keyboard
 //! hooks and the probe window have no Linux counterpart and are dropped; the
 //! output goes to the console and to `buttonprobe.log` in the log directory.
+//! Usage: `button_probe [keyword]` (default `wacf2200`), matched against the device's own
+//! name as a profile's `pathKeyword`.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -16,6 +18,8 @@ use std::thread;
 
 use sky_feather_base::app_paths;
 use sky_feather_pens::hid::{get_hid_devices, HidDevice};
+use sky_feather_pens::pen_profile_resolver::path_contains;
+use sky_feather_pens::udev_access;
 
 /// Console plus log file behind one lock, so lines of different threads never mix.
 struct Sink {
@@ -43,6 +47,15 @@ fn is_digitizer(application_usages: &[u32]) -> bool {
     application_usages.iter().any(|usage| usage >> 16 == 0x0D)
 }
 
+/// Why nothing is being read: a wrong keyword and a node without access must not look alike.
+fn no_reader_text(keyword: &str, found: usize) -> String {
+    if found == 0 {
+        format!("No digitizer matches \"{keyword}\".")
+    } else {
+        format!("Found {found} node(s) of digitizers matching \"{keyword}\", but none may be read or opened (see above).")
+    }
+}
+
 fn main() {
     let log_path: PathBuf = app_paths::log_directory().join("buttonprobe.log");
     let file = log_path
@@ -55,11 +68,12 @@ fn main() {
         });
     let sink: SharedSink = Arc::new(Mutex::new(Sink { stdout: io::stdout(), file }));
 
-    // Which device to watch: a keyword of its path/name, as in a profile's
-    // `pathKeyword`. The original is fixed to the WACF2200; that stays the default.
-    let keyword = std::env::args().nth(1).unwrap_or_else(|| "wacf2200".to_string()).to_lowercase();
+    // Which device to watch: a keyword of its own name, matched as a profile's
+    // `pathKeyword`, so that what works here works in a profile. The original is fixed to
+    // the WACF2200; that stays the default.
+    let keyword = std::env::args().nth(1).unwrap_or_else(|| "wacf2200".to_string());
     if keyword.trim().is_empty() {
-        eprintln!("usage: button_probe [path keyword], e.g. wacf2200");
+        eprintln!("usage: button_probe [keyword of the device's name], e.g. wacf2200");
         sky_feather_base::log::flush();
         std::process::exit(2);
     }
@@ -67,7 +81,7 @@ fn main() {
     log(&sink, "=== HID device inventory ===");
     let mut targets: Vec<HidDevice> = Vec::new();
     for device in get_hid_devices() {
-        if !device.device_path.to_lowercase().contains(&keyword) {
+        if !path_contains(&device, &keyword) {
             continue;
         }
         let descriptor = device.get_report_descriptor();
@@ -98,7 +112,8 @@ fn main() {
         targets.push(device);
     }
 
-    log(&sink, &format!("=== Reading {} collections ===", targets.len()));
+    let found = targets.len();
+    log(&sink, &format!("=== Reading {found} collections ==="));
     let mut workers = Vec::new();
     for device in targets {
         let tag = device
@@ -113,16 +128,16 @@ fn main() {
             }
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => log(
                 &sink,
-                &format!("{}: {err} (install udev/70-sky-feather.rules)", device.hidraw_path.display()),
+                &format!("{}: {err} ({})", device.hidraw_path.display(), udev_access::hint(&device.sysfs_path)),
             ),
             Err(err) => log(&sink, &format!("{}: open failed: {err}", device.hidraw_path.display())),
         }
     }
 
     if workers.is_empty() {
-        log(&sink, "No readable WACF2200 device found.");
+        log(&sink, &no_reader_text(&keyword, found));
         sky_feather_base::log::flush();
-        return;
+        std::process::exit(1);
     }
     log(&sink, "");
     log(&sink, ">>> PRESS THE PEN SIDE BUTTONS NOW <<<");
@@ -172,7 +187,16 @@ fn changes(previous: &[u8], current: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::is_digitizer;
+    use super::{is_digitizer, no_reader_text};
+
+    #[test]
+    fn no_reader_text_tells_no_match_from_no_access() {
+        let none = no_reader_text("MyPen", 0);
+        let closed = no_reader_text("MyPen", 2);
+        assert!(none.contains("\"MyPen\"") && closed.contains("\"MyPen\""));
+        assert!(closed.contains('2'));
+        assert_ne!(none, closed);
+    }
 
     #[test]
     fn only_digitizer_collections_are_read() {
