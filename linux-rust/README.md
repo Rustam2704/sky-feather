@@ -36,6 +36,10 @@ version needs are compiled into it; `sky-feather udev-rules` prints them. When t
 refuses access to the pen or to `/dev/uinput`, the program saves its rules in `~/.local/share/SkyFeather`
 and the settings window shows the command that installs them (this replaces the file, so add your own
 lines again afterwards): `sudo sh ~/.local/share/SkyFeather/udev.sh`.
+For a pen that the shipped rules do not list, the settings window shows the one rule line this pen needs: put it
+into `/etc/udev/rules.d/70-sky-feather-own.rules` (a file of your own, which installing the program's rules does
+not replace), then run `sudo udevadm control --reload && sudo udevadm trigger`. When the rules are installed and
+only `/dev/uinput` cannot be opened, the window shows `sudo modprobe uinput` instead.
 One rule tags the program's virtual input device so that KWin does not count it as a mouse and can still enter
 tablet mode; a file that lacks only this line is not reported. To get it, install the rules the program prints
 (this replaces the file too):

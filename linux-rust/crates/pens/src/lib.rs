@@ -9,5 +9,6 @@ pub mod otd_profile_index;
 pub mod otd_sync_service;
 pub mod pen_database;
 pub mod pen_profile_resolver;
+pub mod udev_access;
 
 pub use sky_feather_base::pens::*;

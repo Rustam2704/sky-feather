@@ -1285,7 +1285,9 @@ fn compose_status(message: &str, problems: &[(Problem, String)]) -> String {
         return message.to_string();
     }
     // The access rules come before all: they explain the others, and their command must not be cut off.
-    let (rules, others): (Vec<_>, Vec<_>) = problems.iter().partition(|(problem, _)| *problem == Problem::UdevRules);
+    let (rules, others): (Vec<_>, Vec<_>) = problems
+        .iter()
+        .partition(|(problem, _)| matches!(problem, Problem::UdevRules | Problem::UdevApply | Problem::UdevPen));
     let command_first = !rules.is_empty();
     let texts: Vec<String> = rules.into_iter().chain(others).map(|(problem, detail)| problem.text(detail)).collect();
     let texts = texts.join("; ");
@@ -1593,7 +1595,9 @@ mod tests {
             format!("Settings saved · ⚠ {}; {}", Problem::PenReader.text("ELAN"), Problem::RadialMenu.text(""))
         );
         assert!(compose_status("", &problems).starts_with("⚠ "));
-        let rules = [problems, vec![(Problem::UdevRules, "sudo sh x".to_string())]].concat();
-        assert!(compose_status("Settings saved", &rules).starts_with(&format!("⚠ {}; ", Problem::UdevRules.text("sudo sh x"))));
+        for access in [Problem::UdevRules, Problem::UdevApply, Problem::UdevPen] {
+            let rules = [problems.clone(), vec![(access, "sudo sh x".to_string())]].concat();
+            assert!(compose_status("Settings saved", &rules).starts_with(&format!("⚠ {}; ", access.text("sudo sh x"))));
+        }
     }
 }

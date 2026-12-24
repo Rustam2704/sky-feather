@@ -1,14 +1,21 @@
 //! Replacement for the original's WM_DEVICECHANGE hook: a udev monitor on the
-//! `hidraw` subsystem. The thread blocks in `poll` on the monitor descriptor and
-//! a stop pipe, drains the pending events, then calls `on_change` once per
-//! wake-up.
+//! `hidraw` subsystem, and on `misc` for `uinput` alone: after `modprobe uinput` no
+//! pen is announced, yet keys can be sent from then on. The thread blocks in `poll`
+//! on the monitor descriptor and a stop pipe, drains the pending events, then calls
+//! `on_change` once per wake-up, unless it brought only `misc` events that do not count.
 
 use crate::raw_button_reader::poll_with_stop;
 use sky_feather_base::log;
+use std::ffi::OsStr;
 use std::io::{self, PipeWriter};
 use std::os::fd::AsRawFd;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
+
+/// Whether an event tells of a change: any `hidraw` event, and of `misc` only `uinput` appearing or changing.
+fn counts(subsystem: Option<&OsStr>, sysname: &OsStr, removed: bool) -> bool {
+    subsystem != Some(OsStr::new("misc")) || (sysname == "uinput" && !removed)
+}
 
 pub struct DeviceMonitor {
     stop: Option<PipeWriter>,
@@ -24,6 +31,7 @@ impl DeviceMonitor {
         let thread = std::thread::spawn(move || {
             let socket = match udev::MonitorBuilder::new()
                 .and_then(|builder| builder.match_subsystem("hidraw"))
+                .and_then(|builder| builder.match_subsystem("misc"))
                 .and_then(|builder| builder.listen())
             {
                 Ok(socket) => {
@@ -46,9 +54,17 @@ impl DeviceMonitor {
                 if polled.stopped {
                     return;
                 }
-                // Drain every pending event; one notification per wake-up.
-                for _ in socket.iter() {}
-                on_change();
+                // Drain every pending event; one notification per wake-up. A wake-up that brings none
+                // means the socket lost some (its buffer overran): those may have been the pen's.
+                let (mut any, mut change) = (false, false);
+                for event in socket.iter() {
+                    any = true;
+                    let removed = matches!(event.event_type(), udev::EventType::Remove);
+                    change |= counts(event.subsystem(), event.sysname(), removed);
+                }
+                if change || !any {
+                    on_change();
+                }
             }
         });
         match ready_rx.recv() {
@@ -71,5 +87,20 @@ impl Drop for DeviceMonitor {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn of_the_misc_devices_only_uinput_appearing_counts() {
+        let event = |subsystem: &str, name: &str, removed| counts(Some(OsStr::new(subsystem)), OsStr::new(name), removed);
+        assert!(event("hidraw", "hidraw0", false));
+        assert!(event("hidraw", "hidraw0", true));
+        assert!(event("misc", "uinput", false));
+        assert!(!event("misc", "uinput", true));
+        assert!(!event("misc", "rfkill", false));
     }
 }

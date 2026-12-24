@@ -35,6 +35,10 @@ pub enum Problem {
     ConfigSave,
     /// The installed udev rules are not the ones this version ships (app).
     UdevRules,
+    /// The udev rules are installed but not in force; the detail is the command that is missing (app).
+    UdevApply,
+    /// No shipped udev rule names a pen that may not be read; the detail is the rule to add (app).
+    UdevPen,
     /// Changes of KWin's pen-to-screen binding cannot be listened for (crates/input).
     BindingWatch,
     /// A button's action could not get a thread (app).
@@ -58,6 +62,8 @@ impl Problem {
             Problem::ConfigRing => "HealthConfigRing",
             Problem::ConfigSave => "HealthConfigSave",
             Problem::UdevRules => "HealthUdevRules",
+            Problem::UdevApply => "HealthUdevApply",
+            Problem::UdevPen => "HealthUdevPen",
             Problem::BindingWatch => "HealthBindingWatch",
             Problem::ActionThread => "HealthActionThread",
             Problem::ResumeWatch => "HealthResumeWatch",
