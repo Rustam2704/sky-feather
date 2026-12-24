@@ -32,11 +32,11 @@ public partial class MainWindow
             if (binding is not null)
             {
                 var profile = KnownPenProfiles.LayoutByPathKeyword[binding.DeviceKeyword];
-                var device = binding.Layout;
-                if (device != profile)
-                    Log.Write("PEN", $"Range from the device: profile {profile.MaxX} x {profile.MaxY} " +
-                        $"pressure {profile.MaxPressure}, device {device.MaxX} x {device.MaxY} " +
-                        $"pressure {device.MaxPressure}");
+                var used = binding.Layout;
+                if (binding.Declared is { } declared && declared.DiffersFrom(profile))
+                    Log.Write("PEN", $"The device declares {declared.MaxX} x {declared.MaxY} pressure {declared.MaxPressure} " +
+                        $"(0 = nothing), the profile says {profile.MaxX} x {profile.MaxY} pressure {profile.MaxPressure}; " +
+                        $"used: {used.MaxX} x {used.MaxY} pressure {used.MaxPressure}");
                 _rawButtons.Configure(
                     name => name.Contains(binding.DeviceKeyword, StringComparison.OrdinalIgnoreCase),
                     binding.Layout);

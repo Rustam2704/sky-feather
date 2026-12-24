@@ -116,8 +116,9 @@ public sealed class PenProfileResolver
     /// Finds the input binding (device-match keyword + report layout) for the
     /// connected pen we know how to parse, or null if none is connected. Only
     /// devices with a layout in <see cref="KnownPenProfiles.LayoutByPathKeyword"/>
-    /// can have their buttons captured today. The layout's X/Y/pressure maxima are the
-    /// ones the device declares, where it declares them.
+    /// can have their buttons captured today. Under a shipped profile the layout's X and Y
+    /// maxima are the ones the device declares, where it declares them
+    /// (<see cref="PenReportLayout.WithRange"/>).
     /// </summary>
     public PenInputBinding? ResolveActiveInput()
     {
@@ -126,20 +127,26 @@ public sealed class PenProfileResolver
             var path = SafePath(device);
             foreach (var (keyword, layout) in KnownPenProfiles.LayoutByPathKeyword)
                 if (path.Contains(keyword, StringComparison.OrdinalIgnoreCase))
-                    return new PenInputBinding(keyword, WithDeviceRange(keyword, layout));
+                {
+                    var declared = DeclaredBy(keyword, layout.ReportId);
+                    var used = declared is { } range
+                        ? layout.WithRange(range, KnownPenProfiles.PersonsOwn.Contains(keyword))
+                        : layout;
+                    return new PenInputBinding(keyword, used, declared);
+                }
         }
         return null;
     }
 
     // On Windows one pen is several HidDevices, one per top-level collection, all with the keyword
     // in their path, so the one that matched first need not be the one that describes the pen.
-    private PenReportLayout WithDeviceRange(string keyword, PenReportLayout layout)
+    private DeclaredRange? DeclaredBy(string keyword, byte reportId)
     {
         foreach (var device in Devices)
             if (SafePath(device).Contains(keyword, StringComparison.OrdinalIgnoreCase)
-                && GenericDigitizerProbe.RangeOf(device, layout.ReportId) is { } range)
-                return layout.WithRange(range);
-        return layout;
+                && GenericDigitizerProbe.RangeOf(device, reportId) is { } range)
+                return range;
+        return null;
     }
 
     private static string SafePath(HidDevice device)

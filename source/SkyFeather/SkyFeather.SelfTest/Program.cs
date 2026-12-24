@@ -187,8 +187,17 @@ touchDescriptor[7] = profileLayout.ReportId;
 var touchFirst = new FakeHidDevice($@"\\?\hid#{penKeyword}&col01", 0x1111, 0x0001, "Touch", touchDescriptor);
 var rangedPen = new FakeHidDevice($@"\\?\hid#{penKeyword}&col02", 0x1111, 0x0001, "Ranged pen", rangedDescriptor);
 var declared = Resolver(new OtdProfileIndex(), touchFirst, rangedPen).ResolveActiveInput()?.Layout;
-Check("the range the pen declares replaces the profile's",
-    declared == profileLayout with { MaxX = 34468, MaxY = 21542, MaxPressure = 4095 }, $"got {declared}");
+// A person's own profile for this pen on the machine that runs the test keeps its numbers.
+var expectedRange = KnownPenProfiles.PersonsOwn.Contains(penKeyword)
+    ? profileLayout
+    : profileLayout with { MaxX = 34468, MaxY = 21542 };
+Check("the X and Y the pen declares replace a shipped profile's, the pressure maximum stays",
+    declared == expectedRange, $"got {declared}");
+var pensOwn = new DeclaredRange(34468, 21542, 4095);
+Check("a person's own profile keeps its range",
+    profileLayout.WithRange(pensOwn, personsOwn: true) == profileLayout, "the device's range was taken");
+Check("a device that declares nothing leaves the profile's range",
+    profileLayout.WithRange(new DeclaredRange(0, -1, 0), personsOwn: false) == profileLayout, "the range changed");
 
 var undeclared = Resolver(new OtdProfileIndex(), builtinPen).ResolveActiveInput()?.Layout;
 Check("a pen with another report id leaves the profile's layout", undeclared == profileLayout, $"got {undeclared}");

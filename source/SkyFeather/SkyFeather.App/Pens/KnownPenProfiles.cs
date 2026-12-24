@@ -29,6 +29,9 @@ public static class KnownPenProfiles
     /// with an entry here can have their buttons captured.</summary>
     public static readonly IReadOnlyDictionary<string, PenReportLayout> LayoutByPathKeyword;
 
+    /// <summary>The keywords whose profile is a file of the person's own, not a shipped one.</summary>
+    public static readonly IReadOnlySet<string> PersonsOwn;
+
     /// <summary>A layout to start the reader with before the active pen is
     /// resolved. Just needs to be non-null; the real one is set on connect.</summary>
     public static readonly PenReportLayout DefaultLayout;
@@ -42,9 +45,11 @@ public static class KnownPenProfiles
         var layouts = new Dictionary<string, PenReportLayout>(StringComparer.OrdinalIgnoreCase);
 
         var refused = new List<ProfileRefusal>();
+        var own = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var profile in LoadProfiles(refused))
+        foreach (var (profile, shipped) in LoadProfiles(refused))
         {
+            if (!shipped) own.Add(profile.PathKeyword);
             // Problem has refused a profile without one of these numbers.
             var maxPressure = profile.MaxPressure.GetValueOrDefault();
             caps[profile.PathKeyword] = new PenCapabilities(
@@ -60,6 +65,7 @@ public static class KnownPenProfiles
 
         ByPathKeyword = caps;
         LayoutByPathKeyword = layouts;
+        PersonsOwn = own;
         // Complete only here: the loader is lazy and adds to it while the loop above runs.
         Refused = refused;
         DefaultLayout = layouts.Values.FirstOrDefault()
@@ -69,12 +75,12 @@ public static class KnownPenProfiles
     // Shipped profiles first, then the user's. A user profile with the same
     // keyword overwrites the bundled one, and because it lives outside the
     // installation folder it also survives an update.
-    private static IEnumerable<DeviceProfileDto> LoadProfiles(List<ProfileRefusal> refused)
+    private static IEnumerable<(DeviceProfileDto Profile, bool Shipped)> LoadProfiles(List<ProfileRefusal> refused)
     {
         foreach (var profile in LoadProfilesFrom(AppPaths.ProfilesDirectory, shipped: true, refused))
-            yield return profile;
+            yield return (profile, true);
         foreach (var profile in LoadProfilesFrom(AppPaths.UserProfilesDirectory, shipped: false, refused))
-            yield return profile;
+            yield return (profile, false);
     }
 
     private static IEnumerable<DeviceProfileDto> LoadProfilesFrom(
