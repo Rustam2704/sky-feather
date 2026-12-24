@@ -18,10 +18,16 @@ on:
     branches: ['release/**']
 
 # The actions are named by commit, not by a tag that can be moved.
-# No job may write to the repository except `draft` and `windows`, which make or fill the draft. The jobs that compile and
-# test run every dependency's build script: they get a read-only token, and the checkout does not leave it on disk.
+# No job may write to the repository except `draft` and `windows-upload`, which make or fill the draft. The jobs that
+# compile and test run every dependency's build script: they get a read-only token, and the checkout does not leave it
+# on disk. That holds for the Windows half too: `windows` builds and packs it, `windows-upload` only uploads it.
 permissions:
   contents: read
+
+# One run at a time. Two runs for one version would both find no draft and make two (a draft has no tag to clash on).
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   RUST_TOOLCHAIN: 1.100.0
@@ -101,6 +107,8 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          # The Linux archives only, by the name `build` gave them: no other job's artifact may put a file among them.
+          pattern: '*-linux-gnu'
           path: out
           merge-multiple: true
       - name: Draft release
@@ -110,7 +118,16 @@ jobs:
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
           test -n "$version"
           test -f "$GITHUB_WORKSPACE/out/sky-feather-$version-x86_64-v3-linux-gnu.tar.gz"
-          state=$(gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          # The release is looked up in ONE listing that fails loudly: a lookup error read as "no release" would make a
+          # second draft of the same version (`gh release view` reports "not found" also when its search for a draft failed).
+          releases="repos/$GITHUB_REPOSITORY/releases"
+          this=".[] | select(.tag_name == \"v$version\")"
+          drafts=$(gh api --paginate "$releases" --jq "$this | .draft")
+          case "$(printf '%s' "$drafts" | grep -c . || true)" in
+            0) state=none ;;
+            1) state=$drafts ;;
+            *) echo "more than one release is named v$version: delete the extra drafts" >&2; exit 1 ;;
+          esac
           case "$state" in
             none)
               gh release create "v$version" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
@@ -119,7 +136,21 @@ jobs:
                 "$GITHUB_WORKSPACE"/out/*
               ;;
             true)
-              gh release upload "v$version" --repo "$GITHUB_REPOSITORY" "$GITHUB_WORKSPACE"/out/*
+              # A re-run adds what the draft still lacks (a platform that failed the first time). It never replaces an
+              # asset, and never adds one built from another commit than the draft's.
+              target=$(gh api --paginate "$releases" --jq "$this | .target_commitish")
+              if [ "$target" != "$GITHUB_SHA" ]; then
+                echo "the draft v$version is of commit $target, this run is of $GITHUB_SHA: delete the draft or run on its commit" >&2
+                exit 1
+              fi
+              gh api --paginate "$releases" --jq "$this | .assets[].name" > "$RUNNER_TEMP/have.txt"
+              missing=()
+              for file in "$GITHUB_WORKSPACE"/out/*; do
+                grep -qxF "$(basename "$file")" "$RUNNER_TEMP/have.txt" || missing+=("$file")
+              done
+              if [ "${#missing[@]}" -gt 0 ]; then
+                gh release upload "v$version" --repo "$GITHUB_REPOSITORY" "${missing[@]}"
+              fi
               ;;
             *)
               echo "v$version is already published: a published release is never changed" >&2
@@ -127,16 +158,14 @@ jobs:
               ;;
           esac
 
-  # The Windows half, into the draft that `draft` made (sequenced after it so two jobs never create the release at
-  # once). No --publish: the draft stays a draft until the owner publishes it. The Velopack tool is pinned to the
-  # library version the app references (SkyFeather.App.csproj). If this job fails after a partial upload, delete the
-  # stray Windows assets from the draft before re-running: vpk refuses an existing asset name and a draft that already
-  # holds releases.win.json.
+  # The Windows half is built and packed here with the read-only token (the build runs the build code of every NuGet
+  # package) and handed to `windows-upload` as an artifact. The Velopack tool is pinned to the library version the app
+  # references (SkyFeather.App.csproj).
   windows:
     needs: draft
+    # `draft` runs although one platform's build failed; without this line that failure would skip the Windows half too.
+    if: ${{ !cancelled() && needs.draft.result == 'success' }}
     runs-on: windows-latest
-    permissions:
-      contents: write
     defaults:
       run:
         shell: bash
@@ -166,5 +195,46 @@ jobs:
       - name: Setup.exe keeps the settings, the app starts
         shell: pwsh
         run: ../scripts/Test-Setup.ps1 -Setup Releases/SkyFeather-win-Setup.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows
+          path: source/SkyFeather/SkyFeather.App/Releases/*
+          if-no-files-found: error
+          # A re-run of this job replaces its own earlier artifact instead of failing on the name.
+          overwrite: true
+
+  # Into the draft that `draft` made (after it, so two jobs never create the release at once). This job holds the write
+  # token and builds nothing: it reads the version from the checkout, takes the packed files and uploads them. No
+  # --publish: the draft stays a draft until the owner publishes it. If it fails after a partial upload, delete the stray
+  # Windows assets from the draft before re-running: vpk refuses an existing asset name and a draft that already holds
+  # releases.win.json.
+  windows-upload:
+    needs: windows
+    if: ${{ !cancelled() && needs.windows.result == 'success' }}
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: source/SkyFeather/SkyFeather.App
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Velopack tool
+        run: dotnet tool install -g vpk --version 1.2.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows
+          path: source/SkyFeather/SkyFeather.App/Releases
       - name: Upload into the draft, no publish
-        run: vpk upload github --repoUrl "https://github.com/$GITHUB_REPOSITORY" --token "${{ github.token }}" -o Releases --merge --tag "v$VERSION" --releaseName "Sky Feather $VERSION"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' SkyFeather.App.csproj)
+          test -n "$version"
+          vpk upload github --repoUrl "https://github.com/$GITHUB_REPOSITORY" --token "$GH_TOKEN" -o Releases --merge --tag "v$version" --releaseName "Sky Feather $version"
