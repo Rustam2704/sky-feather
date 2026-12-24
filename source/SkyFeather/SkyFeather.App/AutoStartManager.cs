@@ -29,10 +29,47 @@ internal static class AutoStartManager
             return;
         }
 
-        var executable = Environment.ProcessPath
-            ?? throw new InvalidOperationException("Application executable path is unavailable.");
-        key.SetValue(ValueName, $"\"{executable}\" {AutoStartArgument}", RegistryValueKind.String);
+        WriteEntry(key);
         using var approved = Registry.CurrentUser.OpenSubKey(ApprovedKey, true);
         approved?.DeleteValue(ValueName, false);
     }
+
+    /// <summary>
+    /// Points an autostart that is on to this copy, for example after its folder was moved.
+    /// Never touches the StartupApproved value, which is Task Manager's switch.
+    /// </summary>
+    public static void FollowThisCopy()
+    {
+        if (!IsEnabled()) return;
+        using var key = Registry.CurrentUser.OpenSubKey(RunKey, true)
+            ?? throw new InvalidOperationException("Windows startup registry key is unavailable.");
+        if (key.GetValue(ValueName) is string entry && !StartsThisCopy(entry)) WriteEntry(key);
+    }
+
+    /// <summary>
+    /// For the uninstaller: removes the entry only if it starts this copy, another copy's
+    /// entry is not ours. Does not throw: a throwing hook ends the uninstall step with an error.
+    /// </summary>
+    public static void RemoveOwnEntry()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunKey, true);
+            if (key?.GetValue(ValueName) is string entry && StartsThisCopy(entry))
+                key.DeleteValue(ValueName, false);
+        }
+        catch (Exception ex)
+        {
+            Log.Write("AUTOSTART", "Failed to remove the entry on uninstall", ex);
+        }
+    }
+
+    private static string Executable => Environment.ProcessPath
+        ?? throw new InvalidOperationException("Application executable path is unavailable.");
+
+    private static void WriteEntry(RegistryKey key) =>
+        key.SetValue(ValueName, $"\"{Executable}\" {AutoStartArgument}", RegistryValueKind.String);
+
+    private static bool StartsThisCopy(string entry) =>
+        entry.Contains(Executable, StringComparison.OrdinalIgnoreCase);
 }

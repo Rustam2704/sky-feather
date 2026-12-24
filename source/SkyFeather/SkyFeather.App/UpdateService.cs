@@ -37,6 +37,9 @@ internal static class UpdateService
     private static UpdateManager CreateManager() =>
         new(new GithubSource(RepositoryUrl, accessToken: null, prerelease: false));
 
+    /// <summary>Installed by Setup.exe, not a build or portable folder. Can throw.</summary>
+    public static bool IsInstalledCopy => CreateManager() is { IsInstalled: true, IsPortable: false };
+
     public static async Task<UpdateCheck> CheckAsync()
     {
         try
@@ -62,7 +65,8 @@ internal static class UpdateService
     /// Downloads the update and starts the updater, which waits (up to a minute) for
     /// this process to exit, installs the new build and starts it. Returns null when
     /// the updater is waiting: the caller must then close the application. On an
-    /// error message nothing has changed and the application goes on.
+    /// error message nothing is installed and the application goes on; a package that
+    /// is already downloaded waits for the next check.
     /// </summary>
     public static async Task<string?> DownloadAndStartUpdaterAsync(UpdateInfo info, Action<int> progress)
     {

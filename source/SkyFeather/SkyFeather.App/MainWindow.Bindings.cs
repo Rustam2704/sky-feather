@@ -25,17 +25,19 @@ public partial class MainWindow
     }
     private void Save_OnClick(object sender, RoutedEventArgs e)
     {
-        // Without a change here the autostart entry stays as it is: it may have been
-        // switched in Task Manager.
+        // Without a change here the autostart stays on or off as it is: it may have been
+        // switched in Task Manager. An entry that is on is only pointed to this copy.
         Exception? autoStartError = null;
-        if (ReadAutoStart())
+        var autoStartChanged = ReadAutoStart();
+        try
         {
-            try { AutoStartManager.SetEnabled(AutoStartToggle.IsChecked == true); }
-            catch (Exception ex)
-            {
-                Log.Write("AUTOSTART", "Failed to apply autostart on save", ex);
-                autoStartError = ex;
-            }
+            if (autoStartChanged) AutoStartManager.SetEnabled(AutoStartToggle.IsChecked == true);
+            else AutoStartManager.FollowThisCopy();
+        }
+        catch (Exception ex)
+        {
+            Log.Write("AUTOSTART", "Failed to apply autostart on save", ex);
+            autoStartError = ex;
         }
         var enabled = AutoStartManager.IsEnabled();
         if (!TrySave(config =>

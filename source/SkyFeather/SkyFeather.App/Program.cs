@@ -17,7 +17,16 @@ internal static class Program
         // Kept inline as the very first statement on purpose — Velopack's packaging
         // tool verifies this, and anything running earlier would race the hooks.
         // A failure here must never stop the application from starting.
-        try { VelopackApp.Build().OnAfterInstallFastCallback(_ => AppPaths.RescueReplacedCopy()).Run(); }
+        // Auto-apply is off: it installs a downloaded package at every start, before the
+        // single-instance check, so a second start would kill the running copy.
+        try
+        {
+            VelopackApp.Build()
+                .SetAutoApplyOnStartup(false)
+                .OnAfterInstallFastCallback(_ => AppPaths.RescueReplacedCopy())
+                .OnBeforeUninstallFastCallback(_ => AutoStartManager.RemoveOwnEntry())
+                .Run();
+        }
         catch (Exception ex) { Log.Write("UPDATE", "Velopack startup hooks failed", ex); }
 
         var app = new App();
