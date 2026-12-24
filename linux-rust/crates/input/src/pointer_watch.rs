@@ -13,7 +13,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use evdev::{AbsoluteAxisCode, AttributeSet, Device, EventType, InputEvent, KeyCode, RelativeAxisCode};
+use evdev::{
+    AbsInfo, AbsoluteAxisCode, AttributeSet, Device, EventType, InputEvent, KeyCode, RelativeAxisCode,
+    SynchronizationCode,
+};
 use sky_feather_base::health::{self, Problem};
 use sky_feather_base::log;
 
@@ -21,6 +24,12 @@ use crate::action_executor::VIRTUAL_DEVICE_NAME;
 
 /// libinput's tap timeout: a touch shorter than this is a tap.
 const TAP_TIMEOUT: Duration = Duration::from_millis(180);
+
+/// libinput's tap motion threshold: a finger that travelled further did not tap.
+const TAP_SLOP_MM: f64 = 1.3;
+
+/// The width and height libinput assumes for a touchpad whose axes declare no resolution.
+const GUESSED_SIZE_MM: [f64; 2] = [69.0, 50.0];
 
 /// Key codes of the letter rows (`KEY_Q..KEY_P`, `KEY_A..KEY_L`, `KEY_Z..KEY_M`).
 const LETTER_CODES: [std::ops::RangeInclusive<u16>; 3] = [16..=25, 30..=38, 44..=50];
@@ -150,40 +159,137 @@ fn open_read_only(path: &Path) -> Option<Device> {
     Device::from_fd(OwnedFd::from(file)).ok()
 }
 
+/// One of a touchpad's `ABS_X` / `ABS_Y` axes.
+#[derive(Clone, Copy)]
+struct Axis {
+    /// The last value seen: the kernel sends an axis only when it changes.
+    value: i32,
+    units_per_mm: f64,
+}
+
+/// `None` for an axis with neither a resolution nor a range.
+fn axis(info: AbsInfo, guessed_mm: f64) -> Option<Axis> {
+    let units_per_mm = if info.resolution() > 0 {
+        f64::from(info.resolution())
+    } else {
+        (f64::from(info.maximum()) - f64::from(info.minimum())) / guessed_mm
+    };
+    (units_per_mm > 0.0).then_some(Axis { value: info.value(), units_per_mm })
+}
+
+/// The touch in progress.
+struct Touch {
+    down: SystemTime,
+    /// Where it is measured from; taken at the end of a report, because within one report
+    /// `BTN_TOUCH` may come before the position.
+    start: Option<[i32; 2]>,
+    /// The largest distance from the start so far.
+    travelled_mm: f64,
+}
+
 /// Recognises "a press" in the event stream of one device.
 #[derive(Default)]
 pub struct PressDetector {
-    /// When the finger touched the touchpad, while it is down.
-    touch_down: Option<SystemTime>,
+    /// `ABS_X` and `ABS_Y`; `None` for a device without them (a mouse).
+    axes: [Option<Axis>; 2],
+    /// While a finger is on the touchpad.
+    touch: Option<Touch>,
 }
 
 impl PressDetector {
+    /// A detector for the events of `device`, starting from its current axis values.
+    pub fn new(device: &Device) -> Self {
+        match device.get_absinfo() {
+            Ok(info) => Self::with_axes(info),
+            Err(e) => {
+                log::write_err("RADIAL", "pointing device axes", &e);
+                Self::default()
+            }
+        }
+    }
+
+    fn with_axes(info: impl Iterator<Item = (AbsoluteAxisCode, AbsInfo)>) -> Self {
+        let mut detector = Self::default();
+        for (code, info) in info {
+            let index = usize::from(code.0);
+            if let (Some(slot), Some(&guessed_mm)) = (detector.axes.get_mut(index), GUESSED_SIZE_MM.get(index)) {
+                *slot = axis(info, guessed_mm);
+            }
+        }
+        detector
+    }
+
     /// Feeds one event; `true` when it completes a press.
     pub fn feed(&mut self, event: &InputEvent) -> bool {
-        event.event_type() == EventType::KEY && self.feed_key(event.code(), event.value(), event.timestamp())
+        match event.event_type() {
+            EventType::KEY => self.feed_key(event.code(), event.value(), event.timestamp()),
+            EventType::ABSOLUTE => {
+                // `ABS_X` is 0 and `ABS_Y` is 1; the other axes are not kept.
+                if let Some(Some(axis)) = self.axes.get_mut(usize::from(event.code())) {
+                    axis.value = event.value();
+                }
+                false
+            }
+            EventType::SYNCHRONIZATION => {
+                if event.code() == SynchronizationCode::SYN_REPORT.0 {
+                    self.measure();
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes the touch's start if it has none, and notes how far from it the finger is.
+    fn measure(&mut self) {
+        let now = self.axes.map(|axis| axis.map_or(0, |axis| axis.value));
+        let Some(touch) = &mut self.touch else { return };
+        let start = *touch.start.get_or_insert(now);
+        let [x, y] = [0, 1].map(|i| {
+            self.axes[i].map_or(0.0, |axis| (f64::from(now[i]) - f64::from(start[i])) / axis.units_per_mm)
+        });
+        touch.travelled_mm = touch.travelled_mm.max(x.hypot(y));
     }
 
     /// A key-down of a mouse button is a press; a touchpad touch that ends within the
-    /// tap timeout is a press, reported on the release. Auto-repeat (2) is ignored.
+    /// tap timeout without having travelled is a press, reported on the release.
+    /// Auto-repeat (2) is ignored.
     fn feed_key(&mut self, code: u16, value: i32, at: SystemTime) -> bool {
         const BUTTONS: [KeyCode; 5] =
             [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE, KeyCode::BTN_SIDE, KeyCode::BTN_EXTRA];
+        const FINGER_TOOLS: [KeyCode; 5] = [
+            KeyCode::BTN_TOOL_FINGER,
+            KeyCode::BTN_TOOL_DOUBLETAP,
+            KeyCode::BTN_TOOL_TRIPLETAP,
+            KeyCode::BTN_TOOL_QUADTAP,
+            KeyCode::BTN_TOOL_QUINTTAP,
+        ];
         if BUTTONS.iter().any(|b| b.code() == code) {
             return value == 1;
+        }
+        if FINGER_TOOLS.iter().any(|b| b.code() == code) {
+            // Fingers were added or lifted, so `ABS_X`/`ABS_Y` may now follow another one:
+            // the jump between them is not travel (a two-finger tap must stay a press).
+            if let Some(touch) = &mut self.touch {
+                touch.start = None;
+            }
+            return false;
         }
         if code != KeyCode::BTN_TOUCH.code() {
             return false;
         }
         match value {
             1 => {
-                self.touch_down = Some(at);
+                self.touch = Some(Touch { down: at, start: None, travelled_mm: 0.0 });
                 false
             }
-            0 => self
-                .touch_down
-                .take()
-                .and_then(|down| at.duration_since(down).ok())
-                .is_some_and(|held| held < TAP_TIMEOUT),
+            0 => {
+                self.measure();
+                self.touch.take().is_some_and(|touch| {
+                    touch.travelled_mm <= TAP_SLOP_MM
+                        && at.duration_since(touch.down).is_ok_and(|held| held < TAP_TIMEOUT)
+                })
+            }
             _ => false,
         }
     }
@@ -350,6 +456,82 @@ mod tests {
         assert!(!d.feed_key(TOUCH, 0, at(180)));
         // A release without a recorded touch is nothing either.
         assert!(!d.feed_key(TOUCH, 0, at(190)));
+    }
+
+    /// A 100 mm x 60 mm touchpad with 10 units per mm, the finger last seen at (500, 300).
+    fn touchpad() -> PressDetector {
+        let info = |value, maximum| AbsInfo::new(value, 0, maximum, 0, 0, 10);
+        PressDetector::with_axes(
+            [(AbsoluteAxisCode::ABS_X, info(500, 1000)), (AbsoluteAxisCode::ABS_Y, info(300, 600))].into_iter(),
+        )
+    }
+
+    fn key(code: KeyCode, value: i32) -> InputEvent {
+        InputEvent::new(EventType::KEY.0, code.code(), value)
+    }
+
+    fn x(value: i32) -> InputEvent {
+        InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_X.0, value)
+    }
+
+    fn report() -> InputEvent {
+        InputEvent::new(EventType::SYNCHRONIZATION.0, SynchronizationCode::SYN_REPORT.0, 0)
+    }
+
+    /// Whether any of the events completed a press.
+    fn pressed(detector: &mut PressDetector, events: &[InputEvent]) -> bool {
+        events.iter().fold(false, |pressed, event| detector.feed(event) | pressed)
+    }
+
+    #[test]
+    fn a_short_still_touch_is_a_press() {
+        let events = [key(KeyCode::BTN_TOUCH, 1), report(), x(510), report(), key(KeyCode::BTN_TOUCH, 0), report()];
+        assert!(pressed(&mut touchpad(), &events));
+    }
+
+    #[test]
+    fn a_short_swipe_is_not_a_press() {
+        let events = [key(KeyCode::BTN_TOUCH, 1), report(), x(700), report(), key(KeyCode::BTN_TOUCH, 0), report()];
+        assert!(!pressed(&mut touchpad(), &events));
+    }
+
+    #[test]
+    fn a_swipe_back_to_its_start_is_not_a_press() {
+        let events =
+            [key(KeyCode::BTN_TOUCH, 1), report(), x(700), report(), x(500), report(), key(KeyCode::BTN_TOUCH, 0)];
+        assert!(!pressed(&mut touchpad(), &events));
+    }
+
+    #[test]
+    fn a_touch_is_measured_from_the_position_that_follows_it_in_its_report() {
+        // The finger lands far from where the last one left.
+        let events = [key(KeyCode::BTN_TOUCH, 1), x(900), report(), key(KeyCode::BTN_TOUCH, 0), report()];
+        assert!(pressed(&mut touchpad(), &events));
+    }
+
+    #[test]
+    fn a_two_finger_tap_is_a_press_when_the_position_passes_to_the_other_finger() {
+        let events = [
+            key(KeyCode::BTN_TOUCH, 1),
+            key(KeyCode::BTN_TOOL_DOUBLETAP, 1),
+            report(),
+            key(KeyCode::BTN_TOOL_DOUBLETAP, 0),
+            key(KeyCode::BTN_TOOL_FINGER, 1),
+            x(800),
+            report(),
+            key(KeyCode::BTN_TOUCH, 0),
+            key(KeyCode::BTN_TOOL_FINGER, 0),
+            report(),
+        ];
+        assert!(pressed(&mut touchpad(), &events));
+    }
+
+    #[test]
+    fn an_axis_without_a_resolution_is_taken_as_69_by_50_mm() {
+        let width = axis(AbsInfo::new(0, 0, 690, 0, 0, 0), GUESSED_SIZE_MM[0]).expect("an axis");
+        let height = axis(AbsInfo::new(0, 0, 1000, 0, 0, 0), GUESSED_SIZE_MM[1]).expect("an axis");
+        assert!((width.units_per_mm - 10.0).abs() < 1e-9);
+        assert!((height.units_per_mm - 20.0).abs() < 1e-9);
     }
 
     #[test]

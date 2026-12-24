@@ -221,11 +221,21 @@ fn binding_missing(source_running: bool, policy: Policy, desktop: Option<&str>) 
 }
 
 /// The sub-rectangle `area` (fractions) of `m`. A full or invalid area leaves `m` as is.
+/// The compositor gives the area on the unrotated screen and rotates afterwards, while `m` is
+/// already rotated: the area is turned by the same rule as [`PenMapping::to_screen`] first.
 fn apply_area(m: PenMapping, (x, y, w, h): (f64, f64, f64, f64)) -> PenMapping {
     let valid = (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y) && w > 0.0 && h > 0.0 && x + w <= 1.0 + 1e-9 && y + h <= 1.0 + 1e-9;
     if !valid || (x == 0.0 && y == 0.0 && w == 1.0 && h == 1.0) {
         return m;
     }
+    let (x, y, w, h) = match m.orientation {
+        2 => (y, 1.0 - x - w, h, w),
+        3 => (1.0 - x - w, 1.0 - y - h, w, h),
+        4 => (1.0 - y - h, x, h, w),
+        _ => (x, y, w, h),
+    };
+    // 1 - 0.7 - 0.3 is a hair below zero.
+    let (x, y) = (x.max(0.0), y.max(0.0));
     let scale = |base: i32, size: i32, fraction: f64| base + (size as f64 * fraction).round() as i32;
     PenMapping {
         left: scale(m.left, m.width, x),
@@ -386,6 +396,28 @@ mod tests {
         assert_eq!((m.left, m.top, m.width, m.height), (0, 0, 2500, 2366));
         let m = mapping(state(vec![binding("DP-1", false, (0.5, 0.0, 0.5, 0.5))]).resolve(PEN));
         assert_eq!((m.left, m.top, m.width, m.height), (960, 0, 960, 540));
+    }
+
+    #[test]
+    fn the_area_is_cut_from_the_unrotated_screen() {
+        for orientation in 1..=4 {
+            let (width, height) = if matches!(orientation, 2 | 4) { (1000, 2000) } else { (2000, 1000) };
+            let full = PenMapping { left: 100, top: 50, width, height, orientation };
+            for (x, y, w, h) in [(0.0, 0.0, 0.5, 1.0), (0.1, 0.2, 0.3, 0.5)] {
+                let cut = apply_area(full, (x, y, w, h));
+                for (nx, ny) in [(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)] {
+                    let got = cut.to_screen((nx * 1000.0) as i32, (ny * 1000.0) as i32, 1000.0, 1000.0);
+                    // Area first (in the pen's frame), then the rotation.
+                    let (ax, ay) = (x + nx * w, y + ny * h);
+                    let want = full.to_screen((ax * 1000.0).round() as i32, (ay * 1000.0).round() as i32, 1000.0, 1000.0);
+                    assert!(
+                        (got.x - want.x).abs() <= 2 && (got.y - want.y).abs() <= 2,
+                        "orientation {orientation}, area {:?}, pen ({nx},{ny}): ({},{}) instead of ({},{})",
+                        (x, y, w, h), got.x, got.y, want.x, want.y
+                    );
+                }
+            }
+        }
     }
 
     #[test]

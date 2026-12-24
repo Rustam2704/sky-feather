@@ -12,11 +12,12 @@
 //! leave that file as it was, the pen coming into range of a digitizer ([`request_refresh`]):
 //! the binding is read when it is about to be needed.
 //!
-//! `outputName` can be empty although KWin draws on the right screen: a pen that KWin adds while
-//! its screen is off (at login, say) gets its screen back when that is turned on, by the saved
-//! UUID, but its name on the bus stays empty (KWin 6.8.4, `Connection::applyScreenToDevice`).
-//! The UUID is not on the bus, so an empty name is looked up where KWin saved it: the UUID in
-//! `kcminputrc`, the connector that has it in `kwinoutputconfig.json` ([`saved_output`]).
+//! The pen's screen is identified by the UUID KWin saved for it (`OutputUuid=` in `kcminputrc`),
+//! not by `outputName`. That name can be empty although KWin draws on the right screen (a pen that
+//! KWin adds while its screen is off gets the screen back by UUID, its name on the bus stays empty;
+//! KWin 6.8.4, `Connection::applyScreenToDevice`), and it stays stale after the monitor comes back on
+//! another connector. The connector KWin saved with the UUID in `kwinoutputconfig.json` goes stale the
+//! same way. So the connector that holds that monitor now is found by its EDID ([`current_output`]).
 //!
 //! KWin may not be on the bus yet when the app starts (login) or may restart: `start`
 //! does not fail for that. It subscribes to `NameOwnerChanged` of `org.kde.KWin`, so
@@ -30,8 +31,10 @@
 //! never overwrite a newer one.
 
 use crate::pen_screen_mapper::{self, TabletBinding};
+use sky_feather_base::health::{self, Problem};
 use sky_feather_base::pens::tablet_instance::{instances, physical_device_of_event_node};
 use sky_feather_base::pens::TabletId;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::File;
@@ -55,8 +58,10 @@ const BUS: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
 /// The file KWin saves the input device settings to.
 const CONFIG_FILE: &str = "kcminputrc";
-/// The file KWin saves the outputs to, each with its UUID and connector.
+/// The file KWin saves the outputs to, each with its UUID, connector and EDID hash.
 const OUTPUTS_FILE: &str = "kwinoutputconfig.json";
+/// The kernel's connectors, each with the EDID of the monitor on it.
+const DRM: &str = "/sys/class/drm";
 
 /// The queue of the refresh thread, for [`request_refresh`].
 static REQUESTS: OnceLock<Sender<()>> = OnceLock::new();
@@ -83,8 +88,10 @@ fn match_rules() -> Result<[MatchRule<'static>; 2], String> {
     Ok([devices, owner])
 }
 
-/// Starts the listeners. An error means there is no session bus (or no thread/inotify),
-/// so nothing can ever be read; KWin merely being absent is not an error: it is waited for.
+/// Reads the binding and starts the listeners. An error means there is no session bus (or no
+/// refresh thread), so nothing more can be read; KWin merely being absent is not an error: it is
+/// waited for. The signal listeners and the settings watch only say "read again": one that cannot
+/// start is reported as [`Problem::BindingWatch`] and the rest work without it.
 pub fn start() -> Result<(), String> {
     pen_screen_mapper::set_binding_source(false);
     let connection = Connection::session().map_err(|e| format!("session bus: {e}"))?;
@@ -92,10 +99,9 @@ pub fn start() -> Result<(), String> {
     // Subscribe before the first read, so a change in between is queued, not lost.
     let [devices, owner] = match_rules()?;
     let device_signals =
-        MessageIterator::for_match_rule(devices, &connection, Some(64)).map_err(|e| format!("subscribe: {e}"))?;
+        MessageIterator::for_match_rule(devices, &connection, Some(64)).map_err(|e| format!("subscribe: {e}"));
     let owner_signals =
-        MessageIterator::for_match_rule(owner, &connection, Some(8)).map_err(|e| format!("subscribe: {e}"))?;
-    let config = watch_config_directory()?;
+        MessageIterator::for_match_rule(owner, &connection, Some(8)).map_err(|e| format!("subscribe: {e}"));
 
     // Nothing else refreshes yet, so this first read cannot race with another.
     let mut failure = publish(&connection).err();
@@ -107,7 +113,17 @@ pub fn start() -> Result<(), String> {
     }
 
     let (requests, queue) = mpsc::channel::<()>();
-    let spawn_listener = |name: &str, signals: MessageIterator| {
+    std::thread::Builder::new()
+        .name("pen-tablet-refresh".into())
+        .spawn(move || {
+            serve_requests(&queue, || read_bindings(&connection), |result| apply(result, &mut failure));
+            sky_feather_base::log::write(SOURCE, "tablet refresh ended");
+        })
+        .map_err(|e| format!("thread: {e}"))?;
+    let _ = REQUESTS.set(requests.clone());
+
+    let spawn_listener = |name: &str, signals: Result<MessageIterator, String>| -> Result<(), String> {
+        let signals = signals.map_err(|e| format!("{name}: {e}"))?;
         let requests = requests.clone();
         let listener = name.to_owned();
         std::thread::Builder::new()
@@ -120,31 +136,41 @@ pub fn start() -> Result<(), String> {
                 sky_feather_base::log::write(SOURCE, &format!("{listener} ended"));
             })
             .map(|_| ())
-            .map_err(|e| format!("thread: {e}"))
+            .map_err(|e| format!("{name}: thread: {e}"))
     };
-    spawn_listener("pen-tablet-devices", device_signals)?;
-    spawn_listener("pen-tablet-kwin-owner", owner_signals)?;
-
-    let on_config = requests.clone();
-    std::thread::Builder::new()
-        .name("pen-tablet-settings".into())
-        .spawn(move || {
-            read_config_events(config, || {
-                let _ = on_config.send(());
-            });
-            sky_feather_base::log::write(SOURCE, "tablet settings listener ended");
-        })
-        .map_err(|e| format!("thread: {e}"))?;
-
-    std::thread::Builder::new()
-        .name("pen-tablet-refresh".into())
-        .spawn(move || {
-            serve_requests(&queue, || read_bindings(&connection), |result| apply(result, &mut failure));
-            sky_feather_base::log::write(SOURCE, "tablet refresh ended");
-        })
-        .map_err(|e| format!("thread: {e}"))?;
-    let _ = REQUESTS.set(requests);
+    let watch_settings = || -> Result<(), String> {
+        let config = watch_config_directory()?;
+        let on_config = requests.clone();
+        std::thread::Builder::new()
+            .name("pen-tablet-settings".into())
+            .spawn(move || {
+                read_config_events(config, || {
+                    let _ = on_config.send(());
+                });
+                sky_feather_base::log::write(SOURCE, "tablet settings listener ended");
+            })
+            .map(|_| ())
+            .map_err(|e| format!("pen-tablet-settings: thread: {e}"))
+    };
+    let started = [
+        spawn_listener("pen-tablet-devices", device_signals),
+        spawn_listener("pen-tablet-kwin-owner", owner_signals),
+        watch_settings(),
+    ];
+    match watch_failures(started) {
+        Some(errors) => {
+            sky_feather_base::log::write(SOURCE, &format!("changes of the tablet settings are not all watched: {errors}"));
+            health::report(Problem::BindingWatch, errors);
+        }
+        None => health::clear(Problem::BindingWatch),
+    }
     Ok(())
+}
+
+/// The errors of the sources of "read again" that could not start, as one text; `None` when all run.
+fn watch_failures(started: impl IntoIterator<Item = Result<(), String>>) -> Option<String> {
+    let errors: Vec<String> = started.into_iter().filter_map(Result::err).collect();
+    (!errors.is_empty()).then(|| errors.join("; "))
 }
 
 /// The one owner of read-and-publish: handles one request at a time, in order. Requests
@@ -158,8 +184,8 @@ fn serve_requests<T>(queue: &Receiver<()>, mut read: impl FnMut() -> T, mut appl
     }
 }
 
-/// Queues a read of the tablet settings. Never blocks; does nothing before [`start`] has
-/// succeeded.
+/// Queues a read of the tablet settings. Never blocks; does nothing while there is no refresh
+/// thread: before [`start`] has made it, or when `start` failed (no session bus, no thread).
 pub fn request_refresh() {
     if let Some(requests) = REQUESTS.get() {
         let _ = requests.send(());
@@ -259,6 +285,12 @@ fn read_bindings(connection: &Connection) -> Result<Vec<TabletBinding>, String> 
         .try_into()
         .map_err(|e| format!("devicesSysNames: {e}"))?;
     let mut found: Vec<(TabletBinding, Option<PathBuf>)> = Vec::new();
+    // Each read once per call, and only when a device needs it.
+    let kcminputrc = OnceCell::new();
+    let screens = OnceCell::new();
+    let saved = |file: &str| {
+        config_directory().and_then(|directory| std::fs::read_to_string(directory.join(file)).ok()).unwrap_or_default()
+    };
     for name in names {
         let path = format!("{ROOT}/{name}");
         // A device removed between the list and this call is simply skipped.
@@ -272,12 +304,10 @@ fn read_bindings(connection: &Connection) -> Result<Vec<TabletBinding>, String> 
         let (Some(vendor_id), Some(product_id)) = (id("vendor"), id("product")) else { continue };
         let text = |key: &str| value(key).and_then(|v| String::try_from(v).ok()).unwrap_or_default();
         let mut output_name = text("outputName");
-        if output_name.is_empty() {
-            let saved = |file: &str| config_directory().and_then(|directory| std::fs::read_to_string(directory.join(file)).ok());
-            output_name = saved(CONFIG_FILE)
-                .zip(saved(OUTPUTS_FILE))
-                .and_then(|(devices, outputs)| saved_output(&devices, &outputs, vendor_id, product_id, &text("name")))
-                .unwrap_or_default();
+        let devices = kcminputrc.get_or_init(|| saved(CONFIG_FILE));
+        if let Some(uuid) = saved_uuid(devices, vendor_id, product_id, &text("name")) {
+            let (outputs, monitors) = screens.get_or_init(|| (saved(OUTPUTS_FILE), connected_monitors(Path::new(DRM))));
+            output_name = current_output(output_name, uuid, outputs, monitors);
         }
         let binding = TabletBinding {
             id: TabletId::new(vendor_id, product_id),
@@ -294,27 +324,70 @@ fn read_bindings(connection: &Connection) -> Result<Vec<TabletBinding>, String> 
     Ok(number_twins(found))
 }
 
-/// The connector of the output a device is bound to by its saved UUID; `None` when it has none.
-fn saved_output(devices: &str, outputs: &str, vendor: i32, product: i32, name: &str) -> Option<String> {
+/// The UUID of the output a device is bound to, as KWin saved it in `devices` (`kcminputrc`).
+fn saved_uuid<'a>(devices: &'a str, vendor: i32, product: i32, name: &str) -> Option<&'a str> {
     let group = format!("[Libinput][{vendor}][{product}][{name}]");
-    let uuid = devices
+    devices
         .lines()
         .map(str::trim)
         .skip_while(|line| *line != group)
         .skip(1)
         .take_while(|line| !line.starts_with('['))
         .find_map(|line| line.strip_prefix("OutputUuid="))
-        .filter(|uuid| !uuid.is_empty())?;
-    let sections: serde_json::Value = serde_json::from_str(outputs).ok()?;
-    sections
-        .as_array()?
-        .iter()
+        .filter(|uuid| !uuid.is_empty())
+}
+
+/// The connector that has the monitor of the saved `uuid` now. `bus_name` is KWin's `outputName`,
+/// `outputs` is `kwinoutputconfig.json`, `monitors` are the connected ones (connector, EDID hash).
+///
+/// Neither `bus_name` nor the entry's `connectorName` is trusted: KWin keeps both when the monitor
+/// comes back on another connector, and another monitor may hold the old one. The EDID decides.
+/// Among connectors with the same EDID (identical monitors) the entry's own wins, as KWin tells them
+/// apart by the connector, then `bus_name`. When no connector has it, the screen is not connected and
+/// the UUID itself is returned: no output is called so, so the mapper treats the pen as bound to an
+/// absent output (its policy applies) instead of taking a foreign monitor.
+///
+/// Without an entry `bus_name` stays. Without an EDID hash in the entry, or with no monitor listed,
+/// nothing can be decided: `bus_name`, or the entry's connector when that is empty.
+fn current_output(bus_name: String, uuid: &str, outputs: &str, monitors: &[(String, String)]) -> String {
+    let sections: serde_json::Value = serde_json::from_str(outputs).unwrap_or_default();
+    let Some(entry) = sections
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|section| section["name"] == "outputs")
         .filter_map(|section| section["data"].as_array())
         .flatten()
-        .find(|output| output["uuid"] == uuid)?["connectorName"]
-        .as_str()
-        .map(str::to_owned)
+        .find(|output| output["uuid"] == uuid)
+    else {
+        return bus_name;
+    };
+    let own = entry["connectorName"].as_str().unwrap_or_default();
+    let edid = entry["edidHash"].as_str().unwrap_or_default();
+    if edid.is_empty() || monitors.is_empty() {
+        return if bus_name.is_empty() { own.to_owned() } else { bus_name };
+    }
+    let holding: Vec<&str> =
+        monitors.iter().filter(|(_, hash)| hash == edid).map(|(connector, _)| connector.as_str()).collect();
+    let preferred = [own, bus_name.as_str()].into_iter().find(|wanted| holding.contains(wanted));
+    preferred.or_else(|| holding.first().copied()).unwrap_or(uuid).to_owned()
+}
+
+/// Every connector under `drm` (folders `card<N>-<connector>`) with a monitor, and the MD5 of its
+/// EDID in the form KWin saves (`edidHash`), sorted by connector.
+fn connected_monitors(drm: &Path) -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir(drm) else { return Vec::new() };
+    let mut monitors: Vec<(String, String)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let folder = entry.file_name().into_string().ok()?;
+            let (_card, connector) = folder.strip_prefix("card")?.split_once('-')?;
+            let edid = std::fs::read(entry.path().join("edid")).ok().filter(|edid| !edid.is_empty())?;
+            Some((connector.to_owned(), format!("{:x}", md5::compute(edid))))
+        })
+        .collect();
+    monitors.sort();
+    monitors
 }
 
 /// Gives identical tablet tools (same vendor:product) their instance, by the path of the
@@ -358,12 +431,68 @@ mod tests {
                        [Libinput][1267][16483][Free Stylus]\nEnabled=true\n\n[Mouse]\nOutputUuid=a0b2\n";
         let outputs = r#"[{"name":"outputs","data":[{"connectorName":"eDP-1","uuid":"8440"},{"connectorName":"DP-1","uuid":"a0b2"}]},
                           {"name":"setups","data":[{"lidClosed":false}]}]"#;
-        let find = |product, name| saved_output(devices, outputs, 1267, product, name);
-        assert_eq!(find(16488, "ELAN9009:00 04F3:4068 Stylus").as_deref(), Some("DP-1"));
-        assert_eq!(find(16488, "ELAN9009:00 04F3:4068"), None);
-        assert_eq!(find(16483, "Free Stylus"), None);
-        assert_eq!(find(1, "Unknown"), None);
-        assert_eq!(saved_output(devices, "", 1267, 16488, "ELAN9009:00 04F3:4068 Stylus"), None);
+        let find = |product, name, outputs: &str| {
+            saved_uuid(devices, 1267, product, name).map(|uuid| current_output(String::new(), uuid, outputs, &[]))
+        };
+        assert_eq!(find(16488, "ELAN9009:00 04F3:4068 Stylus", outputs).as_deref(), Some("DP-1"));
+        // Its saved UUID has no entry: the empty name of the bus stays.
+        assert_eq!(find(16488, "ELAN9009:00 04F3:4068", outputs).as_deref(), Some(""));
+        assert_eq!(find(16483, "Free Stylus", outputs), None);
+        assert_eq!(find(1, "Unknown", outputs), None);
+        assert_eq!(find(16488, "ELAN9009:00 04F3:4068 Stylus", "").as_deref(), Some(""));
+    }
+
+    const BOUND: &str = r#"[{"name":"outputs","data":[{"connectorName":"DP-3","uuid":"a0b2","edidHash":"aaa"},
+                                                      {"connectorName":"DP-1","uuid":"old"}]}]"#;
+
+    fn found(bus_name: &str, uuid: &str, monitors: &[(&str, &str)]) -> String {
+        let monitors: Vec<(String, String)> = monitors.iter().map(|&(c, h)| (c.to_owned(), h.to_owned())).collect();
+        current_output(bus_name.to_owned(), uuid, BOUND, &monitors)
+    }
+
+    #[test]
+    fn a_monitor_on_another_connector_is_followed_despite_the_stale_names() {
+        assert_eq!(found("DP-3", "a0b2", &[("DP-5", "aaa"), ("eDP-1", "eee")]), "DP-5");
+        assert_eq!(found("", "a0b2", &[("DP-5", "aaa")]), "DP-5");
+    }
+
+    #[test]
+    fn a_foreign_monitor_on_the_saved_connector_is_not_taken() {
+        assert_eq!(found("DP-3", "a0b2", &[("DP-3", "bbb"), ("eDP-1", "eee")]), "a0b2");
+    }
+
+    #[test]
+    fn identical_monitors_are_told_apart_by_the_connector() {
+        assert_eq!(found("DP-4", "a0b2", &[("DP-2", "aaa"), ("DP-3", "aaa"), ("DP-4", "aaa")]), "DP-3");
+        assert_eq!(found("DP-4", "a0b2", &[("DP-2", "aaa"), ("DP-4", "aaa")]), "DP-4");
+        assert_eq!(found("DP-9", "a0b2", &[("DP-2", "aaa"), ("DP-4", "aaa")]), "DP-2");
+    }
+
+    #[test]
+    fn without_an_edid_to_compare_the_names_are_used() {
+        assert_eq!(found("DP-7", "a0b2", &[]), "DP-7");
+        assert_eq!(found("", "a0b2", &[]), "DP-3");
+        assert_eq!(found("", "old", &[("DP-5", "aaa")]), "DP-1");
+        assert_eq!(found("DP-7", "gone", &[("DP-5", "aaa")]), "DP-7");
+    }
+
+    #[test]
+    fn connected_monitors_are_the_connectors_with_an_edid() {
+        let drm = std::env::temp_dir().join(format!("sky-feather-drm-{}", std::process::id()));
+        for (folder, edid) in [("card1-HDMI-A-1", "abc"), ("card1-DP-1", ""), ("card1", "abc"), ("renderD128", "abc")] {
+            std::fs::create_dir_all(drm.join(folder)).unwrap();
+            std::fs::write(drm.join(folder).join("edid"), edid).unwrap();
+        }
+        let listed = connected_monitors(&drm);
+        std::fs::remove_dir_all(&drm).unwrap();
+        assert_eq!(listed, [("HDMI-A-1".to_owned(), "900150983cd24fb0d6963f7d28e17f72".to_owned())]);
+    }
+
+    #[test]
+    fn every_source_that_did_not_start_is_named() {
+        assert_eq!(watch_failures([Ok(()), Ok(())]), None);
+        let failed = [Err("devices: full".to_owned()), Ok(()), Err("inotify: too many".to_owned())];
+        assert_eq!(watch_failures(failed).as_deref(), Some("devices: full; inotify: too many"));
     }
 
     #[test]
