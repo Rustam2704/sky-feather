@@ -29,7 +29,47 @@ if ($PSCmdlet.ShouldProcess($installedExe, 'Install Sky Feather and start it')) 
     $setupExe = Join-Path $env:LOCALAPPDATA 'SkyFeather\current\sky-feather.exe'
     $firstInstall = -not (Test-Path -LiteralPath $installedExe) -and -not (Test-Path -LiteralPath $setupExe)
     New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
+    # A profile that the person changed or added in the installed folder goes to the folder of their
+    # own profiles before the copy: those win over the shipped ones and survive updates.
+    # The hashes of the profiles this script installed are kept beside them: a file with one of
+    # those hashes is an older shipped profile, not the person's, and must not win over the new one.
+    $installedProfiles = Join-Path $installDirectory 'Profiles'
+    $buildProfiles = Join-Path $buildFolder 'Profiles'
+    $shippedRecord = Join-Path $installDirectory 'shipped-profiles.txt'
+    $knownShipped = @()
+    if (Test-Path -LiteralPath $shippedRecord) { $knownShipped = @(Get-Content -LiteralPath $shippedRecord) }
+    if (Test-Path -LiteralPath $installedProfiles) {
+        $userProfiles = Join-Path $env:APPDATA 'SkyFeather\Profiles'
+        foreach ($file in @(Get-ChildItem -LiteralPath $installedProfiles -File -Force)) {
+            $shipped = Join-Path $buildProfiles $file.Name
+            $hash = (Get-FileHash -LiteralPath $file.FullName).Hash
+            if ((Test-Path -LiteralPath $shipped) -and (Get-FileHash -LiteralPath $shipped).Hash -eq $hash) {
+                continue
+            }
+            if ($knownShipped -contains $hash) {
+                # The copy below replaces it; one that this build no longer has goes.
+                if (-not (Test-Path -LiteralPath $shipped)) { Remove-Item -LiteralPath $file.FullName -Force }
+                continue
+            }
+            New-Item -ItemType Directory -Path $userProfiles -Force | Out-Null
+            $target = Join-Path $userProfiles $file.Name
+            $note = ''
+            if (Test-Path -LiteralPath $target) {
+                # The program reads only *.json: under a dated name the file is kept and not used.
+                $target = $target + '.' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+                $note = '. The file of that name already there stays in use.'
+            }
+            # Not Move-Item: it reads [ and ] in -Destination as a pattern. Move never overwrites.
+            [System.IO.File]::Move($file.FullName, $target)
+            Write-Output ("Kept your profile $($file.Name): moved to $target" + $note)
+        }
+    }
     Get-ChildItem -LiteralPath $buildFolder | Copy-Item -Destination $installDirectory -Recurse -Force
+    if (Test-Path -LiteralPath $buildProfiles) {
+        $nowShipped = @(Get-ChildItem -LiteralPath $buildProfiles -File -Force |
+            ForEach-Object { (Get-FileHash -LiteralPath $_.FullName).Hash })
+        Set-Content -LiteralPath $shippedRecord -Value @(@($knownShipped) + $nowShipped | Sort-Object -Unique)
+    }
     # Older installations started by a scheduled task and have no Run entry.
     $taskWasOn = @(Get-ScheduledTask -TaskName 'SkyFeather' -ErrorAction SilentlyContinue |
         Where-Object State -NE 'Disabled').Count -gt 0
