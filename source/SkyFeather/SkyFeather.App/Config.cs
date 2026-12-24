@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace SkyFeather;
@@ -11,6 +13,16 @@ public sealed class Config
     /// <summary>True when no saved settings existed yet, i.e. the first run after
     /// a fresh install. Used to apply on-by-default preferences exactly once.</summary>
     [JsonIgnore] public bool IsFreshInstall { get; set; }
+
+    /// <summary>True when loading changed what an earlier version had saved, so the file
+    /// is to be written again.</summary>
+    [JsonIgnore] public bool IsMigrated { get; private set; }
+
+    /// <summary>Why the settings file could not be read, until a save has put it aside.
+    /// Static on purpose: it is a fact about the one file on the disk, and a clone is
+    /// what gets saved.</summary>
+    public static Exception? ReadError { get; private set; }
+
     public string Language { get; set; } = "EN";
     public int PressurePreset { get; set; } = 3;
     public ButtonBinding LowerButton { get; set; } = new("Undo -", ActionKind.Keys, "CTRL+Z");
@@ -22,15 +34,28 @@ public sealed class Config
 
     public static Config Load()
     {
+        string text;
+        // No File.Exists first: it also says false when access fails, and that must
+        // not look like a first run.
         try
         {
-            if (File.Exists(ConfigPath))
-            {
-                var loaded = JsonSerializer.Deserialize<Config>(File.ReadAllText(ConfigPath), JsonOptions) ?? new();
-                if (loaded.Radial.Count != 8) loaded.Radial = DefaultRadial();
-                loaded.DropLeftOverKeys();
-                return loaded;
-            }
+            text = File.ReadAllText(ConfigPath);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return new Config { IsFreshInstall = true };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Nothing is known to be wrong with the file: it stays where it is, and the
+            // first save moves it aside instead of replacing it.
+            Log.Write("CONFIG", "Settings could not be read; defaults in use", ex);
+            ReadError = ex;
+            return new Config();
+        }
+        try
+        {
+            return Parse(text);
         }
         catch (Exception ex)
         {
@@ -47,15 +72,69 @@ public sealed class Config
             }
             return new Config();
         }
-        var config = new Config { IsFreshInstall = true };
-        return config;
+    }
+
+    /// <summary>The settings in the text of a settings file. Throws when the text is not
+    /// valid.</summary>
+    public static Config Parse(string text)
+    {
+        var node = JsonNode.Parse(text);
+        DropNulls(node);
+        var loaded = node.Deserialize<Config>(JsonOptions) ?? new();
+        if (loaded.Radial.Count != 8) loaded.Radial = DefaultRadial();
+        loaded.FillMissing();
+        loaded.DropLeftOverKeys();
+        return loaded;
+    }
+
+    // A property set to null is read like an absent one, which keeps its default.
+    // Null elements of an array stay: they hold a place.
+    private static void DropNulls(JsonNode? node)
+    {
+        if (node is JsonObject properties)
+        {
+            foreach (var name in properties.Where(property => property.Value is null).Select(property => property.Key).ToList())
+                properties.Remove(name);
+            foreach (var property in properties) DropNulls(property.Value);
+        }
+        else if (node is JsonArray elements)
+        {
+            foreach (var element in elements) DropNulls(element);
+        }
+    }
+
+    // Text that the file does not give arrives as null in the records, and a sector
+    // can be null as a whole. Nothing after the load expects either.
+    private void FillMissing()
+    {
+        static ButtonBinding Filled(ButtonBinding binding) =>
+            binding with { Name = binding.Name ?? "", Value = binding.Value ?? "" };
+        LowerButton = Filled(LowerButton);
+        UpperButton = Filled(UpperButton);
+        RadialCenter = Filled(RadialCenter);
+        var defaults = DefaultRadial();
+        for (var i = 0; i < Radial.Count; i++)
+        {
+            var sector = Radial[i] ?? defaults[i];
+            Radial[i] = sector with
+            {
+                Position = sector.Position ?? defaults[i].Position,
+                Name = sector.Name ?? "",
+                Value = sector.Value ?? ""
+            };
+        }
     }
 
     // Earlier versions kept the old keys when a binding was changed to "Program /
     // screenshot", and took the screenshot because no such file exists.
     private void DropLeftOverKeys()
     {
-        static bool LeftOver(ActionKind kind, string value) => kind == ActionKind.ScreenClip && !string.IsNullOrEmpty(value) && ActionExecutor.IsValidChord(value);
+        bool LeftOver(ActionKind kind, string value)
+        {
+            var leftOver = kind == ActionKind.ScreenClip && !string.IsNullOrEmpty(value) && ActionExecutor.IsValidChord(value);
+            IsMigrated |= leftOver;
+            return leftOver;
+        }
         if (LeftOver(LowerButton.Kind, LowerButton.Value)) LowerButton = LowerButton with { Value = "" };
         if (LeftOver(UpperButton.Kind, UpperButton.Value)) UpperButton = UpperButton with { Value = "" };
         if (LeftOver(RadialCenter.Kind, RadialCenter.Value)) RadialCenter = RadialCenter with { Value = "" };
@@ -79,11 +158,27 @@ public sealed class Config
         // save must not leave an empty one.
         using (var file = File.Create(temporary))
         {
-            JsonSerializer.Serialize(file, this, JsonOptions);
+            file.Write(Encoding.UTF8.GetBytes(ToJson()));
             file.Flush(true);
+        }
+        if (ReadError is not null)
+        {
+            // The file that could not be read is kept under another name. No File.Exists
+            // first, for the same reason as in Load.
+            try
+            {
+                File.Move(ConfigPath, $"{ConfigPath}.unread-{DateTime.Now:yyyyMMdd-HHmmss}");
+            }
+            catch (FileNotFoundException)
+            {
+            }
+            ReadError = null;
         }
         File.Move(temporary, ConfigPath, true);
     }
+
+    /// <summary>The text that Save writes and Parse reads.</summary>
+    public string ToJson() => JsonSerializer.Serialize(this, JsonOptions);
 
     public double TransformPressure(int raw, int maximum = 4095)
     {
@@ -97,7 +192,7 @@ public sealed class Config
     public static double PressureGamma(int preset) =>
         preset switch { 0 => 2.20, 1 => 1.60, 2 => 1.25, 4 => 0.80, 5 => 0.64, 6 => 0.50, _ => 1.0 };
 
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
+    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true, Converters = { new ActionKindConverter() } };
 
     private static List<RadialBinding> DefaultRadial() =>
     [
@@ -115,4 +210,32 @@ public sealed class Config
 public enum ActionKind { None, Keys, ScreenClip, RadialMenu, RightClick }
 public sealed record ButtonBinding(string Name, ActionKind Kind, string Value);
 public sealed record RadialBinding(string Position, string Name, ActionKind Kind, string Value);
-public readonly record struct PenSample(int X, int Y, int Pressure, bool Tip, bool Barrel, bool Eraser, bool Barrel2, bool Invert, bool InRange, int TiltX, int TiltY, ushort ScanTime);
+
+// An action name this version does not know must not cost the whole file: it becomes a
+// value below None, which does nothing, and is written back as it was read.
+internal sealed class ActionKindConverter : JsonConverter<ActionKind>
+{
+    private static readonly List<string> Unknown = [];
+
+    public override ActionKind Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var text = reader.TokenType switch
+        {
+            JsonTokenType.String => reader.GetString()!,
+            JsonTokenType.Number when reader.TryGetInt32(out var number) => number.ToString(),
+            _ => throw new JsonException("An action is a name or a number")
+        };
+        // TryParse alone accepts any number.
+        if (Enum.TryParse<ActionKind>(text, ignoreCase: true, out var kind) && Enum.IsDefined(kind)) return kind;
+        var index = Unknown.IndexOf(text);
+        if (index < 0)
+        {
+            index = Unknown.Count;
+            Unknown.Add(text);
+        }
+        return (ActionKind)(-1 - index);
+    }
+
+    public override void Write(Utf8JsonWriter writer, ActionKind value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(value < 0 ? Unknown[-1 - (int)value] : value.ToString());
+}

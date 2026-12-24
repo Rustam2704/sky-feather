@@ -68,7 +68,23 @@ internal static class AppPaths
                 .Where(directory => File.Exists(Path.Combine(directory, "settings.json")))
                 .OrderByDescending(directory => File.GetLastWriteTimeUtc(Path.Combine(directory, "settings.json")))
                 .FirstOrDefault();
-            if (replaced is not null) CopyData(replaced);
+            if (replaced is null || File.Exists(Settings)) return;
+            // Setup deletes the folder afterwards, so there is no next time: the settings
+            // first, and a file that cannot be copied does not stop the rest.
+            Rescue(replaced, Path.Combine(replaced, "settings.json"));
+            foreach (var file in FolderFiles(replaced)) Rescue(replaced, file);
+
+            static void Rescue(string from, string file)
+            {
+                try
+                {
+                    CopyFile(file, InRoot(from, file));
+                }
+                catch (Exception ex)
+                {
+                    Log.Write("CONFIG", $"Could not take over {file}", ex);
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -80,16 +96,19 @@ internal static class AppPaths
     private static void CopyData(string from)
     {
         if (File.Exists(Settings)) return;
-        foreach (var directory in new[] { "Profiles", "pens" })
-        {
-            var source = Path.Combine(from, directory);
-            if (!Directory.Exists(source)) continue;
-            foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
-                CopyFile(file, Path.Combine(Root, Path.GetRelativePath(from, file)));
-        }
+        foreach (var file in FolderFiles(from)) CopyFile(file, InRoot(from, file));
         var settings = Path.Combine(from, "settings.json");
         if (File.Exists(settings)) CopyFile(settings, Settings);
     }
+
+    // The data beside the settings.
+    private static IEnumerable<string> FolderFiles(string from) =>
+        new[] { "Profiles", "pens" }
+            .Select(name => Path.Combine(from, name))
+            .Where(Directory.Exists)
+            .SelectMany(directory => Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories));
+
+    private static string InRoot(string from, string file) => Path.Combine(Root, Path.GetRelativePath(from, file));
 
     private static void CopyFile(string source, string target)
     {

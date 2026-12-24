@@ -21,7 +21,12 @@ public partial class App : System.Windows.Application
             // The updater starts the new build while the previous one is still
             // shutting down. Give it a moment to release the mutex instead of
             // exiting at once, which would leave the user with nothing running.
-            _ownsMutex = _singleInstance.WaitOne(TimeSpan.FromSeconds(15));
+            try
+            {
+                _ownsMutex = _singleInstance.WaitOne(TimeSpan.FromSeconds(15));
+            }
+            // The previous copy died while this one waited: the mutex is now this thread's.
+            catch (AbandonedMutexException) { _ownsMutex = true; }
         }
         var autoStarted = Array.Exists(e.Args,
             argument => argument.Equals(AutoStartManager.AutoStartArgument, StringComparison.OrdinalIgnoreCase));
