@@ -71,7 +71,8 @@ enum Event {
     InRange(TabletId, bool),
     /// The buttons this digitizer claims, a level; `Buttons::put_edges` turns it into changes.
     Buttons([bool; 2]),
-    SideButton(i32, ButtonChange, Point),
+    /// The time is that of the claim a press was raised from; `None`: that of the report.
+    SideButton(i32, ButtonChange, Point, Option<Instant>),
     PenTapped(Point),
     /// A level while the pen touches, with the place if it is known; false once, at the lift.
     Contact(TabletId, bool, Option<Point>),
@@ -307,6 +308,12 @@ enum Claims {
 struct Buttons {
     /// The buttons each digitizer claims as down, whether or not it owns the pen.
     reported: HashSet<(TabletId, i32)>,
+    /// The claims the owner let go of (rule 2): they count for nothing until their own
+    /// digitizer reports the button up, however often its level renews them.
+    void: HashSet<(TabletId, i32)>,
+    /// Where and when a report with a point last asserted each claim: a press raised from a
+    /// claim belongs there, not where the report that raises it saw the pen.
+    places: HashMap<(TabletId, i32), (Point, Instant)>,
     /// The buttons whose press was passed on and whose release was not yet.
     down: HashSet<i32>,
 }
@@ -319,9 +326,16 @@ impl Buttons {
     ///    rule 2 may drop the claim of a digitizer that is alive and right, when the owner is
     ///    one sample behind, and its next report brings the claim back.
     /// 2. A report of the `owner` that does not claim a button saw it up: the claims of all
-    ///    others on it are dropped.
+    ///    others on it are dropped. If the owner itself claimed it until now (it saw the button
+    ///    go up), those claims are also void until their digitizer reports the button up: one a
+    ///    sample late would else renew its claim and press again when the owner leaves. The
+    ///    price: should the owner drop the bit of a button still held and the pen then cross
+    ///    to the other screen, the hold ends and only a new press starts it again; a second
+    ///    action nobody chose is worse than a hold that ends. An owner that never claimed the
+    ///    button voids nothing: the other may be a sample ahead and has to bridge.
     /// 3. A button is down when the owner claims it; while nobody owns the pen (the handover,
-    ///    or one digitizer without an arbiter), when any digitizer claims it.
+    ///    or one digitizer without an arbiter), when any digitizer claims it. A void claim
+    ///    does not count.
     /// 4. What became down is a press, passed on only by a report with a point (else the next
     ///    such report brings it); what is down no more is a release.
     ///
@@ -334,12 +348,16 @@ impl Buttons {
             if claimed {
                 self.reported.insert((id, button));
             } else {
-                self.reported.remove(&(id, button));
+                let claimed_until_now = self.reported.remove(&(id, button));
+                let was_void = self.void.remove(&(id, button));
                 if owner == Some(id) && from != Claims::MadeUp {
+                    if claimed_until_now && !was_void {
+                        self.void.extend(self.reported.iter().copied().filter(|&(_, held)| held == button));
+                    }
                     self.reported.retain(|&(_, held)| held != button);
                 }
             }
-            let down = self.reported.iter().any(|&(by, held)| held == button && owner.is_none_or(|owner| owner == by));
+            let down = self.claims_that_count(button, owner).next().is_some();
             if !down {
                 if self.down.remove(&button) {
                     edges.push((button, false));
@@ -351,16 +369,41 @@ impl Buttons {
         edges
     }
 
-    /// Replaces, where it stands, the level event of `id` by the changes it makes, at `point`.
-    fn put_edges(&mut self, id: TabletId, owner: Option<TabletId>, from: Claims, point: Point, events: &mut Vec<Event>) {
+    /// The claims of `button` that make it down (rule 3).
+    fn claims_that_count(&self, button: i32, owner: Option<TabletId>) -> impl Iterator<Item = (TabletId, i32)> + '_ {
+        self.reported.iter().copied().filter(move |claim| {
+            claim.1 == button && !self.void.contains(claim) && owner.is_none_or(|owner| owner == claim.0)
+        })
+    }
+
+    /// Replaces, where it stands, the level event of `id` by the changes it makes. `point` and
+    /// `read_at` are those of the report of `id`; a press takes the place of the latest claim
+    /// that makes it, a release is where and when the report is.
+    fn put_edges(&mut self, id: TabletId, owner: Option<TabletId>, from: Claims, point: Point, read_at: Instant, events: &mut Vec<Event>) {
         let level = events.iter().enumerate().find_map(|(at, event)| match event {
             Event::Buttons(claims) => Some((at, *claims)),
             _ => None,
         });
         let Some((at, claims)) = level else { return };
+        for (button, claimed) in (0..).zip(claims) {
+            if claimed && from == (Claims::Report { placed: true }) {
+                self.places.insert((id, button), (point, read_at));
+            } else {
+                self.places.remove(&(id, button));
+            }
+        }
         let release = if from == Claims::MadeUp { ButtonChange::Cancelled } else { ButtonChange::Up };
         let edges = self.merge(id, claims, owner, from).into_iter().map(|(button, press)| {
-            Event::SideButton(button, if press { ButtonChange::Down } else { release }, point)
+            if !press {
+                return Event::SideButton(button, release, point, None);
+            }
+            let claim = self
+                .claims_that_count(button, owner)
+                .filter_map(|claim| self.places.get(&claim).copied())
+                .max_by_key(|&(_, at)| at);
+            // A claim without a place: the point of this report, which has one (rule 4).
+            let (point, at) = claim.map_or((point, None), |(point, at)| (point, Some(at)));
+            Event::SideButton(button, ButtonChange::Down, point, at)
         });
         events.splice(at..=at, edges);
     }
@@ -461,7 +504,7 @@ impl Shared {
         let mut state = lock(state);
         state.process_report(report, map, events);
         let mut pen = self.pen();
-        Self::arbitrate(&mut pen, state.id, state.last_pen_point, events);
+        Self::arbitrate(&mut pen, state.id, state.last_pen_point, at, events);
         self.dispatch(&mut pen, events, at);
     }
 
@@ -483,13 +526,14 @@ impl Shared {
             }
         }
         let owner = pen.arbiter.as_ref().and_then(|arbiter| arbiter.owner());
-        pen.buttons.put_edges(state.id, owner, Claims::MadeUp, state.last_pen_point.unwrap_or_default(), events);
-        self.dispatch(&mut pen, events, Instant::now());
+        let at = Instant::now();
+        pen.buttons.put_edges(state.id, owner, Claims::MadeUp, state.last_pen_point.unwrap_or_default(), at, events);
+        self.dispatch(&mut pen, events, at);
     }
 
     /// Lets the arbiter, if one is set, drop the events of a report of `id` it rejects, and
-    /// merges the buttons. `point` is where `id` last saw the pen.
-    fn arbitrate(pen: &mut Pen, id: TabletId, point: Option<Point>, events: &mut Vec<Event>) {
+    /// merges the buttons. `point` is where `id` last saw the pen, `at` when the report was read.
+    fn arbitrate(pen: &mut Pen, id: TabletId, point: Option<Point>, at: Instant, events: &mut Vec<Event>) {
         let in_range = events.iter().rev().find_map(|event| match event {
             Event::InRange(event_id, on) if *event_id == id => Some(*on),
             _ => None,
@@ -503,7 +547,7 @@ impl Shared {
         }
         let owner = pen.arbiter.as_ref().and_then(|arbiter| arbiter.owner());
         let from = Claims::Report { placed: point.is_some() };
-        pen.buttons.put_edges(id, owner, from, point.unwrap_or_default(), events);
+        pen.buttons.put_edges(id, owner, from, point.unwrap_or_default(), at, events);
     }
 
     /// Tells the arbiter, if one is set, that every digitizer of `ids` stopped reporting.
@@ -546,7 +590,9 @@ impl Shared {
                 }
                 // Replaced by its changes before anything is dispatched.
                 Event::Buttons(_) => {}
-                Event::SideButton(index, change, point) => (handlers.side_button_changed)(index, change, point, at),
+                Event::SideButton(index, change, point, claimed_at) => {
+                    (handlers.side_button_changed)(index, change, point, claimed_at.unwrap_or(at));
+                }
                 Event::PenTapped(point) => (handlers.pen_tapped)(point),
                 Event::Contact(id, true, point) => {
                     let first = pen.touching.is_empty();
@@ -1519,6 +1565,73 @@ mod tests {
         feed(&shared, &a, 0x20);
         feed(&shared, &a, 0x00);
         assert!(buttons.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_click_the_other_digitizer_sees_a_sample_late_counts_once() {
+        let (shared, a, b, buttons) = hinge();
+        feed(&shared, &a, 0x22);
+        feed(&shared, &b, 0x22);
+        feed(&shared, &a, 0x20);
+        feed(&shared, &b, 0x22);
+        feed(&shared, &a, 0x00);
+        feed(&shared, &b, 0x20);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN, UP]);
+    }
+
+    #[test]
+    fn a_quiet_digitizers_claim_stays_overruled_when_the_owner_leaves() {
+        let (shared, a, b, buttons) = hinge();
+        feed(&shared, &a, 0x22);
+        feed(&shared, &b, 0x22); // and then B is quiet
+        feed(&shared, &a, 0x20);
+        feed(&shared, &a, 0x00);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN, UP]);
+    }
+
+    #[test]
+    fn a_void_claim_counts_again_after_its_digitizer_reported_the_button_up() {
+        // B's claim is voided by A's release; B reports up and presses again, bridging for A.
+        let (shared, a, b, buttons) = hinge();
+        feed(&shared, &a, 0x22);
+        feed(&shared, &b, 0x22);
+        feed(&shared, &a, 0x20);
+        feed(&shared, &b, 0x20);
+        feed(&shared, &b, 0x22);
+        feed(&shared, &a, 0x00);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN, UP, DOWN]);
+        feed(&shared, &b, 0x20);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN, UP, DOWN, UP]);
+
+        // The same with B as the owner: void while it goes on claiming, good after its release.
+        let (shared, a, b, buttons) = hinge();
+        feed(&shared, &a, 0x22);
+        feed(&shared, &b, 0x22);
+        feed(&shared, &a, 0x20);
+        feed(&shared, &a, 0x00);
+        feed(&shared, &b, 0x22);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN, UP]);
+        feed(&shared, &b, 0x20);
+        feed(&shared, &b, 0x22);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN, UP, DOWN]);
+    }
+
+    #[test]
+    fn a_press_raised_when_the_owner_leaves_is_where_and_when_the_claimant_saw_it() {
+        let mut shared = shared(Arc::default());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        shared.handlers.side_button_changed =
+            Box::new(move |button, change, point, at| seen.lock().unwrap().push((button, change, point, at)));
+        shared.pen().arbiter = Some(Box::new(Hinge(None)));
+        let (a, b) = (state(A), state(B));
+        feed(&shared, &a, 0x20);
+        let at = Instant::now();
+        // B is another screen: the same raw position is another point of the desktop.
+        shared.take_report(&b, &report(0x22), &|x, y| Some(Point::new(x + 1000, y)), at, &mut Vec::new());
+        assert!(calls.lock().unwrap().is_empty());
+        shared.take_report(&a, &report(0x00), &screen, at + Duration::from_millis(4), &mut Vec::new());
+        assert_eq!(*calls.lock().unwrap(), [(0, ButtonChange::Down, Point::new(1100, 100), at)]);
     }
 
     #[test]
