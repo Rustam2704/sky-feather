@@ -6,6 +6,7 @@ use rustam_update::feed::{self, Check};
 use rustam_update::fetch::{self, Stage};
 use rustam_update::layout::{self, Dirs, Lock, Package};
 use rustam_update::net::Net;
+use sky_feather_input::auto_start_manager::AUTO_START_ARGUMENT;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -18,6 +19,8 @@ use zbus::zvariant::Value;
 use zbus::MatchRule;
 
 use crate::app_service::{BUS_NAME, OBJECT_PATH};
+use crate::udev_rules;
+use crate::update_service::POST_UPDATE_ARGUMENT;
 
 pub const APP: App = App {
     name: "sky-feather",
@@ -593,8 +596,11 @@ pub fn start_detached(args: &[&str]) -> Result<(), String> {
     systemd_run("sky-feather-update", &exe, args)
 }
 
+const USAGE: &str = "usage: sky-feather [--autostart] | --help | --version | platform | package <dir> | \
+    install <dir> [--prefix <P>] | update [--check|--back] | udev-rules";
+
 fn usage() -> i32 {
-    eprintln!("usage: sky-feather --version | platform | package <dir> | install <dir> [--prefix <P>] | update [--check|--back]");
+    eprintln!("{USAGE}");
     2
 }
 
@@ -643,9 +649,18 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// `Some`: the command line is answered here, with this exit code. `None`: `main` goes on with it.
 pub fn main(args: &[String]) -> Option<i32> {
     let word = args.first()?.as_str();
-    if !matches!(word, "--version" | "-V" | "platform" | "package" | "install" | "update") { return None; }
+    match word {
+        "--version" | "-V" | "platform" | "package" | "install" | "update" => {}
+        "--help" | "-h" => { println!("{USAGE}"); return Some(0); }
+        // Not handled here: the program's own start (the autostart entry, the updater) and the rules printer.
+        udev_rules::SUBCOMMAND | "--update-note" => return None,
+        _ if word.eq_ignore_ascii_case(AUTO_START_ARGUMENT) || word.eq_ignore_ascii_case(POST_UPDATE_ARGUMENT) => return None,
+        // A mistyped word must not start the program.
+        _ => return Some(usage()),
+    }
     if matches!(word, "--version" | "-V" | "platform") && args.len() != 1 { return Some(usage()); }
     if word == "package" && args.len() != 2 { return Some(usage()); }
     match run(args) {
@@ -681,6 +696,42 @@ mod tests {
         fn path(&self) -> &Path { &self.0 }
     }
     impl Drop for Temp { fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); } }
+
+    fn answer(words: &[&str]) -> Option<i32> {
+        main(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_mistyped_word_is_refused_and_help_is_answered_without_a_start() {
+        for word in ["--hlep", "updat", "start", "-x", ""] {
+            assert_eq!(answer(&[word]), Some(2), "{word}");
+        }
+        assert_eq!(answer(&["--help"]), Some(0));
+        assert_eq!(answer(&["-h"]), Some(0));
+    }
+
+    #[test]
+    fn the_programs_own_arguments_still_start_it() {
+        // The desktop entry, the autostart entry, the updater's start, and the rules printer of `main`.
+        let lines: [&[&str]; 6] = [
+            &[],
+            &["--autostart"],
+            &["--Autostart"],
+            &["--post-update", "--update-note", "updated 2.0"],
+            &["--update-note", "back 1.0"],
+            &["udev-rules"],
+        ];
+        for words in lines {
+            assert_eq!(answer(words), None, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn the_usage_line_names_every_subcommand() {
+        for word in ["--version", "platform", "package", "install", "update", udev_rules::SUBCOMMAND] {
+            assert!(USAGE.split_whitespace().any(|part| part == word), "{word}");
+        }
+    }
 
     #[derive(Default)]
     struct Fake {
@@ -1083,7 +1134,7 @@ mod tests {
     fn command_line_forms() {
         let words = |args: &[&str]| args.iter().map(|word| (*word).into()).collect::<Vec<String>>();
         assert_eq!(main(&[]), None);
-        assert_eq!(main(&words(&["set", "get"])), None);
+        assert_eq!(main(&words(&["set", "get"])), Some(2));
         assert_eq!(main(&words(&["update", "--check", "--back"])), Some(2));
         assert_eq!(main(&words(&["install"])), Some(2));
         assert_eq!(main(&words(&["platform", "x"])), Some(2));

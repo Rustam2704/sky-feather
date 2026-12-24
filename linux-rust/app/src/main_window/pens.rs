@@ -98,15 +98,28 @@ impl MainWindowLogic {
         PenProfileResolver::new(Arc::clone(&self.otd_index.borrow()))
     }
 
-    /// One full rescan of the connected pens. A single resolver is shared by all
-    /// three steps so the machine's devices are enumerated once, not once per step.
+    /// One full rescan of the connected pens: what only reads, then what acts on it.
     pub(super) fn rescan_all(&self) {
+        let bindings = self.read_pens();
+        self.act_on_pens(bindings);
+    }
+
+    /// The reading half: profiles, the person's files, descriptors, the pen database, the list and the
+    /// buttons in the window, the access hints. It makes no reader and no virtual device, so `new` runs it
+    /// before the bus name is ours and a build that panics here is rolled back. A single resolver is shared
+    /// by all the steps so the machine's devices are enumerated once, not once per step.
+    pub(super) fn read_pens(&self) -> Vec<PenInputBinding> {
         let resolver = self.new_resolver();
         let bindings = resolver.resolve_active_inputs();
         self.refresh_pen_list(&resolver, &bindings);
         self.apply_capabilities(&resolver, &bindings);
         // The access rules may just have been installed: udev then announces every device anew.
         crate::udev_rules::check(&bindings);
+        bindings
+    }
+
+    /// The acting half, only for the copy that owns the bus name: the virtual device, the readers, KWin.
+    fn act_on_pens(&self, bindings: Vec<PenInputBinding>) {
         action_executor::init();
         self.configure_active_pens(bindings);
         // KWin's pen may have appeared or vanished with the device list.

@@ -293,8 +293,10 @@ fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // The bus name is taken here, between what can fail and what acts. The updater takes "the name
-    // has an owner" for "the new copy is up", so all that can fail a start is behind us. The name
+    // The bus name is taken here, between what reads and what acts. The updater takes "the name
+    // has an owner" for "the new copy is up": a panic while the window is built or the devices are read
+    // (`new`) is rolled back. A panic or a hang while the virtual device or a reader is made is not:
+    // those come after the name, because a second copy must never act. The name
     // alone says whether another copy runs (the lock file can differ between two copies: deleted
     // while one runs, another XDG_RUNTIME_DIR), so the virtual device, the readers and the tray come
     // only after it: a copy that has to leave never acts on a press. A second launch that comes

@@ -406,8 +406,9 @@ pub struct MainWindowLogic {
 }
 
 impl MainWindowLogic {
-    /// Builds the window and the gesture thread: everything that can fail a start. Nothing here
-    /// reads the pen, creates the virtual device or shows a tray icon; `start_input` does.
+    /// Builds the window and the gesture thread and does the reading half of the first pen scan
+    /// (`read_pens`). Nothing here starts a reader, creates the virtual device or shows a tray icon;
+    /// `start_input` does.
     /// `Err` carries the reason the program cannot start, for the user.
     pub fn new() -> Result<Rc<Self>, String> {
         let window = match MainWindow::new() {
@@ -532,13 +533,17 @@ impl MainWindowLogic {
         logic.update_auto_start_ui();
         logic.refresh_binding_ui();
         logic.window().set_version_text_text(format!("v{}", update_service::current_version()).into());
+        // Read now, before the bus name is taken: a build that breaks on the devices or the person's files
+        // must not count as updated. `start_input` reads again, after it subscribes to changes.
+        logic.read_pens();
         Ok(logic)
     }
 
     /// Starts the pen readers, the tray watch and the watchers of devices and of the session, and
-    /// does the first scan of the pens (which also sets up the virtual device). Called once, after
-    /// the bus name is ours: a copy that has to leave must never have acted on a press. Nothing
-    /// here can fail the start: the updater takes the owned name for a running copy.
+    /// does the full scan of the pens (which also sets up the virtual device). Called once, after
+    /// the bus name is ours: a copy that has to leave must never have acted on a press. For the same
+    /// reason a panic or a hang in making the virtual device or a reader is not rolled back by the
+    /// updater, which takes the owned name for a running copy.
     pub fn start_input(self: &Rc<Self>) {
         // Both are there until `release_resources`.
         let (Some(radial_menu), Some(buttons)) = (self.radial_menu(), self.buttons.borrow().clone()) else { return };
@@ -550,7 +555,7 @@ impl MainWindowLogic {
         tray::follow_watcher(|there| post(move |logic| logic.set_tray_host(there)));
 
         self.update_sync_status();
-        // Subscribe before the first read, so a change in between is queued, not lost: both
+        // Subscribe before the full read, so a change since `new` read them or during this one is not lost: both
         // only post to this thread, which takes the event after this function returned.
         // Debounced re-scan when devices are plugged/unplugged.
         match DeviceMonitor::start(Box::new(|| post(|logic| logic.on_device_change()))) {
