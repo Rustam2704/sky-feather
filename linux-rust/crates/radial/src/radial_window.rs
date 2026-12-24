@@ -20,13 +20,14 @@ use smithay_client_toolkit::{
     output::{OutputHandler, OutputInfo, OutputState},
     reexports::client::{
         globals::registry_queue_init,
-        protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+        protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch},
         Connection, EventQueue, QueueHandle,
     },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        touch::TouchHandler,
         Capability, SeatHandler, SeatState,
     },
     shell::{
@@ -281,6 +282,34 @@ fn lift_decision(closing: bool, armed: bool, touch_on_menu: bool, region: i32) -
     }
 }
 
+/// The finger choosing on the menu: the first that went down on it, as `(id, position)` in
+/// surface coordinates. A touch beside the disc is not seen at all: the surface gets no event
+/// for it, and touchscreens are not watched.
+#[derive(Debug, Default)]
+struct Finger(Option<(i32, (f64, f64))>);
+
+impl Finger {
+    /// A further finger changes nothing.
+    fn down(&mut self, id: i32, position: (f64, f64)) {
+        self.0.get_or_insert((id, position));
+    }
+
+    fn motion(&mut self, id: i32, position: (f64, f64)) {
+        if let Some((_, last)) = self.0.as_mut().filter(|(tracked, _)| *tracked == id) {
+            *last = position;
+        }
+    }
+
+    /// Where the tracked finger was lifted from; `None` for any other.
+    fn up(&mut self, id: i32) -> Option<(f64, f64)> {
+        self.0.take_if(|(tracked, _)| *tracked == id).map(|(_, position)| position)
+    }
+
+    fn forget(&mut self) {
+        self.0 = None;
+    }
+}
+
 pub struct RadialWindow {
     config: Config,
     conn: Connection,
@@ -293,6 +322,8 @@ pub struct RadialWindow {
     layer_shell: LayerShell,
     pool: SlotPool,
     pointer: Option<wl_pointer::WlPointer>,
+    touch: Option<wl_touch::WlTouch>,
+    finger: Finger,
 
     /// The mapped layer surface; `None` while the menu is hidden.
     layer: Option<LayerSurface>,
@@ -368,6 +399,8 @@ impl RadialWindow {
             layer_shell,
             pool,
             pointer: None,
+            touch: None,
+            finger: Finger::default(),
             layer: None,
             configured: false,
             origin: (0, 0),
@@ -510,7 +543,7 @@ impl RadialWindow {
         self.stop_pointer_watch();
         let Some(handle) = self.loop_handle.clone() else { return };
         for device in pointer_watch::open_pointer_devices() {
-            let mut detector = PressDetector::default();
+            let mut detector = PressDetector::new(&device);
             let source = Generic::new(device, Interest::READ, Mode::Level);
             let inserted = handle.insert_source(source, move |_, device, window: &mut RadialWindow| {
                 // SAFETY: the device is only read here; it is never moved out of the source.
@@ -590,6 +623,7 @@ impl RadialWindow {
         // Dropping the layer surface unmaps it; a new one is created on the next show.
         self.layer = None;
         self.pointer_over_menu = false;
+        self.finger.forget();
         self.shown_on = None;
         self.configured = false;
         // The frame callbacks stop with the surface: the hover rendering ends with it.
@@ -741,7 +775,7 @@ impl RadialWindow {
     }
 
     /// Fires the action bound to a region (centre or sector), if any, of the menu that was just
-    /// hidden. `pen`: where the pen tapped it; `None` for a click of the mouse.
+    /// hidden. `pen`: where the pen or a finger tapped it; `None` for a click of the mouse.
     fn execute_region(&self, region: i32, pen: Option<Point>) {
         self.wait_for_compositor();
         if region == CENTER_REGION {
@@ -799,6 +833,20 @@ impl RadialWindow {
         let region = region_at(position.0, position.1);
         self.hide_menu();
         self.execute_region(region, None);
+    }
+
+    /// The tracked finger was lifted from `position`: it chooses as a mouse click does. The
+    /// mouse pointer is not where the finger is, so the action is given the finger's point.
+    fn surface_on_finger_up(&mut self, position: (f64, f64)) {
+        match lift_decision(self.closing, self.armed, true, region_at(position.0, position.1)) {
+            Lift::Ignore => {}
+            Lift::Close => self.hide_menu(),
+            Lift::Run(region) => {
+                let point = Point::new(self.origin.0 + position.0 as i32, self.origin.1 + position.1 as i32);
+                self.hide_menu();
+                self.execute_region(region, Some(point));
+            }
+        }
     }
 
     /// `Surface_OnMouseRightButtonDown`.
@@ -1039,7 +1087,13 @@ impl SeatHandler for RadialWindow {
         &mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        // Pointer only: the overlay never binds a keyboard, so it can never take focus.
+        // Pointer and touch only: the overlay never binds a keyboard, so it can never take focus.
+        if capability == Capability::Touch && self.touch.is_none() {
+            match self.seat_state.get_touch(qh, &seat) {
+                Ok(touch) => self.touch = Some(touch),
+                Err(e) => log::write_err("RADIAL", "wl_touch", &e),
+            }
+        }
         if capability == Capability::Pointer && self.pointer.is_none() {
             match self.seat_state.get_pointer(qh, &seat) {
                 Ok(pointer) => self.pointer = Some(pointer),
@@ -1051,6 +1105,12 @@ impl SeatHandler for RadialWindow {
     fn remove_capability(
         &mut self, _conn: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability,
     ) {
+        if capability == Capability::Touch {
+            if let Some(touch) = self.touch.take() {
+                touch.release();
+            }
+            self.finger.forget();
+        }
         if capability == Capability::Pointer {
             if let Some(pointer) = self.pointer.take() {
                 pointer.release();
@@ -1081,6 +1141,50 @@ impl PointerHandler for RadialWindow {
                 _ => {}
             }
         }
+    }
+}
+
+impl TouchHandler for RadialWindow {
+    fn down(
+        &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch, _serial: u32,
+        _time: u32, surface: wl_surface::WlSurface, id: i32, position: (f64, f64),
+    ) {
+        if !self.closing && self.owns_surface(&surface) {
+            self.finger.down(id, position);
+        }
+    }
+
+    fn up(
+        &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch, _serial: u32,
+        _time: u32, id: i32,
+    ) {
+        if let Some(position) = self.finger.up(id) {
+            self.surface_on_finger_up(position);
+        }
+    }
+
+    fn motion(
+        &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch, _time: u32,
+        id: i32, position: (f64, f64),
+    ) {
+        self.finger.motion(id, position);
+    }
+
+    fn shape(
+        &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch, _id: i32,
+        _major: f64, _minor: f64,
+    ) {
+    }
+
+    fn orientation(
+        &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch, _id: i32,
+        _orientation: f64,
+    ) {
+    }
+
+    /// The compositor took the touch over (a gesture): nothing is chosen, the menu stays.
+    fn cancel(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch) {
+        self.finger.forget();
     }
 }
 
@@ -1179,6 +1283,36 @@ mod tests {
         // hidden: never armed
         assert_eq!(lift_decision(false, false, true, 2), Lift::Ignore);
         assert_eq!(lift_decision(true, true, true, 2), Lift::Ignore);
+    }
+
+    #[test]
+    fn a_finger_chooses_the_region_under_its_last_position() {
+        let mut finger = Finger::default();
+        finger.down(3, (CX, CY));
+        finger.motion(3, (CX + OUTER - 2.0, CY));
+        let (x, y) = finger.up(3).expect("the tracked finger");
+        assert_eq!((x, y), (CX + OUTER - 2.0, CY));
+        assert_ne!(region_at(x, y), CENTER_REGION);
+        assert_eq!(lift_decision(false, true, true, region_at(x, y)), Lift::Run(region_at(x, y)));
+    }
+
+    #[test]
+    fn a_second_finger_changes_nothing() {
+        let mut finger = Finger::default();
+        finger.down(0, (10.0, 20.0));
+        finger.down(1, (30.0, 40.0));
+        finger.motion(1, (50.0, 60.0));
+        assert_eq!(finger.up(1), None);
+        assert_eq!(finger.up(0), Some((10.0, 20.0)));
+    }
+
+    #[test]
+    fn a_lift_without_a_finger_down_and_a_cancelled_finger_choose_nothing() {
+        let mut finger = Finger::default();
+        assert_eq!(finger.up(0), None);
+        finger.down(0, (10.0, 20.0));
+        finger.forget();
+        assert_eq!(finger.up(0), None);
     }
 
     #[test]

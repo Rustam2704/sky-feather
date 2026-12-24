@@ -23,6 +23,7 @@ use smithay_client_toolkit::reexports::calloop::{
     EventLoop, LoopSignal,
 };
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::reexports::client::Connection;
 
 use crate::radial_window::RadialWindow;
 
@@ -316,9 +317,10 @@ pub(crate) fn unpack(packed: u64) -> Point {
     Point::new((packed >> 32) as u32 as i32, packed as u32 as i32)
 }
 
-/// `ThreadMain`. When the Wayland connection or the layer-shell global is unavailable the
-/// thread ends after reporting `Problem::RadialMenu`: the host starts a new one on the next
-/// request to show the menu, and the problem is cleared when a thread serves its loop.
+/// `ThreadMain`. When the Wayland connection or the layer-shell global is unavailable, or the
+/// connection breaks later, the thread ends after reporting `Problem::RadialMenu`: the host starts
+/// a new one on the next request to show the menu, and the problem is cleared when a thread serves
+/// its loop.
 fn thread_main(
     config: Config, latest_hover: Arc<AtomicU64>, sequence: Arc<Sequence>, contact: Arc<PenContact>,
     commands: Channel<Command>, serving: &AtomicBool,
@@ -335,6 +337,7 @@ fn thread_main(
     let signal = event_loop.get_signal();
     let handle = event_loop.handle();
     window.set_loop_handle(handle.clone());
+    let connection = conn.clone();
     let wired = WaylandSource::new(conn, event_queue)
         .insert(handle.clone())
         .map_err(|e| e.to_string())
@@ -352,11 +355,30 @@ fn thread_main(
     }
     serving.store(true, Ordering::SeqCst);
     health::clear(Problem::RadialMenu);
-    let result = event_loop.run(None, &mut window, |_| {});
+    let result = serve(&mut event_loop, &mut window, &connection);
     serving.store(false, Ordering::SeqCst);
     if let Err(e) = result {
-        log::write_err("RADIAL", "event loop", &e);
-        health::report(Problem::RadialMenu, e.to_string());
+        log::write("RADIAL", &format!("radial menu thread ends: {e}"));
+        health::report(Problem::RadialMenu, e);
+    }
+    // The channel's receiver goes with the loop (whose last handle is the window's) when this
+    // returns: the next send fails, which is what makes `post` start a new thread.
+}
+
+/// Runs the loop until it is stopped (`Ok`) or the Wayland connection is dead (`Err`). The
+/// connection is asked after every turn: `WaylandSource` drops a protocol error met while reading,
+/// and the closed socket then stays readable, so the loop would turn for ever.
+fn serve<D>(event_loop: &mut EventLoop<'_, D>, data: &mut D, conn: &Connection) -> Result<(), String> {
+    let signal = event_loop.get_signal();
+    let backend = conn.backend();
+    let result = event_loop.run(None, data, |_| {
+        if backend.last_error().is_some() {
+            signal.stop();
+        }
+    });
+    match backend.last_error() {
+        Some(error) => Err(format!("wayland connection: {error}")),
+        None => result.map_err(|e| e.to_string()),
     }
 }
 
@@ -429,7 +451,53 @@ const _: fn() = || {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    use smithay_client_toolkit::reexports::client::{protocol::wl_registry, Dispatch, QueueHandle};
+
     use super::*;
+
+    /// The state of a client that does nothing with what it is told.
+    #[derive(Debug)]
+    struct Silent;
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for Silent {
+        fn event(
+            _: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &(), _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    #[test]
+    fn a_protocol_error_ends_the_loop_instead_of_turning_it_for_ever() {
+        let (client, mut server) = UnixStream::pair().expect("socket pair");
+        let conn = Connection::from_socket(client).expect("connection");
+        let queue = conn.new_event_queue::<Silent>();
+        let _registry = conn.display().get_registry(&queue.handle(), ()); // object 2
+        conn.flush().expect("flush");
+        // Read the request first (header and new id), so that the close below is a plain one.
+        server.read_exact(&mut [0u8; 12]).expect("get_registry");
+        // wl_display.error(object 2, code 1, "test"): sender, size and opcode, the arguments.
+        let mut event = Vec::new();
+        for word in [1u32, 28 << 16, 2, 1, 5] {
+            event.extend_from_slice(&word.to_ne_bytes());
+        }
+        event.extend_from_slice(b"test\0\0\0\0");
+        server.write_all(&event).expect("error event");
+        drop(server);
+
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut event_loop: EventLoop<Silent> = EventLoop::try_new().expect("event loop");
+            WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).expect("wayland source");
+            let _ = done.send(serve(&mut event_loop, &mut Silent, &conn));
+        });
+        let result = ended.recv_timeout(Duration::from_secs(10)).expect("the loop is still turning");
+        assert!(result.is_err(), "{result:?}");
+    }
 
     #[test]
     fn a_show_that_began_before_the_last_close_is_stale() {
