@@ -2,12 +2,16 @@
 //! not pass through the compositor, so without this the pen would act behind the lock screen and,
 //! after "switch user", in another user's session. logind owns both facts and announces changes.
 
+use zbus::blocking::proxy::SignalIterator;
 use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 use crate::resume_watch::logind_signals;
 
 const SOURCE: &str = "SESSION";
+const LOGIND: &str = "org.freedesktop.login1";
+const MANAGER_PATH: &str = "/org/freedesktop/login1";
+const MANAGER: &str = "org.freedesktop.login1.Manager";
 const USER_PATH: &str = "/org/freedesktop/login1/user/self";
 const USER: &str = "org.freedesktop.login1.User";
 const SESSION: &str = "org.freedesktop.login1.Session";
@@ -64,14 +68,53 @@ pub fn watch(on_change: impl Fn(bool) + Send + 'static) -> std::io::Result<()> {
         .map(|_| ())
 }
 
+/// What logind says of the session `XDG_SESSION_ID` names: its object, its user and its `Type`.
+struct Named {
+    path: String,
+    uid: u32,
+    kind: String,
+}
+
+/// The session to watch and, for the log, how it was found.
+#[derive(Debug, PartialEq, Eq)]
+struct Watched {
+    path: String,
+    found_by: String,
+}
+
+/// The program's own session, as KWin finds it: the one `XDG_SESSION_ID` names, if it is ours
+/// and a desktop (`Type` wayland or x11; KWin sets it for a desktop started by hand on a text
+/// console). A text or remote login is not taken: started from a shell of such a login (an old
+/// terminal multiplexer), the program would follow a session that is never in front.
+/// Only without one, the user's `Display`: that can be another, inactive login, for example a text
+/// login left open before the desktop was started by hand.
+fn choose(
+    variable: Option<&str>,
+    own_uid: u32,
+    look_up: impl FnOnce(&str) -> Result<Named, String>,
+    display: impl FnOnce() -> Result<String, String>,
+) -> Result<Watched, String> {
+    let unused = match variable {
+        None => "XDG_SESSION_ID is not set".to_string(),
+        Some("") => "XDG_SESSION_ID is empty".to_string(),
+        Some(id) => match look_up(id) {
+            Ok(named) if named.uid != own_uid => format!("XDG_SESSION_ID={id} is a session of user {}", named.uid),
+            Ok(named) if !matches!(named.kind.as_str(), "wayland" | "x11") => {
+                format!("XDG_SESSION_ID={id} is a {} session, not a desktop", named.kind)
+            }
+            Ok(named) => return Ok(Watched { path: named.path, found_by: format!("XDG_SESSION_ID={id}") }),
+            Err(reason) => format!("XDG_SESSION_ID={id} names no session: {reason}"),
+        },
+    };
+    match display() {
+        Ok(path) => Ok(Watched { path, found_by: format!("the user's display session, because {unused}") }),
+        Err(reason) => Err(format!("{unused}; {reason}")),
+    }
+}
+
 /// Tells the session's state until it cannot be followed any more; returns why.
 fn follow(tell: &mut impl FnMut(Result<bool, String>)) -> String {
-    let subscribed = Connection::system().map_err(|e| format!("system bus: {e}")).and_then(|connection| {
-        let path = display_session(&connection)?;
-        // Subscribed before the first read, so a change in between is not lost.
-        logind_signals(&connection, path, PROPERTIES, "PropertiesChanged")
-    });
-    let (session, changes) = match subscribed {
+    let (session, _signals, changes) = match subscribe() {
         Ok(subscribed) => subscribed,
         Err(reason) => return reason,
     };
@@ -84,9 +127,42 @@ fn follow(tell: &mut impl FnMut(Result<bool, String>)) -> String {
     "the signal stream ended".into()
 }
 
+/// The watched session for calls, the connection that brings its signals, and those signals.
+type Subscribed = (Proxy<'static>, Connection, SignalIterator<'static>);
+
+fn subscribe() -> Result<Subscribed, String> {
+    let system_bus = || Connection::system().map_err(|e| format!("system bus: {e}"));
+    // Calls have a connection of their own, without a subscription. A subscription's queue is
+    // bounded and only this thread empties it; one reader takes signals and answers from the
+    // socket, so while the queue is full an answer behind it is never read. Any local user can
+    // send us signals. A connection without a subscription queues none.
+    let calls = system_bus()?;
+    let variable = std::env::var("XDG_SESSION_ID").ok();
+    // SAFETY: getuid takes no arguments, touches no memory of ours and cannot fail.
+    let own_uid = unsafe { libc::getuid() };
+    let watched = choose(variable.as_deref(), own_uid, |id| named_session(&calls, id), || display_session(&calls))?;
+    sky_feather_base::log::write(SOURCE, &format!("The session {} is watched: {}", watched.path, watched.found_by));
+    let session = Proxy::new(&calls, LOGIND, watched.path.clone(), PROPERTIES).map_err(|e| format!("session proxy: {e}"))?;
+    let signals = system_bus()?;
+    // Subscribed before the first read, so a change in between is not lost.
+    let changes = logind_signals(&signals, watched.path, PROPERTIES, "PropertiesChanged")?;
+    Ok((session, signals, changes))
+}
+
+/// The session logind knows by `id`.
+fn named_session(connection: &Connection, id: &str) -> Result<Named, String> {
+    let manager = Proxy::new(connection, LOGIND, MANAGER_PATH, MANAGER).map_err(|e| format!("manager proxy: {e}"))?;
+    let path: OwnedObjectPath = manager.call("GetSession", &(id,)).map_err(|e| format!("GetSession: {e}"))?;
+    let session = Proxy::new(connection, LOGIND, path.as_str(), PROPERTIES).map_err(|e| format!("session proxy: {e}"))?;
+    let user = get(&session, SESSION, "User")?;
+    let (uid, _) = <(u32, ObjectPath<'_>)>::try_from(Value::from(user)).map_err(|e| format!("User: {e}"))?;
+    let kind = String::try_from(get(&session, SESSION, "Type")?).map_err(|e| format!("Type: {e}"))?;
+    Ok(Named { path: path.as_str().to_string(), uid, kind })
+}
+
 /// The object path of the user's graphical session.
 fn display_session(connection: &Connection) -> Result<String, String> {
-    let user = Proxy::new(connection, "org.freedesktop.login1", USER_PATH, PROPERTIES).map_err(|e| format!("user proxy: {e}"))?;
+    let user = Proxy::new(connection, LOGIND, USER_PATH, PROPERTIES).map_err(|e| format!("user proxy: {e}"))?;
     let display = get(&user, USER, "Display")?;
     let (id, path) = <(String, ObjectPath<'_>)>::try_from(Value::from(display)).map_err(|e| format!("Display: {e}"))?;
     if id.is_empty() || path.as_str() == "/" {
@@ -134,5 +210,59 @@ mod tests {
         assert_eq!(change, Some(true));
         assert!(line.is_some_and(|line| line.contains("gone")));
         assert_eq!(reported.next(Err("gone".into())), (None, None));
+    }
+
+    fn named(uid: u32) -> Result<Named, String> {
+        Ok(Named { path: "/own".into(), uid, kind: "wayland".into() })
+    }
+
+    fn display() -> Result<String, String> {
+        Ok("/display".into())
+    }
+
+    #[test]
+    fn the_variables_own_session_is_watched_and_display_is_not_asked() {
+        let watched = choose(Some("2"), 1000, |id| {
+            assert_eq!(id, "2");
+            named(1000)
+        }, || panic!("Display asked"));
+        assert_eq!(watched, Ok(Watched { path: "/own".into(), found_by: "XDG_SESSION_ID=2".into() }));
+    }
+
+    #[test]
+    fn a_missing_variable_means_the_display_session() {
+        let watched = choose(None, 1000, |_| panic!("looked up"), display);
+        assert!(watched.is_ok_and(|w| w.path == "/display" && w.found_by.contains("not set")));
+    }
+
+    #[test]
+    fn an_empty_variable_means_the_display_session() {
+        let watched = choose(Some(""), 1000, |_| panic!("looked up"), display);
+        assert!(watched.is_ok_and(|w| w.path == "/display" && w.found_by.contains("empty")));
+    }
+
+    #[test]
+    fn an_unknown_session_means_the_display_session() {
+        let watched = choose(Some("9"), 1000, |_| Err("no such session".into()), display);
+        assert!(watched.is_ok_and(|w| w.path == "/display" && w.found_by.contains("no such session")));
+    }
+
+    #[test]
+    fn another_users_session_means_the_display_session() {
+        let watched = choose(Some("3"), 1000, |_| named(1001), display);
+        assert!(watched.is_ok_and(|w| w.path == "/display" && w.found_by.contains("user 1001")));
+    }
+
+    #[test]
+    fn a_text_login_of_ours_means_the_display_session() {
+        let text = |_: &str| Ok(Named { path: "/own".into(), uid: 1000, kind: "tty".into() });
+        let watched = choose(Some("4"), 1000, text, display);
+        assert!(watched.is_ok_and(|w| w.path == "/display" && w.found_by.contains("a tty session")));
+    }
+
+    #[test]
+    fn without_any_session_the_error_gives_both_reasons() {
+        let watched = choose(Some("9"), 1000, |_| Err("no such session".into()), || Err("no graphical session".into()));
+        assert!(watched.is_err_and(|e| e.contains("no such session") && e.contains("no graphical session")));
     }
 }

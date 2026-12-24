@@ -17,7 +17,8 @@ fn is_resume(going_to_sleep: bool) -> bool {
     !going_to_sleep
 }
 
-/// A subscription to `signal` of logind's object at `path`; the proxy is for further calls on it.
+/// A subscription to `signal` of logind's object at `path`. The proxy is not handed out: a call
+/// on this connection could wait behind the undrained queue of the subscription, for ever.
 ///
 /// Only a signal sent by the current owner of logind's name counts, so the subscription is a
 /// proxy's: the bus delivers a signal addressed to us from any local user, and a match rule
@@ -28,10 +29,9 @@ pub(crate) fn logind_signals(
     path: String,
     interface: &'static str,
     signal: &'static str,
-) -> Result<(Proxy<'static>, SignalIterator<'static>), String> {
+) -> Result<SignalIterator<'static>, String> {
     let logind = Proxy::new(connection, LOGIND, path, interface).map_err(|e| format!("logind proxy: {e}"))?;
-    let signals = logind.receive_signal(signal).map_err(|e| format!("subscribe: {e}"))?;
-    Ok((logind, signals))
+    logind.receive_signal(signal).map_err(|e| format!("subscribe: {e}"))
 }
 
 /// Calls `on_resume` on a background thread after every resume from suspend. The
@@ -47,7 +47,7 @@ pub fn watch(on_resume: impl Fn() + Send + 'static) -> Result<(), String> {
 
 fn start(on_resume: impl Fn() + Send + 'static) -> Result<(), String> {
     let connection = Connection::system().map_err(|e| format!("system bus: {e}"))?;
-    let (_, signals) = logind_signals(&connection, LOGIND_PATH.to_string(), MANAGER, SIGNAL)?;
+    let signals = logind_signals(&connection, LOGIND_PATH.to_string(), MANAGER, SIGNAL)?;
     // Before the thread exists: it may report the end of the signals at once.
     health::clear(Problem::ResumeWatch);
     std::thread::Builder::new()
