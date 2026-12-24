@@ -80,6 +80,9 @@ fn main() -> ExitCode {
         );
     }
 
+    // The profile loading above logs.
+    sky_feather_base::log::flush();
+
     if c.failures == 0 {
         println!("SELF_TEST_OK");
         ExitCode::SUCCESS

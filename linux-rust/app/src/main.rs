@@ -34,6 +34,14 @@ enum Instance {
 }
 
 fn main() -> ExitCode {
+    // Every return of `start`, the early ones too, passes here: the log is written by its own
+    // thread, which ends with the process.
+    let code = start();
+    log::flush();
+    code
+}
+
+fn start() -> ExitCode {
     // Velopack's startup hooks (Program.cs): nothing on Linux, there is no installer
     // that runs the application with install / update / uninstall events.
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -66,6 +74,7 @@ fn main() -> ExitCode {
     // The three unhandled-exception hooks of the original become one.
     std::panic::set_hook(Box::new(|info| {
         log::write("PROCESS", &format!("Unhandled process exception: {info}"));
+        log::flush();
     }));
     log::write("APP", "Started");
 

@@ -18,6 +18,7 @@ fn main() {
     let keyword = std::env::args().nth(2).unwrap_or_else(|| "wacf2200".to_string()).to_lowercase();
     if keyword.trim().is_empty() {
         eprintln!("usage: probe [output-file] [path keyword]");
+        sky_feather_base::log::flush();
         std::process::exit(2);
     }
     let output: PathBuf = match std::env::args().nth(1) {
@@ -43,6 +44,7 @@ fn main() {
     }
     if lines.is_empty() {
         eprintln!("No digitizer matches \"{keyword}\"; nothing written.");
+        sky_feather_base::log::flush();
         std::process::exit(1);
     }
 
@@ -50,6 +52,7 @@ fn main() {
     if let Some(parent) = full.parent() {
         if let Err(err) = fs::create_dir_all(parent) {
             eprintln!("Cannot create {}: {err}", parent.display());
+            sky_feather_base::log::flush();
             std::process::exit(1);
         }
     }
@@ -58,9 +61,11 @@ fn main() {
     let written = fs::OpenOptions::new().write(true).create_new(true).open(&full).and_then(|mut file| file.write_all(text.as_bytes()));
     if let Err(err) = written {
         eprintln!("Cannot write {}: {err}", full.display());
+        sky_feather_base::log::flush();
         std::process::exit(1);
     }
     println!("Saved {} lines to {}", lines.len(), full.display());
+    sky_feather_base::log::flush();
 }
 
 fn describe(device: &HidDevice, lines: &mut Vec<String>) {

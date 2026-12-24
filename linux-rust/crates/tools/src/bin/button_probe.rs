@@ -60,6 +60,7 @@ fn main() {
     let keyword = std::env::args().nth(1).unwrap_or_else(|| "wacf2200".to_string()).to_lowercase();
     if keyword.trim().is_empty() {
         eprintln!("usage: button_probe [path keyword], e.g. wacf2200");
+        sky_feather_base::log::flush();
         std::process::exit(2);
     }
 
@@ -120,6 +121,7 @@ fn main() {
 
     if workers.is_empty() {
         log(&sink, "No readable WACF2200 device found.");
+        sky_feather_base::log::flush();
         return;
     }
     log(&sink, "");
@@ -128,6 +130,7 @@ fn main() {
     for worker in workers {
         let _ = worker.join();
     }
+    sky_feather_base::log::flush();
 }
 
 /// One `read()` is one report, byte 0 is the report id.
