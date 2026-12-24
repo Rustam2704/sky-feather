@@ -36,8 +36,15 @@ if ($PSCmdlet.ShouldProcess($installedExe, 'Install Sky Feather and start it')) 
     $installedProfiles = Join-Path $installDirectory 'Profiles'
     $buildProfiles = Join-Path $buildFolder 'Profiles'
     $shippedRecord = Join-Path $installDirectory 'shipped-profiles.txt'
-    $knownShipped = @()
-    if (Test-Path -LiteralPath $shippedRecord) { $knownShipped = @(Get-Content -LiteralPath $shippedRecord) }
+    # Every profile a release has shipped so far (SHA-256 of the file as checked out with LF and with CRLF): a
+    # copy made by hand, or by a script from before the record, is known by these. A new or changed file in
+    # Profiles gets its two lines here (Test-Scripts.ps1 fails without them); no line is ever removed.
+    $everShipped = @(
+        '0C5193CFD12686279B566A0BE95270DF11ABEEC3160AC707D919F474F210583D', # wacf2200.json since 1.0.0
+        '096BDDB2179F908C60FC7BFFD44E36D43DAE67F366B4357AAE982D1A49FB1516'
+    )
+    $knownShipped = @($everShipped)
+    if (Test-Path -LiteralPath $shippedRecord) { $knownShipped += @(Get-Content -LiteralPath $shippedRecord) }
     if (Test-Path -LiteralPath $installedProfiles) {
         $userProfiles = Join-Path $env:APPDATA 'SkyFeather\Profiles'
         foreach ($file in @(Get-ChildItem -LiteralPath $installedProfiles -File -Force)) {
