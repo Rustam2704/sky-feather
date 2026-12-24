@@ -132,7 +132,7 @@ impl MainWindowLogic {
     }
 
     /// The acting half, only for the copy that owns the bus name: the virtual device, the readers, KWin.
-    fn act_on_pens(&self, bindings: Vec<PenInputBinding>) {
+    pub(super) fn act_on_pens(&self, bindings: Vec<PenInputBinding>) {
         action_executor::init();
         self.configure_active_pens(bindings);
         // KWin's pen may have appeared or vanished with the device list.

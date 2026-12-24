@@ -74,7 +74,7 @@ fn own_name(name: &str) -> zbus::Result<Connection> {
 /// Owns the bus name and serves `Activate` until [`give_up_name`].
 /// Called between `MainWindowLogic::new` and `start_input`. The updater takes "the name has an
 /// owner" for "the new copy is up", so what can fail a start comes before it: the window, the
-/// settings, the first read of the pens. A second copy must learn that it is one before it can act
+/// settings, the read of the pens. A second copy must learn that it is one before it can act
 /// on a press, so what acts (the virtual device, the readers, the tray) starts only after this; a
 /// panic or a hang there is not rolled back by the updater.
 /// Calls that arrive before the event loop runs wait in its queue (`main_window::post`). A second

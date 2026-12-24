@@ -40,6 +40,7 @@ use sky_feather_input::kwin_tablet_binding;
 use sky_feather_input::pressure_curve::{self, Controls, Curve, CurveWriter, PressureError};
 use sky_feather_input::raw_button_reader::{Handlers, PenData, RawButtonReader};
 use sky_feather_input::session_watch;
+use sky_feather_pens::PenInputBinding;
 use sky_feather_pens::otd_profile_index::OtdProfileIndex;
 use sky_feather_radial::radial_menu_host::RadialMenuHost;
 
@@ -434,12 +435,14 @@ pub struct MainWindowLogic {
     pressure_edits: Cell<u32>,
     /// Which digitizers are read, and whether any may be.
     pen_reading: pens::PenReading,
+    /// What `new` read of the pens, kept for `start_input` to act on: a start reads the devices once.
+    first_pens: RefCell<Option<Vec<PenInputBinding>>>,
 }
 
 impl MainWindowLogic {
-    /// Builds the window and the gesture thread and does the reading half of the first pen scan
-    /// (`read_pens`). Nothing here starts a reader, creates the virtual device or shows a tray icon;
-    /// `start_input` does.
+    /// Builds the window and the gesture thread, starts the watch of device changes and does the
+    /// reading half of the first pen scan (`read_pens`). Nothing here starts a reader, creates the
+    /// virtual device or shows a tray icon; `start_input` does.
     /// `Err` carries the reason the program cannot start, for the user.
     pub fn new() -> Result<Rc<Self>, String> {
         let window = match MainWindow::new() {
@@ -543,6 +546,7 @@ impl MainWindowLogic {
             }),
             pressure_edits: Cell::new(0),
             pen_reading: pens::PenReading::new(),
+            first_pens: RefCell::new(None),
         });
         LOGIC.with(|cell| *cell.borrow_mut() = Rc::downgrade(&logic));
         *logic.status_message.borrow_mut() = logic.window().get_device_status_text().to_string();
@@ -564,14 +568,22 @@ impl MainWindowLogic {
         logic.update_auto_start_ui();
         logic.refresh_binding_ui();
         logic.window().set_version_text_text(format!("v{}", update_service::current_version()).into());
+        // Subscribe before the read, so a change during it or before `start_input` is not lost: the
+        // monitor only posts to this thread, which takes the event on its loop, after `start_input`.
+        // Debounced re-scan when devices are plugged/unplugged.
+        match DeviceMonitor::start(Box::new(|| post(|logic| logic.on_device_change()))) {
+            Ok(monitor) => *logic.device_monitor.borrow_mut() = Some(monitor),
+            Err(err) => log::write_err("PEN", "Device monitor failed to start", &err),
+        }
         // Read now, before the bus name is taken: a build that breaks on the devices or the person's files
-        // must not count as updated. `start_input` reads again, after it subscribes to changes.
-        logic.read_pens();
+        // must not count as updated. `start_input` acts on this very read.
+        let pens = logic.read_pens();
+        *logic.first_pens.borrow_mut() = Some(pens);
         Ok(logic)
     }
 
-    /// Starts the pen readers, the tray watch and the watchers of devices and of the session, and
-    /// does the full scan of the pens (which also sets up the virtual device). Called once, after
+    /// Starts the pen readers, the tray watch and the watcher of the session, and acts on the pens
+    /// `new` read (which also sets up the virtual device). Called once, after
     /// the bus name is ours: a copy that has to leave must never have acted on a press. For the same
     /// reason a panic or a hang in making the virtual device or a reader is not rolled back by the
     /// updater, which takes the owned name for a running copy.
@@ -586,13 +598,6 @@ impl MainWindowLogic {
         tray::follow_watcher(|there| post(move |logic| logic.set_tray_host(there)));
 
         self.update_sync_status();
-        // Subscribe before the full read, so a change since `new` read them or during this one is not lost: both
-        // only post to this thread, which takes the event after this function returned.
-        // Debounced re-scan when devices are plugged/unplugged.
-        match DeviceMonitor::start(Box::new(|| post(|logic| logic.on_device_change()))) {
-            Ok(monitor) => *self.device_monitor.borrow_mut() = Some(monitor),
-            Err(err) => log::write_err("PEN", "Device monitor failed to start", &err),
-        }
         // KWin registers the pen on its own schedule: probe again when it adds or removes a device or restarts.
         if let Err(err) = pressure_curve::watch_devices(|| post(|logic| logic.probe_pressure_curve())) {
             log::write_err("PRESSURE", "KWin device watcher failed to start", &err);
@@ -616,7 +621,9 @@ impl MainWindowLogic {
         if let Err(err) = watched {
             log::write_err("SESSION", "Session watcher failed to start, the pen works also behind a lock screen", &err);
         }
-        self.rescan_all();
+        // The read of `new`; a change of the devices since then is queued by the monitor and scanned on the loop.
+        let pens = self.first_pens.borrow_mut().take();
+        self.act_on_pens(pens.unwrap_or_else(|| self.read_pens()));
         self.settings_ready.set(true);
     }
 
