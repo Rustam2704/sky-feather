@@ -172,16 +172,16 @@ public partial class BindingEditorWindow : Window
         return ActionExecutor.IsValidChord(name) ? name : null;
     }
 
-    /// <summary>A program name followed by something else: "explorer.exe /n". A path with spaces that exists is not one.</summary>
+    /// <summary>A value with a space that is no existing file or folder and no link: "explorer /n", "cmd /c x".
+    /// A link begins with a scheme of two or more characters and a colon ("ms-settings:"), so "C:" is none.</summary>
     internal static bool HasArguments(string value)
     {
-        var space = value.IndexOf(' ');
-        if (space <= 0 || File.Exists(value) || Directory.Exists(value)) return false;
-        var first = value[..space];
-        return first.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-            || first.EndsWith(".com", StringComparison.OrdinalIgnoreCase)
-            || first.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)
-            || first.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase);
+        if (!value.Contains(' ') || File.Exists(value) || Directory.Exists(value)) return false;
+        var colon = value.IndexOf(':');
+        // A space before the colon fails the scheme test: "notepad C:\x.txt" has arguments.
+        var link = colon >= 2 && char.IsAsciiLetter(value[0])
+            && value[1..colon].All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '-' or '.');
+        return !link;
     }
 
     private void Save_OnClick(object sender, RoutedEventArgs e)
