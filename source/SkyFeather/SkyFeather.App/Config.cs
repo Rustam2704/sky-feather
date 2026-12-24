@@ -91,9 +91,8 @@ public sealed class Config
     /// valid.</summary>
     public static Config Parse(string text)
     {
-        var node = JsonNode.Parse(text);
-        DropNulls(node, typeof(Config));
-        var loaded = node.Deserialize<Config>(JsonOptions) ?? new();
+        using var document = JsonDocument.Parse(text);
+        var loaded = Tree(document.RootElement, typeof(Config)).Deserialize<Config>(JsonOptions) ?? new();
         if (loaded.Radial.Count != 8)
         {
             loaded.Radial = DefaultRadial();
@@ -104,29 +103,43 @@ public sealed class Config
         return loaded;
     }
 
+    // The tree is built here and not by JsonNode.Parse because of a key that stands twice
+    // (a hand edit): a JsonObject parsed from such a text throws when it is first opened,
+    // and the whole file would count as damaged. Here the last one wins.
     // A property set to null is read like an absent one, which keeps its default.
     // Only the properties of the types are followed: a field this version does not know
     // belongs to whoever wrote it, and is written back with its nulls.
     // Null elements of an array stay: they hold a place.
-    private static void DropNulls(JsonNode? node, Type type)
+    private static JsonNode? Tree(JsonElement element, Type type)
     {
-        if (node is JsonObject properties)
+        if (element.ValueKind == JsonValueKind.Object)
         {
-            foreach (var property in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            var result = new JsonObject();
+            var ours = type.GetProperties(BindingFlags.Public | BindingFlags.Instance);
+            foreach (var field in element.EnumerateObject())
             {
                 // The holder of the unknown fields is not itself a field of the file.
-                if (property.IsDefined(typeof(JsonExtensionDataAttribute), false)) continue;
-                if (!properties.TryGetPropertyValue(property.Name, out var value)) continue;
-                var held = property.PropertyType;
-                if (held.IsGenericType && held.GetGenericTypeDefinition() == typeof(List<>)) held = held.GetGenericArguments()[0];
-                if (value is null) properties.Remove(property.Name);
-                else DropNulls(value, held);
+                var property = Array.Find(ours, candidate => candidate.Name == field.Name
+                    && !candidate.IsDefined(typeof(JsonExtensionDataAttribute), false));
+                // Never opened, only written, so what is inside stays as it was.
+                if (property is null) result[field.Name] = JsonNode.Parse(field.Value.GetRawText());
+                else if (field.Value.ValueKind == JsonValueKind.Null) result.Remove(field.Name);
+                else
+                {
+                    var held = property.PropertyType;
+                    if (held.IsGenericType && held.GetGenericTypeDefinition() == typeof(List<>)) held = held.GetGenericArguments()[0];
+                    result[field.Name] = Tree(field.Value, held);
+                }
             }
+            return result;
         }
-        else if (node is JsonArray elements)
+        if (element.ValueKind == JsonValueKind.Array)
         {
-            foreach (var element in elements) DropNulls(element, type);
+            var result = new JsonArray();
+            foreach (var item in element.EnumerateArray()) result.Add(Tree(item, type));
+            return result;
         }
+        return JsonNode.Parse(element.GetRawText());
     }
 
     // Text that the file does not give arrives as null in the records, and a sector
@@ -227,9 +240,23 @@ public sealed class Config
                     old.CopyTo(copy);
                     copy.Flush(true);
                 }
+                // At once, whatever happens to the move: another program can write
+                // settings.json before the next save, which would then copy THAT file over
+                // the only copy of the person's one.
+                KeepAs = null;
+                ReadError = null;
                 Log.Write("CONFIG", $"Previous settings kept as {Path.GetFileName(kept)}");
+                try
+                {
+                    File.Move(temporary, ConfigPath, true);
+                }
+                catch (Exception moving)
+                {
+                    throw new IOException(
+                        string.Format(Localization.T("SettingsKept"), kept, moving.Message), moving);
+                }
             }
-            File.Move(temporary, ConfigPath, true);
+            else File.Move(temporary, ConfigPath, true);
         }
         // Only now: after a failure with the file still to keep, the next save tries again.
         KeepAs = null;
