@@ -33,6 +33,7 @@ internal static class Localization
         ["Binding"] = L("Binding", "Призначення", "Назначение"), ["Name"] = L("Name", "Назва", "Название"),
         ["Action"] = L("Action", "Дія", "Действие"), ["Parameter"] = L("Parameter", "Параметр", "Параметр"),
         ["Browse"] = L("Browse…", "Огляд…", "Обзор…"), ["Capture"] = L("Capture", "Записати", "Записать"),
+        ["Programs"] = L("Programs", "Програми", "Программы"), ["AllFiles"] = L("All files", "Усі файли", "Все файлы"),
         ["Cancel"] = L("Cancel", "Скасувати", "Отмена"), ["Disabled"] = L("Disabled", "Вимкнено", "Отключено"),
         ["Keys"] = L("Keyboard shortcut", "Сполучення клавіш", "Сочетание клавиш"),
         ["Program"] = L("Program / screenshot", "Програма / знімок екрана", "Программа / снимок экрана"),
@@ -46,18 +47,20 @@ internal static class Localization
         ["SettingsSaved"] = L("Settings saved: ", "Налаштування збережено: ", "Настройки сохранены: "),
         ["StartFailed"] = L("Sky Feather could not start: ", "Не вдалося запустити Sky Feather: ", "Не удалось запустить Sky Feather: "),
         ["SettingsSaveFailed"] = L("Could not save settings: ", "Не вдалося зберегти налаштування: ", "Не удалось сохранить настройки: "),
-        ["SettingsUnread"] = L("Could not read the settings, so the defaults are in use for now; your file is kept: ", "Не вдалося прочитати налаштування, тому поки діють стандартні; ваш файл збережено: ", "Не удалось прочитать настройки, поэтому пока действуют стандартные; ваш файл сохранён: "),
+        ["SettingsUnread"] = L("Could not read the settings, so the defaults are in use for now; at the first save your file is kept as {0}. Reason: {1}", "Не вдалося прочитати налаштування, тому поки діють стандартні; під час першого збереження ваш файл залишиться під назвою {0}. Причина: {1}", "Не удалось прочитать настройки, поэтому пока действуют стандартные; при первом сохранении ваш файл останется под именем {0}. Причина: {1}"),
+        ["SettingsBad"] = L("The settings file is damaged, so the defaults are in use for now; at the first save your file is kept as {0}", "Файл налаштувань пошкоджено, тому поки діють стандартні; під час першого збереження ваш файл залишиться під назвою {0}", "Файл настроек повреждён, поэтому пока действуют стандартные; при первом сохранении ваш файл останется под именем {0}"),
+        ["SettingsRing"] = L("The radial menu in the settings file does not have 8 sectors, so the default one is in use for now; at the first save your file is kept as {0}", "Radial Menu у файлі налаштувань має не 8 секторів, тому поки діє стандартне; під час першого збереження ваш файл залишиться під назвою {0}", "Radial Menu в файле настроек имеет не 8 секторов, поэтому пока действует стандартное; при первом сохранении ваш файл останется под именем {0}"),
         ["MenuFailed"] = L("The radial menu cannot be drawn: ", "Не вдається намалювати Radial Menu: ", "Не удаётся нарисовать Radial Menu: "),
         ["AutostartFailed"] = L("Could not apply autostart: ", "Не вдалося застосувати автозапуск: ", "Не удалось применить автозапуск: "),
         ["ProgramMissing"] = L("No such file. Choose the program with Browse, without arguments, or leave the field empty for a screenshot.", "Такого файлу немає. Виберіть програму кнопкою «Огляд», без аргументів, або залиште поле порожнім для знімка екрана.", "Такого файла нет. Выберите программу кнопкой «Обзор», без аргументов, или оставьте поле пустым для снимка экрана."),
         ["BindingSaved"] = L("Binding saved", "Призначення збережено", "Назначение сохранено"),
         ["Edit"] = L("Edit: ", "Змінити: ", "Изменить: "), ["EditCenter"] = L("Edit center: ", "Змінити центр: ", "Изменить центр: "),
         ["NoPens"] = L("No recognized pens found", "Розпізнаних пер не знайдено", "Опознанных перьев не найдено"),
-        ["Updated"] = L("Updated", "Оновлено", "Обновлено"), ["Devices"] = L("devices", "пристроїв", "устройств")
+        ["Updated"] = L("Updated", "Оновлено", "Обновлено"), ["Devices"] = L("{0} devices", "пристроїв: {0}", "устройств: {0}")
         , ["SyncDownloading"] = L("Downloading the OpenTabletDriver pen database…", "Завантаження бази пер OpenTabletDriver…", "Загрузка базы перьев OpenTabletDriver…")
         , ["SyncParsing"] = L("Parsing configurations…", "Обробка конфігурацій…", "Разбор конфигураций…")
         , ["SyncProcessed"] = L("Devices processed: {0}…", "Оброблено пристроїв: {0}…", "Обработано устройств: {0}…")
-        , ["SyncComplete"] = L("Pen database updated: {0} devices", "Базу пер оновлено: {0} пристроїв", "База перьев обновлена: {0} устройств")
+        , ["SyncComplete"] = L("Pen database updated: {0} devices", "Базу пер оновлено, пристроїв: {0}", "База перьев обновлена, устройств: {0}")
         , ["SyncFailed"] = L("Synchronization failed: ", "Синхронізація не вдалася: ", "Синхронизация не удалась: ")
         , ["BuiltinProfile"] = L("built-in profile", "вбудований профіль", "встроенный профиль")
         , ["Descriptor"] = L("descriptor", "дескриптор", "дескриптор")
@@ -66,7 +69,7 @@ internal static class Localization
         , ["TraySettings"] = L("Settings", "Налаштування", "Настройки"), ["TrayExit"] = L("Exit", "Вийти", "Выход")
         , ["ButtonsShort"] = L("btn.", "кн.", "кн.")
         , ["DbOfferTitle"] = L("Sky Feather — feathers database", "Sky Feather — база пер", "Sky Feather — база перьев")
-        , ["DbOfferBody"] = L("Download the OpenTabletDriver pen database? It names more pens in the list of detected pens; side buttons work only with the pens Sky Feather has a built-in profile for. You can do this later from the Pen database menu.", "Завантажити базу пер OpenTabletDriver? З нею у списку виявлених пер буде більше назв; бічні кнопки працюють лише з перами, для яких у Sky Feather є вбудований профіль. Пізніше це можна зробити через меню «База пер».", "Скачать базу перьев OpenTabletDriver? С ней в списке обнаруженных перьев будет больше названий; боковые кнопки работают только с перьями, для которых в Sky Feather есть встроенный профиль. Позже это можно сделать через меню «База перьев».")
+        , ["DbOfferBody"] = L("Download the OpenTabletDriver pen database? It names more pens in the list of detected pens; side buttons work only with the pens Sky Feather has a built-in profile for. You can do this later from the Feathers database menu.", "Завантажити базу пер OpenTabletDriver? З нею у списку виявлених пер буде більше назв; бічні кнопки працюють лише з перами, для яких у Sky Feather є вбудований профіль. Пізніше це можна зробити через меню «База пер».", "Скачать базу перьев OpenTabletDriver? С ней в списке обнаруженных перьев будет больше названий; боковые кнопки работают только с перьями, для которых в Sky Feather есть встроенный профиль. Позже это можно сделать через меню «База перьев».")
         , ["ButtonsRawInput"] = L("Side buttons via Windows Raw Input", "Бічні кнопки через Windows Raw Input", "Боковые кнопки через Windows Raw Input")
         , ["ButtonsRegisterFailed"] = L("Raw Input registration failed", "Реєстрація Raw Input не вдалася", "Регистрация Raw Input не удалась")
         , ["UnknownStylus"] = L("Unknown stylus", "Невідомий стилус", "Неизвестный стилус")
@@ -94,6 +97,7 @@ internal static class Localization
         , ["Restore"] = L("Restore", "Відновити розмір", "Восстановить размер")
         , ["Maximize"] = L("Maximize", "Розгорнути", "Развернуть")
         , ["Close"] = L("Close", "Закрити", "Закрыть")
+        , ["Language"] = L("Language", "Мова", "Язык")
     };
 
     private static Dictionary<string, string> L(string en, string ua, string ru) => new() { ["EN"] = en, ["UA"] = ua, ["RU"] = ru };

@@ -83,7 +83,10 @@ public partial class MainWindow
     {
         Text = text,
         Foreground = (Brush)new BrushConverter().ConvertFromString(color)!,
-        FontFamily = new FontFamily("Consolas")
+        FontFamily = new FontFamily("Consolas"),
+        // The list does not scroll sideways: a long row shows that it is cut, and the tooltip has all of it.
+        TextTrimming = TextTrimming.CharacterEllipsis,
+        ToolTip = text
     };
 
     // Resolve the connected pen and grey out the binding fields it cannot use
@@ -143,7 +146,7 @@ public partial class MainWindow
     private void UpdateSyncStatus()
     {
         SyncStatusItem.Header = _otdIndex.Updated is { } updated
-            ? $"{Localization.T("Updated")}: {updated.LocalDateTime:yyyy-MM-dd}  ·  {_otdIndex.Profiles.Count} {Localization.T("Devices")}"
+            ? $"{Localization.T("Updated")}: {updated.LocalDateTime:yyyy-MM-dd}  ·  {string.Format(Localization.T("Devices"), _otdIndex.Profiles.Count)}"
             : Localization.T("NotSynced");
     }
 }

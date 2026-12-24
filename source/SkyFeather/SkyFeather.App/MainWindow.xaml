@@ -284,7 +284,16 @@
         <Grid.ColumnDefinitions><ColumnDefinition Width="5*"/><ColumnDefinition Width="7*"/></Grid.ColumnDefinitions>
         <GroupBox x:Name="StatusGroup" Header="Status" Background="#141414" Padding="12">
           <StackPanel VerticalAlignment="Center">
-            <TextBlock x:Name="DeviceStatus" Text="Searching for pen…" Foreground="#3B78FF" TextTrimming="CharacterEllipsis"/>
+            <!-- A long text is cut at the end of the line; the tooltip has all of it. An empty line shows none. -->
+            <TextBlock x:Name="DeviceStatus" Text="Searching for pen…" Foreground="#3B78FF" TextTrimming="CharacterEllipsis"
+                       ToolTipService.IsEnabled="{Binding Text.Length, RelativeSource={RelativeSource Self}}">
+              <TextBlock.ToolTip>
+                <ToolTip DataContext="{Binding PlacementTarget, RelativeSource={RelativeSource Self}}">
+                  <TextBlock Text="{Binding Text}" TextWrapping="Wrap" MaxWidth="480"
+                             Foreground="{DynamicResource {x:Static SystemColors.InfoTextBrushKey}}"/>
+                </ToolTip>
+              </TextBlock.ToolTip>
+            </TextBlock>
             <TextBlock x:Name="LiveStatus" Text="X —  Y —  Pressure —" Foreground="#2C6F94" Margin="0,4,0,0"/>
           </StackPanel>
         </GroupBox>

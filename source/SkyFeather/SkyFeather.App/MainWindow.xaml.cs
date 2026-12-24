@@ -55,6 +55,11 @@ public partial class MainWindow : Window
             catch (Exception ex) { Log.Write("AUTOSTART", "Failed to update the entry at start", ex); }
             _config.AutoStartEnabled = AutoStartManager.IsEnabled();
         }
+        // Asked before the save below: a save that succeeds keeps the old file and forgets
+        // the name, and the person would not be told where their settings went.
+        var settingsNotice = Config.KeepAs is not { } kept ? null
+            : Config.ReadError is { } readError ? string.Format(Localization.T("SettingsUnread"), kept, readError.Message)
+            : string.Format(Localization.T(_config.IsRingReplaced ? "SettingsRing" : "SettingsBad"), kept);
         // A start that decided nothing must not write: the file may hold more than this
         // version understands, or may not have been readable.
         if (_config.IsFreshInstall || _config.IsMigrated)
@@ -69,6 +74,9 @@ public partial class MainWindow : Window
             }
         }
         PressurePreset.Value = _config.PressurePreset;
+        // A stored 0 raises no ValueChanged, the slider already stands there: without this
+        // the markup's "3" stays and the graph is empty.
+        ShowPressurePreset((int)PressurePreset.Value);
         PressureModeToggle.IsChecked = false;
         UpdatePressureModeUi();
         AutoStartToggle.IsChecked = _config.AutoStartEnabled;
@@ -90,8 +98,8 @@ public partial class MainWindow : Window
         _radialMenu.BuildFailed += error => Dispatcher.BeginInvoke(() => DeviceStatus.Text = Localization.T("MenuFailed") + error.Message);
         _rawButtons.Start();
         // Queued behind the status that Start has just queued, so that this one stays.
-        if (Config.ReadError is { } readError)
-            Dispatcher.BeginInvoke(() => DeviceStatus.Text = Localization.T("SettingsUnread") + readError.Message);
+        if (settingsNotice is not null)
+            Dispatcher.BeginInvoke(() => DeviceStatus.Text = settingsNotice);
 
         _trayIcon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!)
             ?? System.Drawing.SystemIcons.Application;
@@ -242,9 +250,14 @@ public partial class MainWindow : Window
     }
     private void PressurePreset_OnValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (PressureValue != null) PressureValue.Text = ((int)e.NewValue).ToString();
-        DrawPressureCurve((int)e.NewValue);
+        ShowPressurePreset((int)e.NewValue);
         MarkDirty();
+    }
+
+    private void ShowPressurePreset(int preset)
+    {
+        if (PressureValue != null) PressureValue.Text = preset.ToString();
+        DrawPressureCurve(preset);
     }
 
     // The Save button is only active once a saveable setting has changed since
@@ -318,8 +331,9 @@ public partial class MainWindow : Window
         RefreshPenList(new PenProfileResolver(_otdIndex));
         UpdateSyncStatus();
         DrawPressureCurve((int)PressurePreset.Value);
-        // The last message was written in the old language, and this change was just saved.
-        DeviceStatus.Text = Localization.T("SettingsSaved") + Config.ConfigPath;
+        // The last message was written in the old language. Only the language was written
+        // here: "saved" is not said while another change still waits for the Save button.
+        DeviceStatus.Text = SaveButton.IsEnabled ? string.Empty : Localization.T("SettingsSaved") + Config.ConfigPath;
     }
 
     private void LanguageButton_OnClick(object sender, RoutedEventArgs e)
@@ -371,6 +385,7 @@ public partial class MainWindow : Window
         MinimizeWindowButton.ToolTip = Localization.T("Minimize");
         UpdateMaximizeButton();
         CloseWindowButton.ToolTip = Localization.T("Close");
+        LanguageButton.ToolTip = Localization.T("Language");
         // The first call comes from the constructor, before the tray menu is made.
         if (_traySettings is not null) _traySettings.Text = Localization.T("TraySettings");
         if (_trayExit is not null) _trayExit.Text = Localization.T("TrayExit");
