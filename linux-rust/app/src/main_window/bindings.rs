@@ -15,8 +15,8 @@ impl MainWindowLogic {
         let current = self.config().lower_button.clone();
         let this = Rc::downgrade(self);
         binding_editor_window::show(&self.window(), &t("LowerTarget"), "", &current.name, current.kind, &current.value, move |name, kind, value| {
-            let Some(logic) = this.upgrade() else { return };
-            logic.persist_bindings(|config| config.lower_button = ButtonBinding::new(&name, kind, &value));
+            let Some(logic) = this.upgrade() else { return Ok(()) };
+            logic.persist_bindings(|config| config.lower_button.edit(&name, kind, &value))
         });
     }
 
@@ -24,8 +24,8 @@ impl MainWindowLogic {
         let current = self.config().upper_button.clone();
         let this = Rc::downgrade(self);
         binding_editor_window::show(&self.window(), &t("UpperTarget"), "", &current.name, current.kind, &current.value, move |name, kind, value| {
-            let Some(logic) = this.upgrade() else { return };
-            logic.persist_bindings(|config| config.upper_button = ButtonBinding::new(&name, kind, &value));
+            let Some(logic) = this.upgrade() else { return Ok(()) };
+            logic.persist_bindings(|config| config.upper_button.edit(&name, kind, &value))
         });
     }
 
@@ -33,8 +33,8 @@ impl MainWindowLogic {
         let current = self.config().lower_button_hold.clone();
         let this = Rc::downgrade(self);
         binding_editor_window::show(&self.window(), &t("LowerHoldTarget"), &t("HoldHint"), &current.name, current.kind, &current.value, move |name, kind, value| {
-            let Some(logic) = this.upgrade() else { return };
-            logic.persist_bindings(|config| config.lower_button_hold = ButtonBinding::new(&name, kind, &value));
+            let Some(logic) = this.upgrade() else { return Ok(()) };
+            logic.persist_bindings(|config| config.lower_button_hold.edit(&name, kind, &value))
         });
     }
 
@@ -42,8 +42,8 @@ impl MainWindowLogic {
         let current = self.config().upper_button_hold.clone();
         let this = Rc::downgrade(self);
         binding_editor_window::show(&self.window(), &t("UpperHoldTarget"), &t("HoldHint"), &current.name, current.kind, &current.value, move |name, kind, value| {
-            let Some(logic) = this.upgrade() else { return };
-            logic.persist_bindings(|config| config.upper_button_hold = ButtonBinding::new(&name, kind, &value));
+            let Some(logic) = this.upgrade() else { return Ok(()) };
+            logic.persist_bindings(|config| config.upper_button_hold.edit(&name, kind, &value))
         });
     }
 
@@ -61,6 +61,12 @@ impl MainWindowLogic {
         let autostart_failed = toggled
             .then(|| crate::updater::launcher_program().and_then(|program| auto_start_manager::set_enabled(enabled, &program)))
             .and_then(Result::err);
+        // The entry is the truth and the configuration's field a copy: it follows the entry at
+        // once, or after a failed save the switch put back would not count as a change.
+        if toggled {
+            let in_entry = auto_start_manager::is_enabled();
+            self.config().auto_start_enabled = in_entry;
+        }
         if let Some(err) = &autostart_failed {
             log::write_err("AUTOSTART", "Failed to apply autostart on save", err);
             snapshot.auto_start_enabled = auto_start_manager::is_enabled();
@@ -86,13 +92,15 @@ impl MainWindowLogic {
         }
     }
 
-    fn persist_bindings(&self, change: impl FnOnce(&mut sky_feather_base::Config)) {
+    /// `Err` is the text for the person: the binding editor stays open with it.
+    fn persist_bindings(&self, change: impl FnOnce(&mut sky_feather_base::Config)) -> Result<(), String> {
         let mut snapshot = self.config().clone();
         change(&mut snapshot);
         if let Err(err) = snapshot.save() {
             log::write_err("CONFIG", "Settings save failed", &err);
-            self.set_device_status(format!("{}{err}", t("SettingsSaveFailed")));
-            return;
+            let failed = format!("{}{err}", t("SettingsSaveFailed"));
+            self.set_device_status(failed.clone());
+            return Err(failed);
         }
         *self.config() = snapshot.clone();
         self.refresh_binding_ui();
@@ -100,6 +108,7 @@ impl MainWindowLogic {
             radial_menu.refresh(snapshot);
         }
         self.set_device_status(t("BindingSaved"));
+        Ok(())
     }
 
     pub(super) fn refresh_binding_ui(&self) {
@@ -193,7 +202,6 @@ impl MainWindowLogic {
     fn edit_radial(self: &Rc<Self>, index: usize) {
         let current = self.config().radial[index].clone();
         let this = Rc::downgrade(self);
-        let position = current.position.clone();
         binding_editor_window::show(
             &self.window(),
             &format!("{} — {}", t("RadialMenu"), current.position),
@@ -202,12 +210,12 @@ impl MainWindowLogic {
             current.kind,
             &current.value,
             move |name, kind, value| {
-                let Some(logic) = this.upgrade() else { return };
+                let Some(logic) = this.upgrade() else { return Ok(()) };
                 logic.persist_bindings(|config| {
                     if let Some(slot) = config.radial.get_mut(index) {
-                        *slot = RadialBinding::new(&position, &name, kind, &value);
+                        slot.edit(&name, kind, &value);
                     }
-                });
+                })
             },
         );
     }
@@ -223,8 +231,8 @@ impl MainWindowLogic {
             current.kind,
             &current.value,
             move |name, kind, value| {
-                let Some(logic) = this.upgrade() else { return };
-                logic.persist_bindings(|config| config.radial_center = ButtonBinding::new(&name, kind, &value));
+                let Some(logic) = this.upgrade() else { return Ok(()) };
+                logic.persist_bindings(|config| config.radial_center.edit(&name, kind, &value))
             },
         );
     }

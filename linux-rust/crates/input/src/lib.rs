@@ -10,3 +10,4 @@ pub mod pressure_curve;
 pub mod raw_button_reader;
 pub mod resume_watch;
 pub mod screenshot_service;
+pub mod session_watch;

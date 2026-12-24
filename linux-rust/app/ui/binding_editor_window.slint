@@ -33,6 +33,13 @@ export component BindingEditorWindow inherits Window {
     in property <bool> capturing: false;
     /// Why the parameter cannot be saved as it is; empty when it can.
     in property <string> value-error-text;
+    /// Why the last Save failed, and what was entered then: after an edit it is not shown.
+    in property <string> save-error-text;
+    in property <string> save-error-entered;
+    out property <string> entered: root.binding-name-text + "\n" + root.binding-value-text + "\n" + root.action-type-index;
+    /// The line under the parameter.
+    property <string> problem-text: root.value-error-text != "" ? root.value-error-text
+        : root.save-error-entered == root.entered ? root.save-error-text : "";
 
     callback action-type-changed(int);
     callback value-edited();
@@ -171,12 +178,13 @@ export component BindingEditorWindow inherits Window {
                     }
                 }
 
-                if root.value-error-text != "": Text {
-                    text: root.value-error-text;
+                if root.problem-text != "": Text {
+                    text: root.problem-text;
                     font-family: Sf.mono;
                     font-size: 12px;
                     color: Sf.text;
                     wrap: word-wrap;
+                    overflow: elide;
                 }
             }
 

@@ -2,6 +2,7 @@
 // running copy serves the standard `org.freedesktop.Application` interface on the session
 // bus, and a second launch asks it to show its settings window instead of doing nothing.
 use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use sky_feather_base::log;
@@ -44,15 +45,31 @@ fn activation_token(platform_data: &HashMap<String, OwnedValue>) -> Option<Strin
         .map(str::to_owned)
 }
 
-/// Owns the bus name and serves `Activate` for as long as the returned connection lives.
+/// The connection that serves the name. It lives until the process ends: dropping it earlier could cut
+/// off the answer to the `quit` call that made the program close.
+static SERVING: Mutex<Option<Connection>> = Mutex::new(None);
+
+/// Owns the bus name and serves `Activate` until [`give_up_name`].
 /// Called once the window logic and its threads exist: "the name has an owner" is what the
 /// updater takes for "this copy is fully up". A second launch that finds the single-instance
 /// lock held before the name is owned waits for the name in [`activate_running`].
-pub fn serve() -> Result<Connection, zbus::Error> {
-    zbus::blocking::connection::Builder::session()
+pub fn serve() -> Result<(), zbus::Error> {
+    let connection = zbus::blocking::connection::Builder::session()
         .and_then(|builder| builder.name(BUS_NAME))
         .and_then(|builder| builder.serve_at(OBJECT_PATH, Application))
-        .and_then(|builder| builder.build())
+        .and_then(|builder| builder.build())?;
+    *SERVING.lock().unwrap_or_else(PoisonError::into_inner) = Some(connection);
+    Ok(())
+}
+
+/// The first step of closing: from here a second launch does not take this copy for a running one.
+/// Calling it again, or without `serve`, does nothing.
+pub fn give_up_name() {
+    // Cloned out, so that the lock is not held while the bus answers.
+    let connection = SERVING.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(Err(err)) = connection.map(|connection| connection.release_name(BUS_NAME)) {
+        log::write_err("APP", "The bus name could not be released", &err);
+    }
 }
 
 /// Whether `serve` failed because another copy of the program owns the name.
@@ -68,7 +85,11 @@ const NAME_WAIT: Duration = Duration::from_secs(20);
 /// activation token so the compositor lets that window come to the front. A copy that holds
 /// the lock but is still starting has no name yet: this waits for it (the bus's
 /// `NameOwnerChanged` signal, not polling) for up to [`NAME_WAIT`].
-pub fn activate_running() {
+///
+/// `taken_over` is set once this process has become the running copy itself: nothing is called then
+/// (it would be our own name). The gate is held through the call, so the caller, which sets it before
+/// it takes the name, cannot slip in between the look and the call.
+pub fn activate_running(taken_over: &Mutex<bool>) -> Result<(), String> {
     let mut platform_data: HashMap<&str, Value> = HashMap::new();
     if let Some(token) = std::env::var(ACTIVATION_TOKEN_VAR).ok().filter(|token| !token.is_empty()) {
         platform_data.insert(ACTIVATION_TOKEN_KEY, Value::from(token));
@@ -76,14 +97,19 @@ pub fn activate_running() {
     let called = Connection::session().map_err(|err| err.to_string()).and_then(|connection| {
         let owner = updater::watch_owner(&connection, true)?;
         updater::wait_owner(&connection, owner, true, Instant::now() + NAME_WAIT, "the running copy did not take the bus name")?;
+        let taken_over = taken_over.lock().unwrap_or_else(PoisonError::into_inner);
+        if *taken_over {
+            return Ok(());
+        }
         connection
             .call_method(Some(BUS_NAME), OBJECT_PATH, Some(INTERFACE), "Activate", &(platform_data,))
             .map(drop)
             .map_err(|err| err.to_string())
     });
-    if let Err(err) = called {
-        log::write_err("APP", "The running instance could not be asked to show its window", &err);
+    if let Err(err) = &called {
+        log::write_err("APP", "The running instance could not be asked to show its window", err);
     }
+    called
 }
 
 #[cfg(test)]

@@ -287,6 +287,16 @@ pub fn execute(kind: ActionKind, value: &str, at: Option<Point>) {
     }
 }
 
+/// Whether the action presses a mouse button, which acts wherever the pointer is put.
+pub fn presses_mouse_button(kind: ActionKind, value: &str) -> bool {
+    match kind {
+        ActionKind::RightClick => true,
+        // Not `parse_chord`: a bad chord is logged when it is sent, not by this question.
+        ActionKind::Keys => try_parse_chord(value).is_ok_and(|keys| keys.iter().any(|key| is_mouse_button(key.code()))),
+        ActionKind::None | ActionKind::ScreenClip | ActionKind::RadialMenu => false,
+    }
+}
+
 /// The file a program binding names, resolved; `None` when there is none.
 pub fn program_file(value: &str) -> Option<std::path::PathBuf> { program_file_in(value, &app_paths::home()) }
 
@@ -305,7 +315,7 @@ fn is_executable(path: &Path) -> bool {
 /// that reaps it when it exits, so no zombie is left behind.
 ///
 /// The program stands in the home folder, not in ours: its file dialogs begin there, and it
-/// does not keep the drive we were started from busy.
+/// does not keep the drive we were started from busy. Without a home folder it stands in `/`.
 pub(crate) fn spawn_detached(mut command: Command) -> std::io::Result<()> {
     stand_in_home(&mut command);
     let mut child = command.spawn()?;
@@ -316,7 +326,20 @@ pub(crate) fn spawn_detached(mut command: Command) -> std::io::Result<()> {
 }
 
 fn stand_in_home(command: &mut Command) {
-    command.current_dir(app_paths::home());
+    let home = app_paths::home();
+    let folder = folder_to_stand_in(&home);
+    if folder != home {
+        log::write("ACTION", &format!("The home folder \"{}\" cannot be entered: starting in /", home.display()));
+    }
+    command.current_dir(folder);
+}
+
+/// `home` when a program can be started in it, else `/`: a folder that cannot be entered
+/// would fail the whole start.
+fn folder_to_stand_in(home: &Path) -> &Path {
+    // Looking up `.` inside it succeeds only for a folder that may be entered. An empty
+    // path would turn into our own folder there.
+    if home.is_absolute() && home.join(".").metadata().is_ok() { home } else { Path::new("/") }
 }
 
 fn key_event(key: KeyCode, down: bool) -> InputEvent {
@@ -531,6 +554,27 @@ mod tests {
     fn a_started_program_stands_in_the_home_folder() {
         let mut command = Command::new("true");
         stand_in_home(&mut command);
-        assert_eq!(command.get_current_dir(), Some(app_paths::home().as_path()));
+        assert_eq!(command.get_current_dir(), Some(folder_to_stand_in(&app_paths::home())));
+    }
+
+    #[test]
+    fn a_home_that_cannot_be_stood_in_gives_the_root_and_an_existing_one_itself() {
+        let folder = test_folder("stand-in");
+        std::fs::write(folder.join("file"), "").unwrap();
+        assert_eq!(folder_to_stand_in(&folder), folder.as_path());
+        for home in [folder.join("missing"), folder.join("file"), std::path::PathBuf::new()] {
+            assert_eq!(folder_to_stand_in(&home), Path::new("/"), "{}", home.display());
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn mouse_chords_and_the_right_click_press_a_mouse_button() {
+        assert!(presses_mouse_button(ActionKind::RightClick, ""));
+        assert!(presses_mouse_button(ActionKind::Keys, "ALT+RMB"));
+        assert!(presses_mouse_button(ActionKind::Keys, "lmb"));
+        assert!(!presses_mouse_button(ActionKind::Keys, "CTRL+Z"));
+        assert!(!presses_mouse_button(ActionKind::ScreenClip, "RMB"));
+        assert!(!presses_mouse_button(ActionKind::None, "RMB"));
     }
 }

@@ -16,9 +16,12 @@ use sky_feather_base::pens::TabletId;
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::mpsc::{self, Sender};
-use zbus::blocking::Connection;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use zbus::blocking::{Connection, MessageIterator};
 use zbus::zvariant::{OwnedValue, Value};
+use zbus::MatchRule;
 
 const SOURCE: &str = "PRESSURE";
 const KWIN: &str = "org.kde.KWin";
@@ -228,7 +231,7 @@ fn read_curve(connection: &Connection, path: &str) -> Result<Curve, PressureErro
 
 /// The curve KWin applies to the pen now, read from the first device. With several
 /// devices the others are read too, and a disagreement is logged (nothing is written).
-pub fn read() -> Result<Curve, PressureError> {
+fn read() -> Result<Curve, PressureError> {
     let connection = Connection::session().map_err(bus("session bus"))?;
     let paths = find_devices(&connection)?;
     let curve = read_curve(&connection, &paths[0])?;
@@ -284,34 +287,57 @@ fn devices_changed(interface: &str, member: &str, name_owner_change: impl FnOnce
     }
 }
 
+/// The two signal subscriptions: KWin's device manager (`devices_changed` picks the members),
+/// and KWin's bus name changing owner.
+fn match_rules() -> zbus::Result<[MatchRule<'static>; 2]> {
+    let devices = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(KWIN)?
+        .path(ROOT)?
+        .interface(MANAGER)?
+        .build();
+    let owner = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(BUS)?
+        .path(BUS_PATH)?
+        .interface(BUS)?
+        .member("NameOwnerChanged")?
+        .arg(0, KWIN)?
+        .build();
+    Ok([devices, owner])
+}
+
 /// Calls `on_change` (on a background thread) whenever KWin adds or removes an input device,
 /// or KWin itself restarts, so the pen KWin knows about is picked up the moment KWin knows it.
-/// The match rules are installed before this returns; the thread then lives as long as the process.
+/// The signals are subscribed before this returns; the threads then live as long as the process.
 pub fn watch_devices(on_change: impl Fn() + Send + 'static) -> Result<(), PressureError> {
     let connection = Connection::session().map_err(bus("session bus"))?;
-    let rules = [
-        format!("type='signal',sender='{KWIN}',path='{ROOT}',interface='{MANAGER}',member='deviceAdded'"),
-        format!("type='signal',sender='{KWIN}',path='{ROOT}',interface='{MANAGER}',member='deviceRemoved'"),
-        format!("type='signal',sender='{BUS}',path='{BUS_PATH}',interface='{BUS}',member='NameOwnerChanged',arg0='{KWIN}'"),
-    ];
-    for rule in &rules {
-        connection.call_method(Some(BUS), BUS_PATH, Some(BUS), "AddMatch", &(rule.as_str(),)).map_err(bus("AddMatch"))?;
-    }
-    std::thread::Builder::new()
-        .name("kwin-devices".into())
-        .spawn(move || {
-            for message in zbus::blocking::MessageIterator::from(connection).flatten() {
-                let header = message.header();
-                let (Some(interface), Some(member)) = (header.interface(), header.member()) else { continue };
-                let owner_change = || message.body().deserialize::<(String, String, String)>().ok().map(|(name, _, new)| (name, new));
-                if devices_changed(interface.as_str(), member.as_str(), owner_change) {
-                    on_change();
+    // The iterators are made here, not in the threads: a signal sent before a thread runs is
+    // queued in its iterator, and without one it would be dropped.
+    let [devices, owner] = match_rules().map_err(bus("match rule"))?;
+    let device_signals = MessageIterator::for_match_rule(devices, &connection, Some(64)).map_err(bus("subscribe"))?;
+    let owner_signals = MessageIterator::for_match_rule(owner, &connection, Some(8)).map_err(bus("subscribe"))?;
+    let on_change = Arc::new(Mutex::new(on_change));
+    for (name, signals) in [("kwin-devices", device_signals), ("kwin-owner", owner_signals)] {
+        let on_change = Arc::clone(&on_change);
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                for message in signals.flatten() {
+                    let header = message.header();
+                    let (Some(interface), Some(member)) = (header.interface(), header.member()) else { continue };
+                    let owner_change =
+                        || message.body().deserialize::<(String, String, String)>().ok().map(|(name, _, new)| (name, new));
+                    if devices_changed(interface.as_str(), member.as_str(), owner_change) {
+                        let on_change = on_change.lock().unwrap_or_else(PoisonError::into_inner);
+                        on_change();
+                    }
                 }
-            }
-            sky_feather_base::log::write(SOURCE, "KWin device watcher ended");
-        })
-        .map(|_| ())
-        .map_err(bus("watcher thread"))
+                sky_feather_base::log::write(SOURCE, &format!("{name} watcher ended"));
+            })
+            .map_err(bus("watcher thread"))?;
+    }
+    Ok(())
 }
 
 /// What the Pressure controls show for the answer of KWin's `pressureCurve` read.
@@ -339,24 +365,74 @@ impl Controls {
     }
 }
 
-/// Writes curves one after another on its own thread, so a slider drag cannot reorder
-/// them and the UI thread never waits for the bus. Of a burst only the newest is written.
+/// Receives the answer of a queued read.
+type Answer = Box<dyn FnOnce(Result<Curve, PressureError>) + Send>;
+
+enum Command {
+    Write(Curve),
+    Read(Answer),
+}
+
+/// Of a run of consecutive writes only the newest is kept. A read is a fence: the writes
+/// before it stay before it and the writes behind it stay behind it.
+fn newest_of_each_run(commands: impl Iterator<Item = Command>) -> Vec<Command> {
+    let mut kept: Vec<Command> = Vec::new();
+    for command in commands {
+        match (kept.last_mut(), command) {
+            (Some(Command::Write(last)), Command::Write(newer)) => *last = newer,
+            (_, command) => kept.push(command),
+        }
+    }
+    kept
+}
+
+/// The writer thread's loop, until the queue closes. A panic of `write` or `read` is that
+/// command's error: it does not end the thread, and a read is answered all the same.
+fn serve(
+    pending: &Receiver<Command>,
+    mut write: impl FnMut(Curve) -> Result<(), PressureError>,
+    mut read: impl FnMut() -> Result<Curve, PressureError>,
+    on_error: impl Fn(&PressureError),
+) {
+    let panicked = |what: &str| PressureError::Bus(format!("the pressure curve {what} panicked"));
+    while let Ok(first) = pending.recv() {
+        for command in newest_of_each_run(std::iter::once(first).chain(pending.try_iter())) {
+            match command {
+                Command::Write(curve) => {
+                    let written = panic::catch_unwind(AssertUnwindSafe(|| write(curve)))
+                        .unwrap_or_else(|_| Err(panicked("write")));
+                    if let Err(err) = written {
+                        on_error(&err);
+                    }
+                }
+                Command::Read(done) => {
+                    let answer =
+                        panic::catch_unwind(AssertUnwindSafe(&mut read)).unwrap_or_else(|_| Err(panicked("read")));
+                    if panic::catch_unwind(AssertUnwindSafe(move || done(answer))).is_err() {
+                        sky_feather_base::log::write(SOURCE, "the receiver of a pressure curve read panicked");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Writes and reads curves one after another on its own thread, so a slider drag cannot reorder
+/// them, a read never answers with a curve older than a write queued before it, and the UI thread
+/// never waits for the bus. Of a burst of writes only the newest is written.
 /// A failed write is logged and handed to `on_error` (called on the writer thread).
 pub struct CurveWriter {
-    queue: Sender<Curve>,
+    queue: Sender<Command>,
 }
 
 impl CurveWriter {
     pub fn start(on_error: impl Fn(&PressureError) + Send + 'static) -> CurveWriter {
-        let (queue, pending) = mpsc::channel::<Curve>();
+        let (queue, pending) = mpsc::channel::<Command>();
         let spawned = std::thread::Builder::new().name("pressure-curve".into()).spawn(move || {
-            while let Ok(first) = pending.recv() {
-                let curve = pending.try_iter().last().unwrap_or(first);
-                if let Err(err) = write(&curve) {
-                    sky_feather_base::log::write_err(SOURCE, "Writing the pressure curve failed", &err);
-                    on_error(&err);
-                }
-            }
+            serve(&pending, |curve| write(&curve), read, |err| {
+                sky_feather_base::log::write_err(SOURCE, "Writing the pressure curve failed", err);
+                on_error(err);
+            });
         });
         if let Err(err) = spawned {
             sky_feather_base::log::write_err(SOURCE, "Writer thread did not start", &err);
@@ -366,7 +442,15 @@ impl CurveWriter {
 
     pub fn set(&self, curve: Curve) {
         // The only failure is a writer thread that never started, already logged.
-        let _ = self.queue.send(curve);
+        let _ = self.queue.send(Command::Write(curve));
+    }
+
+    /// Reads KWin's curve after every write queued so far. `done` is called exactly once, on
+    /// the writer thread; on the caller's if there is no writer thread, with an error.
+    pub fn read(&self, done: impl FnOnce(Result<Curve, PressureError>) + Send + 'static) {
+        if let Err(mpsc::SendError(Command::Read(done))) = self.queue.send(Command::Read(Box::new(done))) {
+            done(Err(PressureError::Bus("the pressure curve thread is not running".into())));
+        }
     }
 }
 
@@ -400,6 +484,85 @@ mod tests {
                 .fold(0.0, f64::max);
             assert!(worst < 0.002, "preset {preset} deviates by {worst}");
         }
+    }
+
+    /// What the writer thread does with `commands` queued before it looks, in order.
+    /// `R` asks for a read; the read answers with the preset written last.
+    fn served(commands: &[Option<i32>]) -> Vec<String> {
+        const R: Option<i32> = None;
+        let (queue, pending) = mpsc::channel();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        for &command in commands {
+            let calls = Arc::clone(&calls);
+            let command = match command {
+                R => Command::Read(Box::new(move |answer: Result<Curve, PressureError>| {
+                    calls.lock().unwrap().push(format!("answer {:?}", answer.map(|c| c.kind()).ok()));
+                })),
+                Some(preset) => Command::Write(Curve::of_preset(preset)),
+            };
+            queue.send(command).unwrap();
+        }
+        drop(queue);
+        let kwin = std::cell::Cell::new(Curve::LINEAR);
+        serve(
+            &pending,
+            |curve| {
+                kwin.set(curve);
+                calls.lock().unwrap().push(format!("write {:?}", curve.kind()));
+                Ok(())
+            },
+            || Ok(kwin.get()),
+            |_| {},
+        );
+        let calls = calls.lock().unwrap().clone();
+        calls
+    }
+
+    #[test]
+    fn a_read_sees_the_newest_write_queued_before_it() {
+        assert_eq!(served(&[Some(1), Some(2), None]), ["write Preset(2)", "answer Some(Preset(2))"]);
+    }
+
+    #[test]
+    fn a_write_queued_behind_a_read_is_not_pulled_in_front_of_it() {
+        assert_eq!(served(&[None, Some(1)]), ["answer Some(Linear)", "write Preset(1)"]);
+        assert_eq!(
+            served(&[Some(1), None, Some(2)]),
+            ["write Preset(1)", "answer Some(Preset(1))", "write Preset(2)"]
+        );
+    }
+
+    #[test]
+    fn a_panic_answers_the_read_with_an_error_and_the_thread_goes_on() {
+        let (queue, pending) = mpsc::channel();
+        let (answers, received) = mpsc::channel();
+        for _ in 0..2 {
+            let answers = answers.clone();
+            queue.send(Command::Read(Box::new(move |answer| answers.send(answer).unwrap()))).unwrap();
+        }
+        drop(queue);
+        let mut reads = 0;
+        serve(
+            &pending,
+            |_| Ok(()),
+            || {
+                reads += 1;
+                assert!(reads > 1, "the first read panics");
+                Ok(Curve::LINEAR)
+            },
+            |_| {},
+        );
+        assert!(matches!(received.try_recv(), Ok(Err(PressureError::Bus(_)))));
+        assert!(matches!(received.try_recv(), Ok(Ok(curve)) if curve == Curve::LINEAR));
+    }
+
+    #[test]
+    fn a_read_without_a_writer_thread_answers_with_an_error() {
+        let (queue, pending) = mpsc::channel();
+        drop(pending);
+        let (answers, received) = mpsc::channel();
+        CurveWriter { queue }.read(move |answer| answers.send(answer).unwrap());
+        assert!(matches!(received.try_recv(), Ok(Err(PressureError::Bus(_)))));
     }
 
     #[test]

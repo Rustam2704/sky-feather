@@ -16,6 +16,11 @@ use sky_feather_pens::pen_profile_resolver::PenProfileResolver;
 use super::{MainWindowLogic, confirm, post, run_worker};
 use crate::PenLine;
 
+/// The digitizers to read: none while the session is locked or not the active one.
+fn to_read<T>(usable: bool, bindings: Vec<T>) -> Vec<T> {
+    if usable { bindings } else { Vec::new() }
+}
+
 impl MainWindowLogic {
     pub(super) fn rescan_pens_on_click(&self) {
         self.rescan_all();
@@ -46,7 +51,10 @@ impl MainWindowLogic {
     // With 2+ digitizers the mapper ignores missing and unbound outputs and an arbiter
     // decides which digitizer owns the pen; the arbiter is replaced only when the
     // topology changes, so an unrelated rescan keeps the current owner.
-    fn configure_active_pens(&self, bindings: Vec<PenInputBinding>) {
+    // This is the one place that starts readers, so a resume, a hot-plug or a settings reload in a
+    // locked session starts none.
+    pub(super) fn configure_active_pens(&self, bindings: Vec<PenInputBinding>) {
+        let bindings = to_read(self.session_usable.get(), bindings);
         let topology = multipen::topology(&bindings);
         pen_screen_mapper::set_policy(multipen::policy(topology));
         pen_screen_mapper::set_active_pens(bindings.iter().map(|binding| binding.id).collect());
@@ -204,5 +212,16 @@ fn pen_line(text: String, color: &str) -> PenLine {
     PenLine {
         text: text.into(),
         color: Color::from_rgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_read_while_the_session_is_not_usable() {
+        assert!(to_read(false, vec![1, 2]).is_empty());
+        assert_eq!(to_read(true, vec![1, 2]), vec![1, 2]);
     }
 }

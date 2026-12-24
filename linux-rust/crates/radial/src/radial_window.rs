@@ -236,6 +236,29 @@ fn touch_down_decision(closing: bool, shown: bool, armed: bool, on_disc: Option<
     }
 }
 
+/// How far the opening of a menu has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    /// The pen touched the screen since the menu was asked for: it drew in the program below.
+    Cancel,
+    /// Not on the screen yet: KWin gives a touch here to the program below, so nothing counts.
+    Wait,
+    /// The first picture is on the screen: hover and touches count from here on.
+    Arm,
+}
+
+/// `on_screen`: the compositor has shown the first picture (its frame callback), which the
+/// configure has not. `contacts_now`, `contacts_at_show`: `PenContact::changes`.
+fn opening_decision(on_screen: bool, contacts_now: u64, contacts_at_show: u64) -> Opening {
+    if contacts_now != contacts_at_show {
+        Opening::Cancel
+    } else if on_screen {
+        Opening::Arm
+    } else {
+        Opening::Wait
+    }
+}
+
 /// What the lift of a tap does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lift {
@@ -432,6 +455,8 @@ impl RadialWindow {
         self.shown_on = Some((output.clone(), (left, top)));
         self.scale = *output_scale;
         self.configured = false;
+        self.armed = false;
+        self.touch_on_menu = false;
 
         let surface = self.compositor.create_surface(&self.qh);
         let layer = self.layer_shell.create_layer_surface(
@@ -680,16 +705,45 @@ impl RadialWindow {
         self.dirty = true;
     }
 
+    // ------------------------------------------------------------- opening
+
+    /// The check of the opening, made at the first configure and again at the first picture:
+    /// the menu is not on the screen until the latter (WPF's `Show()` is synchronous, so the
+    /// original has no such gap). A pen that touched meanwhile, lifted or not, drew in the
+    /// program below; its commands may still be behind this event, so the host's record is
+    /// asked. `false`: the opening was cancelled.
+    fn pass_opening(&mut self, on_screen: bool) -> bool {
+        match opening_decision(on_screen, self.contact.changes(), self.contacts_at_show) {
+            Opening::Cancel => {
+                self.cancel_opening();
+                return false;
+            }
+            Opening::Wait => {}
+            Opening::Arm => self.armed = true,
+        }
+        true
+    }
+
+    fn cancel_opening(&mut self) {
+        log::write("RADIAL", "menu not shown: the pen touched the screen before it appeared");
+        self.hide_menu();
+    }
+
     // --------------------------------------------------------------- actions
+
+    /// Returns once the compositor has handled what was sent to it, a menu taken off the
+    /// screen included: a mouse button pressed at the same place would still go to the menu
+    /// instead of the program below it.
+    pub fn wait_for_compositor(&self) {
+        if let Err(err) = self.conn.roundtrip() {
+            log::write_err("RADIAL", "the compositor did not confirm that the menu is gone", &err);
+        }
+    }
 
     /// Fires the action bound to a region (centre or sector), if any, of the menu that was just
     /// hidden. `pen`: where the pen tapped it; `None` for a click of the mouse.
     fn execute_region(&self, region: i32, pen: Option<Point>) {
-        // The compositor has to have taken the menu off the screen first: a mouse button pressed
-        // at the same place would still go to the menu instead of the program below it.
-        if let Err(err) = self.conn.roundtrip() {
-            log::write_err("RADIAL", "the compositor did not confirm that the menu is gone", &err);
-        }
+        self.wait_for_compositor();
         if region == CENTER_REGION {
             action_executor::execute(self.config.radial_center.kind, &self.config.radial_center.value, pen);
         } else if region >= 0 && (region as usize) < self.config.radial.len() {
@@ -712,10 +766,7 @@ impl RadialWindow {
         let on_disc = at.map(|point| self.region_under(point) >= 0);
         match touch_down_decision(self.closing, self.layer.is_some(), self.armed, on_disc) {
             TouchDown::Ignore => {}
-            TouchDown::Cancel => {
-                log::write("RADIAL", "menu not shown: the pen touched the screen before it appeared");
-                self.hide_menu();
-            }
+            TouchDown::Cancel => self.cancel_opening(),
             TouchDown::Mark => self.touch_on_menu = true,
             TouchDown::Close => self.hide_menu(),
         }
@@ -904,9 +955,16 @@ impl CompositorHandler for RadialWindow {
         &mut self, _conn: &Connection, _qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        if self.owns_surface(surface) && self.configured {
-            self.on_frame();
+        // A callback asked by a surface that was hidden or replaced is not this menu's.
+        if !self.owns_surface(surface) || !self.configured {
+            return;
         }
+        // The first callback says that the first picture is on the screen. The menu is armed
+        // before `on_frame` reads the hover, so the pen's highlight appears on this frame.
+        if !self.armed && !self.pass_opening(true) {
+            return;
+        }
+        self.on_frame();
     }
 
     fn surface_enter(
@@ -953,23 +1011,18 @@ impl LayerShellHandler for RadialWindow {
         if self.layer.as_ref() != Some(layer) {
             return;
         }
-        // First `configure` -> first frame, which starts the frame-callback chain.
+        // First `configure` -> first frame, which starts the frame-callback chain; the first
+        // callback of it arms the menu (see `frame`).
         if !self.configured {
             self.configured = true;
-            // The menu is not on the screen until now (WPF's `Show()` is synchronous, so
-            // the original has no such gap). A pen that touched meanwhile, lifted or not,
-            // drew in the program below; its commands may still be behind this event, so
-            // the host's record is asked, and the menu does not appear.
-            if self.contact.changes() != self.contacts_at_show {
-                log::write("RADIAL", "menu not shown: the pen touched the screen before it appeared");
-                self.hide_menu();
+            // A pen that has touched by now cancels before anything is drawn.
+            if !self.pass_opening(false) {
                 return;
             }
-            // Hover and touches count only from here on.
-            self.armed = true;
             self.dirty = false;
             self.present(true, true);
         } else {
+            // The callback asked for by the first commit stays pending across this one.
             self.present(true, false);
         }
     }
@@ -1063,6 +1116,21 @@ mod tests {
     fn a_touch_before_the_menu_is_on_screen_cancels_it() {
         for on_disc in [None, Some(true), Some(false)] {
             assert_eq!(touch_down_decision(false, true, false, on_disc), TouchDown::Cancel);
+        }
+    }
+
+    #[test]
+    fn the_menu_is_armed_by_its_first_picture_not_by_the_configure() {
+        assert_eq!(opening_decision(false, 4, 4), Opening::Wait);
+        assert_eq!(opening_decision(true, 4, 4), Opening::Arm);
+    }
+
+    #[test]
+    fn a_touch_while_the_menu_was_opening_cancels_it_at_either_step() {
+        for on_screen in [false, true] {
+            // Still touching, and touched and lifted again.
+            assert_eq!(opening_decision(on_screen, 5, 4), Opening::Cancel);
+            assert_eq!(opening_decision(on_screen, 6, 4), Opening::Cancel);
         }
     }
 

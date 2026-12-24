@@ -1,11 +1,15 @@
 //! Translation of `Config.cs`. The JSON keeps the original's shape (PascalCase
 //! keys, enums as strings, unknown fields ignored, every field defaulted), so
-//! the compatibility contract in `docs/updates.md` holds here too.
+//! the compatibility contract in `docs/updates.md` holds here too. What this build does not
+//! know (a newer build's fields and action names) is kept and written back.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::health::{self, Problem};
 
@@ -36,6 +40,17 @@ pub struct Config {
     pub hold_delay_ms: u32,
     pub radial_center: ButtonBinding,
     pub radial: Vec<RadialBinding>,
+    /// Fields of a newer build, written back as they were read.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+/// The settings file of this start could not be read, so what is there must be moved aside
+/// before the first save. It belongs to the file, not to a `Config`: those are cloned.
+static UNREAD: Mutex<bool> = Mutex::new(false);
+
+fn unread_state() -> MutexGuard<'static, bool> {
+    UNREAD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Default for Config {
@@ -56,6 +71,7 @@ impl Default for Config {
             hold_delay_ms: 250,
             radial_center: ButtonBinding::new("Right Click", ActionKind::RightClick, ""),
             radial: default_radial(),
+            unknown: BTreeMap::new(),
         }
     }
 }
@@ -64,25 +80,44 @@ impl Config {
     pub fn config_path() -> PathBuf { crate::app_paths::settings() }
 
     /// Loads the settings. No file: a fresh install (`is_fresh_install`). A file that cannot be
-    /// read or parsed is never lost: it is renamed to `<name>.bad-<YYYYMMDD-HHMMSS>` next to
-    /// it, defaults are used, `recovered_from` holds the backup path and `Problem::Config` is
-    /// reported (it is not a fresh install).
+    /// read is left where it is: defaults are used, `Problem::ConfigUnread` is reported and the
+    /// first save moves it to `<name>.unread-<YYYYMMDD-HHMMSS>`. A file that was read and does
+    /// not parse is renamed to `<name>.bad-<YYYYMMDD-HHMMSS>`, defaults are used,
+    /// `recovered_from` holds the backup path and `Problem::Config` is reported. Neither of the
+    /// two is a fresh install.
     pub fn load() -> Config {
-        let config = Self::load_from(&Self::config_path());
+        let (config, unread) = Self::load_from(&Self::config_path(), &mut unread_state());
         match &config.recovered_from {
             Some(backup) => health::report(Problem::Config, backup.display().to_string()),
             None => health::clear(Problem::Config),
         }
+        match unread {
+            Some(error) => health::report(Problem::ConfigUnread, error),
+            None => health::clear(Problem::ConfigUnread),
+        }
         config
     }
 
-    fn load_from(path: &Path) -> Config {
-        if !path.exists() {
-            return Config { is_fresh_install: true, ..Config::default() };
+    /// The settings at `path`, and why it could not be read if it could not; `unread` is set to match.
+    fn load_from(path: &Path, unread: &mut bool) -> (Config, Option<String>) {
+        *unread = false;
+        match fs::read(path) {
+            Ok(bytes) => (Self::parse(path, &bytes), None),
+            // Not `exists()`: it says "no" for a folder without permission too.
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                (Config { is_fresh_install: true, ..Config::default() }, None)
+            }
+            Err(error) => {
+                crate::log::write_err("CONFIG", "Settings could not be read; defaults loaded", &error);
+                *unread = true;
+                (Config::default(), Some(error.to_string()))
+            }
         }
-        match fs::read_to_string(path).map_err(|e| e.to_string())
-            .and_then(|text| serde_json::from_str::<Config>(&text).map_err(|e| e.to_string()))
-        {
+    }
+
+    /// The settings in `bytes`, read from `path`; bytes that do not parse are set aside.
+    fn parse(path: &Path, bytes: &[u8]) -> Config {
+        match serde_json::from_slice::<Config>(bytes) {
             Ok(mut loaded) => {
                 let defaults = default_radial();
                 if loaded.radial.len() != defaults.len() {
@@ -112,14 +147,27 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = Self::config_path();
+        let kept = self.write_to(&Self::config_path(), &mut unread_state())?;
+        if let Some(kept) = kept {
+            health::clear(Problem::ConfigUnread);
+            health::report(Problem::Config, kept.display().to_string());
+        }
+        health::clear(Problem::ConfigSave);
+        Ok(())
+    }
+
+    /// Returns where an unread file was moved to. The new one is complete under its temporary name
+    /// before that, so a full disk leaves what was there in its place.
+    fn write_to(&self, path: &Path, unread: &mut bool) -> std::io::Result<Option<PathBuf>> {
         if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
         let temporary = path.with_extension("json.tmp");
         let mut file = fs::File::create(&temporary)?;
         file.write_all(serde_json::to_string_pretty(self).map_err(std::io::Error::other)?.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, &path)
+        let kept = keep_unread(path, unread)?;
+        fs::rename(&temporary, path)?;
+        Ok(kept)
     }
 
     /// Maps a pressure preset (0 = fast, 3 = linear, 6 = soft) to the gamma
@@ -130,10 +178,30 @@ impl Config {
     }
 }
 
+/// Before the first write over a file that could not be read: moves it aside and returns
+/// where to. A move that fails fails the save, so the file is never written over.
+fn keep_unread(path: &Path, unread: &mut bool) -> std::io::Result<Option<PathBuf>> {
+    if !*unread {
+        return Ok(None);
+    }
+    let kept = dated_path(path, "unread", chrono::Local::now());
+    let kept = match fs::rename(path, &kept) {
+        Ok(()) => Some(kept),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    *unread = false;
+    Ok(kept)
+}
+
 /// `<name>.bad-<YYYYMMDD-HHMMSS>` next to the settings file.
 fn backup_path(path: &Path, now: chrono::DateTime<chrono::Local>) -> PathBuf {
+    dated_path(path, "bad", now)
+}
+
+fn dated_path(path: &Path, mark: &str, now: chrono::DateTime<chrono::Local>) -> PathBuf {
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    name.push(format!(".bad-{}", now.format("%Y%m%d-%H%M%S")));
+    name.push(format!(".{mark}-{}", now.format("%Y%m%d-%H%M%S")));
     path.with_file_name(name)
 }
 
@@ -151,7 +219,7 @@ fn default_radial() -> Vec<RadialBinding> {
 }
 
 /// An action name this build does not know (written by a newer build) reads as `None`, so one
-/// new action does not make the whole file unreadable.
+/// new action does not make the whole file unreadable. A binding keeps the name it did not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(from = "String")]
 pub enum ActionKind {
@@ -175,34 +243,145 @@ impl From<String> for ActionKind {
     }
 }
 
+impl ActionKind {
+    /// The name in the file.
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Keys => "Keys",
+            Self::ScreenClip => "ScreenClip",
+            Self::RadialMenu => "RadialMenu",
+            Self::RightClick => "RightClick",
+        }
+    }
+}
+
+/// What a binding holds of a newer build: an action name this one does not know, and fields.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Kept {
+    kind: Option<String>,
+    fields: BTreeMap<String, Value>,
+}
+
+impl Kept {
+    fn read(kind: String, fields: BTreeMap<String, Value>) -> (ActionKind, Self) {
+        let known = ActionKind::from(kind.clone());
+        let unknown = (!kind.is_empty() && kind != known.name()).then_some(kind);
+        (known, Self { kind: unknown, fields })
+    }
+
+    /// The action name to write for a binding that acts as `kind`.
+    fn kind_name(&self, kind: ActionKind) -> String {
+        match &self.kind {
+            Some(unknown) if kind == ActionKind::None => unknown.clone(),
+            _ => kind.name().into(),
+        }
+    }
+}
+
 // A missing field of a binding reads as empty / no action: its own meaningful default.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
+#[serde(from = "ButtonShape", into = "ButtonShape")]
 pub struct ButtonBinding {
     pub name: String,
     pub kind: ActionKind,
     pub value: String,
+    kept: Kept,
 }
 
 impl ButtonBinding {
     pub fn new(name: &str, kind: ActionKind, value: &str) -> Self {
-        Self { name: name.into(), kind, value: value.into() }
+        Self { name: name.into(), kind, value: value.into(), kept: Kept::default() }
+    }
+
+    /// What the person saved in the editor. Nothing changed: the unknown action stays.
+    pub fn edit(&mut self, name: &str, kind: ActionKind, value: &str) {
+        if self.name == name && self.kind == kind && self.value == value {
+            return;
+        }
+        self.name = name.into();
+        self.kind = kind;
+        self.value = value.into();
+        self.kept.kind = None;
+    }
+}
+
+/// `ButtonBinding` as it is in the file.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct ButtonShape {
+    name: String,
+    kind: String,
+    value: String,
+    #[serde(flatten)]
+    fields: BTreeMap<String, Value>,
+}
+
+impl From<ButtonShape> for ButtonBinding {
+    fn from(shape: ButtonShape) -> Self {
+        let (kind, kept) = Kept::read(shape.kind, shape.fields);
+        Self { name: shape.name, kind, value: shape.value, kept }
+    }
+}
+
+impl From<ButtonBinding> for ButtonShape {
+    fn from(binding: ButtonBinding) -> Self {
+        let kind = binding.kept.kind_name(binding.kind);
+        Self { name: binding.name, kind, value: binding.value, fields: binding.kept.fields }
     }
 }
 
 // A missing position is filled from the default ring at load; the rest as for `ButtonBinding`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
+#[serde(from = "RadialShape", into = "RadialShape")]
 pub struct RadialBinding {
     pub position: String,
     pub name: String,
     pub kind: ActionKind,
     pub value: String,
+    kept: Kept,
 }
 
 impl RadialBinding {
     pub fn new(position: &str, name: &str, kind: ActionKind, value: &str) -> Self {
-        Self { position: position.into(), name: name.into(), kind, value: value.into() }
+        Self { position: position.into(), name: name.into(), kind, value: value.into(), kept: Kept::default() }
+    }
+
+    /// As `ButtonBinding::edit`; the position stays.
+    pub fn edit(&mut self, name: &str, kind: ActionKind, value: &str) {
+        if self.name == name && self.kind == kind && self.value == value {
+            return;
+        }
+        self.name = name.into();
+        self.kind = kind;
+        self.value = value.into();
+        self.kept.kind = None;
+    }
+}
+
+/// `RadialBinding` as it is in the file.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct RadialShape {
+    position: String,
+    name: String,
+    kind: String,
+    value: String,
+    #[serde(flatten)]
+    fields: BTreeMap<String, Value>,
+}
+
+impl From<RadialShape> for RadialBinding {
+    fn from(shape: RadialShape) -> Self {
+        let (kind, kept) = Kept::read(shape.kind, shape.fields);
+        Self { position: shape.position, name: shape.name, kind, value: shape.value, kept }
+    }
+}
+
+impl From<RadialBinding> for RadialShape {
+    fn from(binding: RadialBinding) -> Self {
+        let kind = binding.kept.kind_name(binding.kind);
+        Self { position: binding.position, name: binding.name, kind, value: binding.value, fields: binding.kept.fields }
     }
 }
 
@@ -246,8 +425,8 @@ mod tests {
     #[test]
     fn no_file_is_a_fresh_install() {
         let dir = dir("fresh");
-        let config = Config::load_from(&dir.join("settings.json"));
-        assert!(config.is_fresh_install);
+        let (config, unread) = Config::load_from(&dir.join("settings.json"), &mut false);
+        assert!(config.is_fresh_install && unread.is_none());
         assert!(config.recovered_from.is_none());
         let _ = fs::remove_dir_all(dir);
     }
@@ -257,7 +436,7 @@ mod tests {
         let dir = dir("bad");
         let path = dir.join("settings.json");
         fs::write(&path, "{ not json").unwrap();
-        let config = Config::load_from(&path);
+        let (config, _) = Config::load_from(&path, &mut false);
         assert!(!config.is_fresh_install);
         let backup = config.recovered_from.expect("recovery reported");
         assert!(backup.file_name().unwrap().to_string_lossy().starts_with("settings.json.bad-"));
@@ -287,11 +466,12 @@ mod tests {
                 "UpperButton":{"Name":"Y","Kind":"FutureAction","Value":"V"}}"#,
         )
         .unwrap();
-        let config = Config::load_from(&path);
+        let (config, _) = Config::load_from(&path, &mut false);
         assert!(config.recovered_from.is_none() && !config.is_fresh_install);
         assert_eq!(config.language, "DE");
         assert_eq!(config.lower_button, ButtonBinding::new("X", ActionKind::Keys, ""));
-        assert_eq!(config.upper_button, ButtonBinding::new("Y", ActionKind::None, "V"));
+        let upper = &config.upper_button;
+        assert_eq!((upper.name.as_str(), upper.kind, upper.value.as_str()), ("Y", ActionKind::None, "V"));
         assert!(path.exists());
         let _ = fs::remove_dir_all(dir);
     }
@@ -302,11 +482,100 @@ mod tests {
         let path = dir.join("settings.json");
         let entries = [r#"{"Name":"n","Kind":"Keys","Value":"A"}"#; 8].join(",");
         fs::write(&path, format!(r#"{{"Radial":[{entries}]}}"#)).unwrap();
-        let config = Config::load_from(&path);
+        let (config, _) = Config::load_from(&path, &mut false);
         let positions: Vec<_> = config.radial.iter().map(|r| r.position.clone()).collect();
         let expected: Vec<_> = default_radial().into_iter().map(|r| r.position).collect();
         assert_eq!(positions, expected);
         assert_eq!(config.radial[0].value, "A");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_kept_by_the_first_save_only() {
+        let dir = dir("unread");
+        let path = dir.join("settings.json");
+        // A directory at the path cannot be read by anyone, root included.
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("inside"), "old").unwrap();
+        let mut unread = false;
+        let (config, error) = Config::load_from(&path, &mut unread);
+        assert!(unread && error.is_some());
+        assert!(!config.is_fresh_install && config.recovered_from.is_none());
+        assert!(path.is_dir(), "not set aside at load");
+
+        let kept = config.write_to(&path, &mut unread).unwrap().expect("moved aside");
+        assert!(kept.file_name().unwrap().to_string_lossy().starts_with("settings.json.unread-"));
+        assert_eq!(fs::read_to_string(kept.join("inside")).unwrap(), "old");
+        assert!(path.is_file());
+
+        assert_eq!(config.write_to(&path, &mut unread).unwrap(), None);
+        assert!(path.is_file());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_that_cannot_write_leaves_the_unread_file_in_its_place() {
+        let dir = dir("full");
+        let path = dir.join("settings.json");
+        fs::write(&path, "old").unwrap();
+        // The temporary file cannot be created, as on a full disk.
+        fs::create_dir(dir.join("settings.json.tmp")).unwrap();
+        let mut unread = true;
+        assert!(Config::default().write_to(&path, &mut unread).is_err());
+        assert!(unread);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_move_that_fails_fails_the_save() {
+        let dir = dir("stuck");
+        fs::write(dir.join("file"), "").unwrap();
+        let mut unread = true;
+        assert!(keep_unread(&dir.join("file").join("settings.json"), &mut unread).is_err());
+        assert!(unread);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn newer_file() -> Value {
+        let mut file = serde_json::to_value(Config::default()).unwrap();
+        file["FutureSetting"] = serde_json::json!({ "Deep": [1, 2] });
+        file["LowerButton"]["FutureField"] = serde_json::json!(true);
+        file["LowerButton"]["Kind"] = serde_json::json!("FutureAction");
+        file["Radial"][2]["FutureField"] = serde_json::json!("x");
+        file["Radial"][2]["Kind"] = serde_json::json!("FutureAction");
+        file
+    }
+
+    #[test]
+    fn what_a_newer_build_wrote_survives_load_and_save() {
+        let dir = dir("newer");
+        let path = dir.join("settings.json");
+        fs::write(&path, newer_file().to_string()).unwrap();
+        let (config, _) = Config::load_from(&path, &mut false);
+        assert!(config.recovered_from.is_none());
+        assert_eq!(config.lower_button.kind, ActionKind::None);
+        assert_eq!(config.radial[2].kind, ActionKind::None);
+        config.write_to(&path, &mut false).unwrap();
+        let written: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written, newer_file());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_edit_without_a_change_keeps_the_unknown_action_and_a_change_drops_it() {
+        let mut config: Config = serde_json::from_value(newer_file()).unwrap();
+        let (button, sector) = (config.lower_button.clone(), config.radial[2].clone());
+        config.lower_button.edit(&button.name, button.kind, &button.value);
+        config.radial[2].edit(&sector.name, sector.kind, &sector.value);
+        assert_eq!(serde_json::to_value(&config).unwrap(), newer_file());
+
+        config.lower_button.edit("Other", ActionKind::None, "");
+        config.radial[2].edit("Other", ActionKind::None, "");
+        let written = serde_json::to_value(&config).unwrap();
+        assert_eq!(written["LowerButton"]["Kind"], "None");
+        assert_eq!(written["Radial"][2]["Kind"], "None");
+        assert_eq!(written["LowerButton"]["FutureField"], true);
+        assert_eq!(written["Radial"][2]["FutureField"], "x");
     }
 }

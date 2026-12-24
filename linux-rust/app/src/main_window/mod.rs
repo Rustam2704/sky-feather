@@ -39,6 +39,7 @@ use sky_feather_input::device_monitor::DeviceMonitor;
 use sky_feather_input::kwin_tablet_binding;
 use sky_feather_input::pressure_curve::{self, Controls, Curve, CurveWriter, PressureError};
 use sky_feather_input::raw_button_reader::{Handlers, PenData, RawButtonReader};
+use sky_feather_input::session_watch;
 use sky_feather_pens::otd_profile_index::OtdProfileIndex;
 use sky_feather_radial::radial_menu_host::RadialMenuHost;
 
@@ -108,7 +109,8 @@ fn confirm(title: &str, body: &str, on_answer: impl FnOnce(bool) + 'static) {
         return;
     }
     let answer: Answer = Rc::new(RefCell::new(Some(Box::new(on_answer))));
-    let dialog = match ConfirmDialog::new() {
+    let texts = [title.into(), body.into(), t("Yes").into(), t("No").into()];
+    let dialog = match build_confirm(texts, &answer) {
         Ok(dialog) => dialog,
         Err(err) => {
             log::write_err("UI", "Confirm dialog creation failed", &err);
@@ -117,27 +119,6 @@ fn confirm(title: &str, body: &str, on_answer: impl FnOnce(bool) + 'static) {
             return;
         }
     };
-    dialog.set_window_title(title.into());
-    dialog.set_body_text(body.into());
-    dialog.set_yes_text(t("Yes").into());
-    dialog.set_no_text(t("No").into());
-    let weak = dialog.as_weak();
-    {
-        let answer = Rc::clone(&answer);
-        dialog.on_answered(move |yes| {
-            if let Some(dialog) = weak.upgrade() {
-                let _ = dialog.hide();
-            }
-            finish_confirm(&answer, yes);
-        });
-    }
-    {
-        let answer = Rc::clone(&answer);
-        dialog.window().on_close_requested(move || {
-            finish_confirm(&answer, false);
-            CloseRequestResponse::HideWindow
-        });
-    }
     if let Err(err) = dialog.show() {
         log::write_err("UI", "Confirm dialog could not be shown", &err);
         give_answer(&answer, false);
@@ -147,6 +128,50 @@ fn confirm(title: &str, body: &str, on_answer: impl FnOnce(bool) + 'static) {
     CONFIRM.with(|slot| *slot.borrow_mut() = Some((dialog, answer)));
     if let Some(logic) = LOGIC.with(|cell| cell.borrow().upgrade()) {
         logic.own_confirm_dialog();
+    }
+}
+
+/// A dialog, not yet shown, with `[title, body, yes, no]`, that gives `answer`.
+fn build_confirm(texts: [SharedString; 4], answer: &Answer) -> Result<ConfirmDialog, slint::PlatformError> {
+    let [title, body, yes_text, no_text] = texts;
+    let dialog = ConfirmDialog::new()?;
+    dialog.set_window_title(title);
+    dialog.set_body_text(body);
+    dialog.set_yes_text(yes_text);
+    dialog.set_no_text(no_text);
+    let weak = dialog.as_weak();
+    {
+        let answer = Rc::clone(answer);
+        dialog.on_answered(move |yes| {
+            if let Some(dialog) = weak.upgrade() {
+                let _ = dialog.hide();
+            }
+            finish_confirm(&answer, yes);
+        });
+    }
+    {
+        let answer = Rc::clone(answer);
+        dialog.window().on_close_requested(move || {
+            finish_confirm(&answer, false);
+            CloseRequestResponse::HideWindow
+        });
+    }
+    Ok(dialog)
+}
+
+/// Puts a new dialog with the same question and pending answer in the open one's place: a Slint
+/// window shown again loses its fixed size (see the head comment of `window_state`).
+fn show_confirm_anew(dialog: &mut ConfirmDialog, answer: &Answer) {
+    let _ = dialog.hide();
+    let texts = [dialog.get_window_title(), dialog.get_body_text(), dialog.get_yes_text(), dialog.get_no_text()];
+    match build_confirm(texts, answer).and_then(|new| new.show().map(|()| new)) {
+        Ok(new) => *dialog = new,
+        Err(err) => {
+            log::write_err("UI", "Confirm dialog could not be renewed, the old one is shown again", &err);
+            if let Err(err) = dialog.show() {
+                log::write_err("UI", "Confirm dialog could not be shown", &err);
+            }
+        }
     }
 }
 
@@ -166,6 +191,83 @@ fn show_next_confirm() {
             next();
         }
     }
+}
+
+/// A chord a pen button holds down; dropping it releases the keys.
+type Held = Box<dyn Send>;
+
+/// How the action of a pen button is carried out.
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    Nothing,
+    Menu,
+    Hold,
+    HoldClearOfMenu,
+    Run,
+    RunClearOfMenu,
+}
+
+/// A mouse button lands at the pen, where the open menu is: such an action goes through the menu's
+/// thread, which alone knows whether the menu is shown and takes it down first.
+fn route(kind: ActionKind, value: &str, gesture: Gesture) -> Route {
+    match kind {
+        ActionKind::None => Route::Nothing,
+        ActionKind::RadialMenu => Route::Menu,
+        _ => {
+            let held = gesture == Gesture::HoldStart && kind == ActionKind::Keys;
+            match (held, action_executor::presses_mouse_button(kind, value)) {
+                (true, true) => Route::HoldClearOfMenu,
+                (true, false) => Route::Hold,
+                (false, true) => Route::RunClearOfMenu,
+                (false, false) => Route::Run,
+            }
+        }
+    }
+}
+
+/// A held chord with a mouse button: pressed and released in turn on the menu's thread, so the
+/// release is always behind its press.
+struct QueuedChord {
+    chord: Arc<Mutex<Option<action_executor::HeldChord>>>,
+    host: Arc<RadialMenuHost>,
+}
+
+impl QueuedChord {
+    fn press(host: &Arc<RadialMenuHost>, value: String, at: Point) -> Self {
+        let chord = Arc::new(Mutex::new(None));
+        let pressed = Arc::clone(&chord);
+        host.run_clear_of_menu(Box::new(move || {
+            let held = action_executor::hold_chord(&value, at);
+            *pressed.lock().unwrap_or_else(PoisonError::into_inner) = held;
+        }));
+        Self { chord, host: Arc::clone(host) }
+    }
+}
+
+impl Drop for QueuedChord {
+    fn drop(&mut self) {
+        let chord = Arc::clone(&self.chord);
+        self.host.run_in_turn(Box::new(move || {
+            // Dropping the chord releases its keys.
+            drop(chord.lock().unwrap_or_else(PoisonError::into_inner).take());
+        }));
+    }
+}
+
+/// The first start saves the settings, and only when that worked does an installed copy enable
+/// its autostart entry. The entry is the truth, `auto_start_enabled` a copy of it. The error is
+/// the save's; `enable` reports its own.
+fn first_start(
+    config: &mut Config,
+    installed: bool,
+    save: impl FnOnce(&Config) -> std::io::Result<()>,
+    enable: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    save(config)?;
+    if installed && enable().is_ok() {
+        config.auto_start_enabled = true;
+    }
+    Ok(())
 }
 
 pub struct MainWindowLogic {
@@ -202,11 +304,13 @@ pub struct MainWindowLogic {
     logged_capabilities: RefCell<Vec<String>>,
     /// Writes the pressure curve to KWin (its owner) off the UI thread.
     pressure_writer: CurveWriter,
-    /// Counts the user's pressure edits, so a KWin read that started before an edit
+    /// Counts the user's pressure edits, so a KWin read queued before an edit
     /// cannot overwrite what the edit set (see `apply_kwin_pressure`).
     pressure_edits: Cell<u32>,
     /// The digitizer topology the reader's arbiter was last set for; `None` before the first rescan.
     pen_topology: Cell<Option<sky_feather_multipen::Topology>>,
+    /// The login session is the active one and not locked (`session_watch`): only then the pens are read.
+    session_usable: Cell<bool>,
 }
 
 impl MainWindowLogic {
@@ -224,11 +328,18 @@ impl MainWindowLogic {
 
         // Autostart is on by default: enable it on the first run, then honour the
         // system entry (i.e. the user's later choice) on subsequent runs.
+        // Only a fresh install saves here: an older build must not rewrite a newer build's file.
         if config.is_fresh_install {
-            if let Err(err) = crate::updater::launcher_program().and_then(|program| auto_start_manager::set_enabled(true, &program)) {
-                log::write_err("AUTOSTART", "Failed to enable by default", &err);
+            config.auto_start_enabled = auto_start_manager::is_enabled();
+            let saved = first_start(&mut config, crate::updater::is_installed_copy(), Config::save, || {
+                crate::updater::launcher_program()
+                    .and_then(|program| auto_start_manager::set_enabled(true, &program))
+                    .inspect_err(|err| log::write_err("AUTOSTART", "Failed to enable by default", err))
+            });
+            if let Err(err) = saved {
+                log::write_err("CONFIG", "Initial settings save failed", &err);
+                health::report(Problem::ConfigSave, err.to_string());
             }
-            config.auto_start_enabled = true;
         } else {
             config.auto_start_enabled = auto_start_manager::is_enabled();
             // The entry names the program by its path; the installed copy keeps it pointing at
@@ -239,9 +350,14 @@ impl MainWindowLogic {
                     log::write_err("AUTOSTART", "Failed to refresh the autostart entry", &err);
                 }
             }
-        }
-        if let Err(err) = config.save() {
-            log::write_err("CONFIG", "Initial settings save failed", &err);
+            // A bad settings file that was set aside leaves none behind, and without one the next
+            // start would be a first start again.
+            if config.recovered_from.is_some() && !Config::config_path().exists() {
+                if let Err(err) = config.save() {
+                    log::write_err("CONFIG", "Initial settings save failed", &err);
+                    health::report(Problem::ConfigSave, err.to_string());
+                }
+            }
         }
 
         let radial_menu = Arc::new(RadialMenuHost::new(config.clone()));
@@ -255,7 +371,7 @@ impl MainWindowLogic {
         // The radial host's stamp of each side button's last press (see `RadialMenuHost::stamp`).
         let press_stamps: Arc<[AtomicU64; 2]> = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
         let gesture_stamps = Arc::clone(&press_stamps);
-        let mut held: [Option<action_executor::HeldChord>; 2] = [None, None];
+        let mut held: [Option<Held>; 2] = [None, None];
         let buttons = match ButtonGestures::start(Box::new(move |event| {
             Self::on_gesture(&gesture_config, &gesture_host, &gesture_stamps, &mut held, event);
         })) {
@@ -291,6 +407,7 @@ impl MainWindowLogic {
             }),
             pressure_edits: Cell::new(0),
             pen_topology: Cell::new(None),
+            session_usable: Cell::new(true),
         });
         LOGIC.with(|cell| *cell.borrow_mut() = Rc::downgrade(&logic));
         *logic.status_message.borrow_mut() = logic.window().get_device_status_text().to_string();
@@ -328,6 +445,10 @@ impl MainWindowLogic {
         // KWin registers the pen on its own schedule: probe again when it adds or removes a device or restarts.
         if let Err(err) = pressure_curve::watch_devices(|| post(|logic| logic.probe_pressure_curve())) {
             log::write_err("PRESSURE", "KWin device watcher failed to start", &err);
+        }
+        // The answer comes as an event, after this function; until then the session counts as usable.
+        if let Err(err) = session_watch::watch(|usable| post(move |logic| logic.set_session_usable(usable))) {
+            log::write_err("SESSION", "Session watcher failed to start, the pen works also behind a lock screen", &err);
         }
         logic.rescan_all();
         logic.settings_ready.set(true);
@@ -475,9 +596,9 @@ impl MainWindowLogic {
 
     fn on_gesture(
         config: &Mutex<Config>,
-        radial_menu: &RadialMenuHost,
+        radial_menu: &Arc<RadialMenuHost>,
         press_stamps: &[AtomicU64; 2],
-        held: &mut [Option<action_executor::HeldChord>; 2],
+        held: &mut [Option<Held>; 2],
         event: GestureEvent,
     ) {
         if event.button >= 2 { return; }
@@ -500,15 +621,44 @@ impl MainWindowLogic {
                 if event.gesture == Gesture::HoldStart {
                     log::write("BUTTON", &format!("Side button {} hold started", event.button));
                 }
-                if binding.kind == ActionKind::None {
+                let at = event.point;
+                match route(binding.kind, &binding.value, event.gesture) {
                     // A disabled binding: nothing to do (a disabled hold leaves the pen's own action).
-                } else if binding.kind == ActionKind::RadialMenu {
-                    radial_menu.show_from(press_stamps[event.button].load(Ordering::SeqCst), event.point);
-                } else if event.gesture == Gesture::HoldStart && binding.kind == ActionKind::Keys {
-                    held[event.button] = action_executor::hold_chord(&binding.value, event.point);
-                } else {
-                    std::thread::spawn(move || action_executor::execute(binding.kind, &binding.value, Some(event.point)));
+                    Route::Nothing => {}
+                    Route::Menu => radial_menu.show_from(press_stamps[event.button].load(Ordering::SeqCst), at),
+                    Route::Hold => {
+                        held[event.button] = action_executor::hold_chord(&binding.value, at).map(|chord| Box::new(chord) as Held);
+                    }
+                    Route::HoldClearOfMenu => {
+                        // An earlier chord's release is queued before this press.
+                        held[event.button] = None;
+                        held[event.button] = Some(Box::new(QueuedChord::press(radial_menu, binding.value, at)));
+                    }
+                    Route::Run => {
+                        std::thread::spawn(move || action_executor::execute(binding.kind, &binding.value, Some(at)));
+                    }
+                    Route::RunClearOfMenu => radial_menu.run_clear_of_menu(Box::new(move || {
+                        action_executor::execute(binding.kind, &binding.value, Some(at));
+                    })),
                 }
+            }
+        }
+    }
+
+    /// The session was locked, left or came back. The virtual device stays open.
+    fn set_session_usable(&self, usable: bool) {
+        if self.session_usable.replace(usable) == usable {
+            return;
+        }
+        if usable {
+            log::write("SESSION", "The session is usable again: the pens are read");
+            self.rescan_all();
+        } else {
+            log::write("SESSION", "The session is locked or not active: the pens are not read");
+            // The reader's stop cancels what is held.
+            self.configure_active_pens(Vec::new());
+            if let Some(host) = self.radial_menu() {
+                host.close();
             }
         }
     }
@@ -653,11 +803,8 @@ impl MainWindowLogic {
             binding_editor_window::follow(&self.window());
             // A question is minimized together with its owner: it is shown anew too.
             CONFIRM.with(|slot| {
-                if let Some((dialog, _)) = slot.borrow().as_ref() {
-                    let _ = dialog.hide();
-                    if let Err(err) = dialog.show() {
-                        log::write_err("UI", "Confirm dialog could not be shown", &err);
-                    }
+                if let Some((dialog, answer)) = slot.borrow_mut().as_mut() {
+                    show_confirm_anew(dialog, answer);
                 }
             });
             self.own_confirm_dialog();
@@ -763,13 +910,12 @@ impl MainWindowLogic {
     // Runs at startup and on every pen rescan (Refresh, hot-plug), so a pen that appears later is picked up.
     pub(super) fn probe_pressure_curve(&self) {
         let seen = self.pressure_edits.get();
-        run_worker(pressure_curve::read, |message| Err(PressureError::Bus(message)), move |logic, result| {
-            logic.apply_kwin_pressure(&result, seen);
-        });
+        // Through the writer's queue: the answer is never older than a write queued before it.
+        self.pressure_writer.read(move |result| post(move |logic| logic.apply_kwin_pressure(&result, seen)));
     }
 
     // KWin's curve is the truth (see `Controls::from_kwin`); nothing is written until the user
-    // touches a control. An answer to a read that started before the user's last edit is stale:
+    // touches a control. An answer to a read queued before the user's last edit is stale:
     // it may only decide whether the toggle is usable, not overwrite what the edit set.
     fn apply_kwin_pressure(&self, answer: &Result<Curve, PressureError>, seen_edits: u32) {
         if let Err(err) = answer {
@@ -961,6 +1107,9 @@ impl MainWindowLogic {
     }
 
     pub fn close_application(&self) {
+        // First of all: a second start must find either a running copy or a free lock, not a copy
+        // that is on its way out.
+        crate::app_service::give_up_name();
         self.release_resources();
         if let Err(err) = slint::quit_event_loop() {
             log::write_err("UI", "Event loop could not be stopped", &err);
@@ -993,6 +1142,55 @@ fn compose_status(message: &str, problems: &[(Problem, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn start(installed: bool, save_works: bool, enable_works: bool) -> (bool, bool, Vec<&'static str>) {
+        let mut config = Config { auto_start_enabled: false, ..Config::default() };
+        let calls = RefCell::new(Vec::new());
+        let saved = first_start(
+            &mut config,
+            installed,
+            |_| {
+                calls.borrow_mut().push("save");
+                if save_works { Ok(()) } else { Err(std::io::Error::other("full")) }
+            },
+            || {
+                calls.borrow_mut().push("enable");
+                if enable_works { Ok(()) } else { Err(std::io::Error::other("denied")) }
+            },
+        );
+        (saved.is_ok(), config.auto_start_enabled, calls.into_inner())
+    }
+
+    #[test]
+    fn a_first_start_that_cannot_save_enables_nothing() {
+        assert_eq!(start(true, false, true), (false, false, vec!["save"]));
+    }
+
+    #[test]
+    fn a_copy_that_is_not_installed_saves_and_enables_nothing() {
+        assert_eq!(start(false, true, true), (true, false, vec!["save"]));
+    }
+
+    #[test]
+    fn an_installed_copy_enables_autostart_after_the_save() {
+        assert_eq!(start(true, true, true), (true, true, vec!["save", "enable"]));
+    }
+
+    #[test]
+    fn a_failed_enable_leaves_autostart_off() {
+        assert_eq!(start(true, true, false), (true, false, vec!["save", "enable"]));
+    }
+
+    #[test]
+    fn only_an_action_with_a_mouse_button_goes_behind_the_menu() {
+        assert_eq!(route(ActionKind::Keys, "CTRL+Z", Gesture::Tap), Route::Run);
+        assert_eq!(route(ActionKind::Keys, "CTRL+LMB", Gesture::Tap), Route::RunClearOfMenu);
+        assert_eq!(route(ActionKind::RightClick, "", Gesture::Tap), Route::RunClearOfMenu);
+        assert_eq!(route(ActionKind::Keys, "ALT+RMB", Gesture::HoldStart), Route::HoldClearOfMenu);
+        assert_eq!(route(ActionKind::Keys, "SPACE", Gesture::HoldStart), Route::Hold);
+        assert_eq!(route(ActionKind::RadialMenu, "", Gesture::Tap), Route::Menu);
+        assert_eq!(route(ActionKind::None, "", Gesture::HoldStart), Route::Nothing);
+    }
 
     #[test]
     fn status_is_the_message_alone_without_problems() {

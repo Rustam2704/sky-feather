@@ -25,6 +25,10 @@ pub enum Problem {
     OutsideClick,
     /// The settings file could not be read and was set aside; defaults are in use (crates/base).
     Config,
+    /// The settings file could not be read; it is left alone and defaults are in use (crates/base).
+    ConfigUnread,
+    /// The settings could not be saved at the start (app).
+    ConfigSave,
     /// The installed udev rules are not the ones this version ships (app).
     UdevRules,
 }
@@ -39,6 +43,8 @@ impl Problem {
             Problem::CompositorBinding => "HealthCompositorBinding",
             Problem::OutsideClick => "HealthOutsideClick",
             Problem::Config => "HealthConfig",
+            Problem::ConfigUnread => "HealthConfigUnread",
+            Problem::ConfigSave => "HealthConfigSave",
             Problem::UdevRules => "HealthUdevRules",
         }
     }

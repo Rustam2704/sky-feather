@@ -37,7 +37,28 @@ enum Command {
     Contact(bool, Option<Point>),
     Close,
     Refresh(Box<Config>),
+    /// Work of the caller, done in this queue's order; `true`: with the menu off the screen.
+    Run(Owed, bool),
     Shutdown,
+}
+
+/// An action that is owed to its caller: it runs when the host thread reaches it, or when
+/// the command is discarded unread (the thread ended before that, or had ended already), so
+/// that a release is never lost.
+struct Owed(Option<Box<dyn FnOnce() + Send>>);
+
+impl Owed {
+    fn run(&mut self) {
+        if let Some(action) = self.0.take() {
+            action();
+        }
+    }
+}
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        self.run();
+    }
 }
 
 /// The host thread and the channel into its event loop.
@@ -185,6 +206,27 @@ impl RadialMenuHost {
         self.post(Command::Close);
     }
 
+    /// Runs `action` on the host thread, after the menu has been taken down and the
+    /// compositor has confirmed it: a mouse button the action presses must not land on the
+    /// menu. When the host thread has ended, the action runs at once on the calling thread.
+    pub fn run_clear_of_menu(&self, action: Box<dyn FnOnce() + Send>) {
+        self.queue(action, true);
+    }
+
+    /// Runs `action` behind what was queued before it and leaves the menu alone (the release
+    /// of a held chord must come after its press). When the host thread has ended, the action
+    /// runs at once on the calling thread.
+    pub fn run_in_turn(&self, action: Box<dyn FnOnce() + Send>) {
+        self.queue(action, false);
+    }
+
+    fn queue(&self, action: Box<dyn FnOnce() + Send>, clear_of_menu: bool) {
+        // The lock ends with this statement: a refused command runs its action when it is
+        // dropped, which must not happen under the lock. No thread is started for it.
+        let refused = lock(&self.worker).sender.send(Command::Run(Owed(Some(action)), clear_of_menu));
+        drop(refused);
+    }
+
     /// Rebuilds the window from the new configuration. (The original re-reads its
     /// shared `Config` object; here the caller passes the new copy.)
     pub fn refresh(&self, config: Config) {
@@ -196,7 +238,8 @@ impl RadialMenuHost {
     /// (the compositor was not there, its connection broke, it panicked) the failed send is
     /// where that shows; the user's next request to show the menu then starts a new thread
     /// from the current configuration, so the menu works again as soon as the compositor
-    /// does. Other commands need no thread and are dropped.
+    /// does. Other commands need no thread and are dropped (`queue` does not come this way:
+    /// its actions are never dropped).
     fn post(&self, command: Command) {
         let mut worker = lock(&self.worker);
         let Err(mpsc::SendError(command)) = worker.sender.send(command) else { return };
@@ -361,6 +404,15 @@ fn apply(window: &mut RadialWindow, command: Command, signal: &LoopSignal, seque
             window.stop_hover_rendering();
             window.rebuild(*config);
         }
+        Command::Run(mut action, clear_of_menu) => {
+            if clear_of_menu {
+                window.stop_hover_rendering();
+                window.hide_menu();
+                // Also with no menu open: one closed a moment ago may still be on the screen.
+                window.wait_for_compositor();
+            }
+            action.run();
+        }
         Command::Shutdown => {
             window.stop_hover_rendering();
             window.destroy();
@@ -452,6 +504,49 @@ mod tests {
         assert!(!asks_for_new_thread(&Command::Contact(true, Some(Point::new(0, 0)))));
         assert!(!asks_for_new_thread(&Command::Tap(Point::new(0, 0))));
         assert!(!asks_for_new_thread(&Command::Refresh(Box::default())));
+        assert!(!asks_for_new_thread(&Command::Run(Owed(None), true)));
         assert!(!asks_for_new_thread(&Command::Shutdown));
+    }
+
+    /// A host with no thread of its own, and the receiving end of its channel.
+    fn host_without_thread() -> (RadialMenuHost, Channel<Command>) {
+        let (sender, commands) = channel::channel::<Command>();
+        let worker = Worker { sender, thread: None, serving: Arc::default() };
+        let host = RadialMenuHost {
+            latest_hover: Arc::default(),
+            sequence: Arc::default(),
+            contact: Arc::default(),
+            config: Mutex::default(),
+            worker: Mutex::new(worker),
+        };
+        (host, commands)
+    }
+
+    /// An action that notes its `name` in `ran`.
+    fn noting(ran: &Arc<Mutex<Vec<&'static str>>>, name: &'static str) -> Box<dyn FnOnce() + Send> {
+        let ran = Arc::clone(ran);
+        Box::new(move || lock(&ran).push(name))
+    }
+
+    #[test]
+    fn with_the_thread_gone_an_action_runs_at_once_in_order() {
+        let (host, commands) = host_without_thread();
+        drop(commands);
+        let ran = Arc::default();
+        host.run_clear_of_menu(noting(&ran, "press"));
+        assert_eq!(*lock(&ran), ["press"]);
+        host.run_in_turn(noting(&ran, "release"));
+        assert_eq!(*lock(&ran), ["press", "release"]);
+    }
+
+    #[test]
+    fn actions_queued_to_a_thread_that_ends_before_them_still_run_in_order() {
+        let (host, commands) = host_without_thread();
+        let ran = Arc::default();
+        host.run_clear_of_menu(noting(&ran, "press"));
+        host.run_in_turn(noting(&ran, "release"));
+        assert!(lock(&ran).is_empty());
+        drop(commands);
+        assert_eq!(*lock(&ran), ["press", "release"]);
     }
 }

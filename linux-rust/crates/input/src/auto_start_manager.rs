@@ -79,6 +79,27 @@ fn quoted(program: &Path) -> String {
     quoted
 }
 
+/// The text of the entry that starts `program`, or why no entry can start it.
+fn entry_text(program: &Path) -> io::Result<String> {
+    // `%`, `\`: systemd's XDG autostart generator (`xdg-autostart-service.c`) looks the first `Exec`
+    // argument up before it turns `%%` into `%`, and unescapes it a second time, so a correct entry
+    // with either is not started. Control characters (a line break): they would break the line.
+    let cannot_start = |c: char| c == '%' || c == '\\' || c.is_control();
+    if program.to_string_lossy().contains(cannot_start) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the session cannot start a program at login from a path with '%', '\\' or a line break: {}",
+                program.display()
+            ),
+        ));
+    }
+    let quoted = quoted(program);
+    Ok(format!(
+        "[Desktop Entry]\nType=Application\nName=Sky Feather\nIcon=sky-feather\nExec=\"{quoted}\" {AUTO_START_ARGUMENT}\nX-KDE-autostart-phase=2\n"
+    ))
+}
+
 pub fn set_enabled(enabled: bool, program: &Path) -> io::Result<()> {
     let path = entry_path();
     if !enabled {
@@ -88,10 +109,7 @@ pub fn set_enabled(enabled: bool, program: &Path) -> io::Result<()> {
         };
     }
 
-    let quoted = quoted(program);
-    let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Sky Feather\nIcon=sky-feather\nExec=\"{quoted}\" {AUTO_START_ARGUMENT}\nX-KDE-autostart-phase=2\n"
-    );
+    let entry = entry_text(program)?;
     // The same entry is not written again: systemd takes every write for a changed unit.
     if fs::read_to_string(&path).is_ok_and(|text| text == entry) {
         return Ok(());
@@ -117,5 +135,25 @@ mod tests {
         }
         assert_eq!(exec_program("Exec=/bin/sky-feather --autostart\n").as_deref(), Some(Path::new("/bin/sky-feather")));
         assert_eq!(exec_program("[Desktop Entry]\n"), None);
+    }
+
+    #[test]
+    fn every_character_of_a_path_reads_back() {
+        let each = (' '..='~').chain(['\t', 'é', 'ї']).map(|c| format!("/a{c}b/{c}{c}/sky-feather"));
+        let together = String::from(r#"/\\"\$`%%\/sky-feather"#);
+        for path in each.chain([together]) {
+            let text = format!("Exec=\"{}\" --autostart\n", quoted(Path::new(&path)));
+            assert_eq!(exec_program(&text), Some(PathBuf::from(&path)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_path_the_session_cannot_start_is_refused() {
+        for path in ["/a/100%/sky-feather", r"/a\b/sky-feather", "/a\nb/sky-feather"] {
+            let refused = entry_text(Path::new(path)).map_err(|err| err.kind());
+            assert_eq!(refused, Err(io::ErrorKind::InvalidInput), "{path:?}");
+        }
+        let path = Path::new(r#"/a b/"x" $y `z`/sky-feather"#);
+        assert_eq!(exec_program(&entry_text(path).unwrap()).as_deref(), Some(path));
     }
 }

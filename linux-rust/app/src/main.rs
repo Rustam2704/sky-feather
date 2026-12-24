@@ -2,8 +2,8 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use sky_feather_base::log;
 use sky_feather_base::localization::t;
@@ -29,8 +29,8 @@ enum Instance {
     /// This process owns the lock (or none could be created); the file is held for the
     /// life of the process, which releases it on exit.
     Owned(#[allow(dead_code)] Option<File>),
-    /// Another instance already runs.
-    Other,
+    /// Another instance holds the lock; its file, to wait for it.
+    Other(File),
 }
 
 fn main() -> ExitCode {
@@ -64,12 +64,12 @@ fn start() -> ExitCode {
     }
 
     // App.OnStartup
-    let lock = match acquire_single_instance(&args) {
+    let lock = match acquire_single_instance() {
         Instance::Owned(file) => file,
-        Instance::Other => {
-            app_service::activate_running();
-            return ExitCode::SUCCESS;
-        }
+        Instance::Other(file) => match second_start(file, &args) {
+            Ok(file) => Some(file),
+            Err(code) => return code,
+        },
     };
     // The three unhandled-exception hooks of the original become one.
     std::panic::set_hook(Box::new(|info| {
@@ -118,7 +118,7 @@ fn update_note_text(note: &str) -> String {
 
 /// The named mutex `Local\SkyFeather.SingleInstance` becomes an exclusive advisory lock
 /// on a file in the user's runtime directory.
-fn acquire_single_instance(args: &[String]) -> Instance {
+fn acquire_single_instance() -> Instance {
     // Per user in both cases: the runtime directory, else the app's own data folder
     // (never the shared temporary directory, where another user's file would be found).
     let directory = std::env::var_os("XDG_RUNTIME_DIR")
@@ -138,26 +138,120 @@ fn acquire_single_instance(args: &[String]) -> Instance {
     };
     match file.try_lock() {
         Ok(()) => Instance::Owned(Some(file)),
-        Err(TryLockError::WouldBlock) => {
-            if !has_argument(args, update_service::POST_UPDATE_ARGUMENT) {
-                return Instance::Other;
-            }
-            // The updater starts the new build while the previous one is still
-            // shutting down. Give it a moment to release the lock instead of
-            // exiting at once, which would leave the user with nothing running.
-            let (sender, receiver) = mpsc::channel();
-            std::thread::spawn(move || {
-                let locked = file.lock().map(|()| file);
-                let _ = sender.send(locked);
-            });
-            match receiver.recv_timeout(Duration::from_secs(15)) {
-                Ok(Ok(file)) => Instance::Owned(Some(file)),
-                _ => Instance::Other,
-            }
-        }
+        Err(TryLockError::WouldBlock) => Instance::Other(file),
         Err(TryLockError::Error(err)) => {
             log::write_err("APP", "Single-instance lock failed", &err);
             Instance::Owned(None)
+        }
+    }
+}
+
+/// How long a start waits for the lock of a copy that is shutting down.
+const LOCK_WAIT: Duration = Duration::from_secs(15);
+
+/// Waits for the lock on a thread of its own and hands the locked file to `done`.
+fn lock_when_free(file: File, done: impl FnOnce(std::io::Result<File>) + Send + 'static) {
+    std::thread::spawn(move || done(file.lock().map(|()| file)));
+}
+
+/// A start that found the lock held. `Ok`: the other copy is gone and this process is the running one.
+fn second_start(file: File, args: &[String]) -> Result<File, ExitCode> {
+    if !has_argument(args, update_service::POST_UPDATE_ARGUMENT) {
+        return activate_or_take_over(file);
+    }
+    // The updater starts the new build while the previous one is still
+    // shutting down. Give it a moment to release the lock instead of
+    // exiting at once, which would leave the user with nothing running.
+    let (sender, receiver) = mpsc::channel();
+    lock_when_free(file, move |locked| {
+        let _ = sender.send(locked);
+    });
+    match receiver.recv_timeout(LOCK_WAIT) {
+        Ok(Ok(file)) => Ok(file),
+        _ => {
+            let _ = app_service::activate_running(&Mutex::new(false));
+            Err(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// What a second start learns while it waits for the other copy; `L` is the locked file.
+#[derive(Debug, PartialEq, Eq)]
+enum Seen<L> {
+    Activated,
+    ActivationFailed,
+    Locked(L),
+    LockFailed,
+    TimedOut,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Next<L> {
+    Leave,
+    TakeOver(L),
+    Wait,
+    GiveUp,
+}
+
+/// `other_failed`: the activation or the wait for the lock, whichever this is not, has already failed.
+fn next_step<L>(seen: Seen<L>, other_failed: bool) -> Next<L> {
+    match seen {
+        Seen::Activated => Next::Leave,
+        Seen::Locked(lock) => Next::TakeOver(lock),
+        Seen::TimedOut => Next::GiveUp,
+        Seen::ActivationFailed | Seen::LockFailed if other_failed => Next::GiveUp,
+        Seen::ActivationFailed | Seen::LockFailed => Next::Wait,
+    }
+}
+
+/// A second start must end with a running copy: either the other one answers `Activate`, or it is closing
+/// and its lock comes free. Either can happen first, so both are waited for at once.
+fn activate_or_take_over(file: File) -> Result<File, ExitCode> {
+    let taken_over = Arc::new(Mutex::new(false));
+    let (sender, receiver) = mpsc::channel();
+    let activation = sender.clone();
+    let gate = Arc::clone(&taken_over);
+    std::thread::spawn(move || {
+        let seen = match app_service::activate_running(&gate) {
+            Ok(()) => Seen::Activated,
+            Err(_) => Seen::ActivationFailed,
+        };
+        let _ = activation.send(seen);
+    });
+    lock_when_free(file, move |locked| {
+        let seen = match locked {
+            Ok(file) => Seen::Locked(file),
+            Err(err) => {
+                log::write_err("APP", "Single-instance lock could not be waited for", &err);
+                Seen::LockFailed
+            }
+        };
+        let _ = sender.send(seen);
+    });
+    let mut deadline: Option<Instant> = None;
+    let mut failed = false;
+    loop {
+        let received = match deadline {
+            None => receiver.recv().ok(),
+            Some(at) => receiver.recv_timeout(at.saturating_duration_since(Instant::now())).ok(),
+        };
+        let seen = received.unwrap_or(Seen::TimedOut);
+        if matches!(seen, Seen::ActivationFailed) {
+            deadline = Some(Instant::now() + LOCK_WAIT);
+        }
+        match next_step(seen, failed) {
+            Next::Leave => return Err(ExitCode::SUCCESS),
+            Next::TakeOver(file) => {
+                // From here on the pending activation calls nothing: the name is about to be ours.
+                *taken_over.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                log::write("APP", "The running copy ended; this start takes its place");
+                return Ok(file);
+            }
+            Next::Wait => failed = true,
+            Next::GiveUp => {
+                log::write("APP", "The running copy neither answered nor ended: nothing was started");
+                return Err(ExitCode::FAILURE);
+            }
         }
     }
 }
@@ -192,17 +286,15 @@ fn run(args: &[String], holds_lock: bool) -> ExitCode {
     // takes "the name has an owner" for "this copy is fully up". A second launch that comes
     // earlier waits for the name (see `activate_running`). Without the lock (its file could not
     // be used) the name is what tells the copies apart.
-    let _service = match app_service::serve() {
-        Ok(connection) => Some(connection),
+    match app_service::serve() {
+        Ok(()) => {}
         Err(err) if !holds_lock && app_service::is_name_taken(&err) => {
-            app_service::activate_running();
+            // A failure is logged there; there is no lock to wait for.
+            let _ = app_service::activate_running(&Mutex::new(false));
             return ExitCode::SUCCESS;
         }
-        Err(err) => {
-            log::write_err("APP", "Activation service could not start", &err);
-            None
-        }
-    };
+        Err(err) => log::write_err("APP", "Activation service could not start", &err),
+    }
     if let Some(note) = args.windows(2).find(|pair| pair[0] == "--update-note").map(|pair| &pair[1]) {
         window.show_settings();
         let note = update_note_text(note);
@@ -217,6 +309,8 @@ fn run(args: &[String], holds_lock: bool) -> ExitCode {
     if let Err(err) = slint::run_event_loop_until_quit() {
         log::write_err("UI", "Event loop failed", &err);
     }
+    // Already done by `close_application`; this covers a loop that ended on its own. Before the slow part.
+    app_service::give_up_name();
     window.release_resources();
     ExitCode::SUCCESS
 }
@@ -237,6 +331,27 @@ mod update_note_tests {
         assert_eq!(update_note_text("back 1.0"), t("UpdateBackDone").replace("{0}", "1.0"));
         assert_eq!(update_note_text("came-back 1.0"), t("UpdateCameBack").replace("{0}", "1.0"));
         assert_eq!(update_note_text("from an older updater"), "from an older updater");
+    }
+}
+
+#[cfg(test)]
+mod second_start_tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_ends_the_second_start_and_a_freed_lock_makes_it_the_running_copy() {
+        assert_eq!(next_step::<u8>(Seen::Activated, false), Next::Leave);
+        assert_eq!(next_step(Seen::Locked(7u8), false), Next::TakeOver(7));
+        assert_eq!(next_step(Seen::Locked(7u8), true), Next::TakeOver(7));
+    }
+
+    #[test]
+    fn a_failed_activation_goes_on_waiting_for_the_lock_until_the_limit() {
+        assert_eq!(next_step::<u8>(Seen::ActivationFailed, false), Next::Wait);
+        assert_eq!(next_step::<u8>(Seen::TimedOut, true), Next::GiveUp);
+        assert_eq!(next_step::<u8>(Seen::LockFailed, false), Next::Wait);
+        assert_eq!(next_step::<u8>(Seen::LockFailed, true), Next::GiveUp);
+        assert_eq!(next_step::<u8>(Seen::ActivationFailed, true), Next::GiveUp);
     }
 }
 

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use i_slint_backend_winit::winit::event::{ElementState, WindowEvent};
 use i_slint_backend_winit::winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use i_slint_backend_winit::{EventResult, WinitWindowAccessor};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, PlatformError, SharedString, VecModel};
 use sky_feather_base::localization::t;
 use sky_feather_base::{ActionKind, log};
 use sky_feather_input::action_executor::{chord_is_valid, program_file};
@@ -17,7 +17,70 @@ thread_local! {
     // WPF's ShowDialog() kept the window alive while it was open; a Slint window must be
     // owned by someone. The handle lives here until the next editor replaces it; a hidden
     // one is a closed one.
-    static OPEN: RefCell<Option<BindingEditorWindow>> = const { RefCell::new(None) };
+    static OPEN: RefCell<Option<Editor>> = const { RefCell::new(None) };
+}
+
+/// Saves what was entered; `Err` is why it could not, in words for the person.
+type OnSaved = Rc<dyn Fn(String, ActionKind, String) -> Result<(), String>>;
+
+/// The component of an editor and what outlives it when another one takes its place.
+struct Editor {
+    window: BindingEditorWindow,
+    choices: Rc<Vec<Choice>>,
+    capture_previous: Rc<RefCell<Option<String>>>,
+    on_saved: OnSaved,
+}
+
+impl Editor {
+    fn share(&self) -> Editor {
+        Editor {
+            window: self.window.clone_strong(),
+            choices: Rc::clone(&self.choices),
+            capture_previous: Rc::clone(&self.capture_previous),
+            on_saved: Rc::clone(&self.on_saved),
+        }
+    }
+}
+
+fn open_editor() -> Option<Editor> {
+    OPEN.with(|slot| slot.borrow().as_ref().map(Editor::share))
+}
+
+macro_rules! carried {
+    ($($get:ident $set:ident,)+) => {
+        fn carry_over(from: &BindingEditorWindow, to: &BindingEditorWindow) {
+            $(to.$set(from.$get());)+
+        }
+
+        #[cfg(test)]
+        const CARRIED: &[(&str, &str)] = &[$((stringify!($get), stringify!($set)),)+];
+    };
+}
+
+// Every property the markup takes: what the editor shows and what was entered.
+carried! {
+    get_window_title set_window_title,
+    get_target_title_text set_target_title_text,
+    get_hint_text set_hint_text,
+    get_name_label_text set_name_label_text,
+    get_action_label_text set_action_label_text,
+    get_value_label_text set_value_label_text,
+    get_browse_button_text set_browse_button_text,
+    get_capture_button_text set_capture_button_text,
+    get_cancel_button_text set_cancel_button_text,
+    get_save_button_text set_save_button_text,
+    get_binding_name_text set_binding_name_text,
+    get_binding_value_text set_binding_value_text,
+    get_binding_value_enabled set_binding_value_enabled,
+    get_browse_button_visible set_browse_button_visible,
+    get_browse_button_enabled set_browse_button_enabled,
+    get_capture_button_visible set_capture_button_visible,
+    get_action_type_items set_action_type_items,
+    get_action_type_index set_action_type_index,
+    get_capturing set_capturing,
+    get_value_error_text set_value_error_text,
+    get_save_error_text set_save_error_text,
+    get_save_error_entered set_save_error_entered,
 }
 
 struct Choice {
@@ -55,28 +118,49 @@ fn refresh_value_problem(window: &BindingEditorWindow, choices: &[Choice]) {
 
 /// Closes the open editor as Cancel does: its owner is being hidden.
 pub fn close() {
-    let open = OPEN.with(|slot| slot.borrow().as_ref().map(ComponentHandle::clone_strong));
-    if let Some(open) = open {
-        let _ = open.hide();
+    if let Some(open) = open_editor() {
+        let _ = open.window.hide();
     }
 }
 
 /// Brings the open editor along to `owner`, the window that took its owner's place, with what
-/// was entered so far. It is shown anew: it may have been minimized together with its owner.
+/// was entered so far. A new component takes the state: it may have been minimized together with
+/// its owner, and Slint does not send the fixed size again for a component shown anew.
 pub fn follow(owner: &MainWindow) {
-    let open = OPEN.with(|slot| slot.borrow().as_ref().map(ComponentHandle::clone_strong));
-    let Some(open) = open.filter(|open| open.window().is_visible()) else { return };
-    let _ = open.hide();
-    if let Err(err) = open.show() {
-        log::write_err("UI", "Binding editor could not be shown", &err);
-        return;
+    let Some(open) = open_editor().filter(|open| open.window.window().is_visible()) else { return };
+    abort_capture(&open.window, &open.capture_previous);
+    match successor(&open) {
+        Ok(next) => {
+            let _ = open.window.hide();
+            set_owner(&next.window, owner);
+            OPEN.with(|slot| *slot.borrow_mut() = Some(next));
+        }
+        Err(err) => {
+            log::write_err("UI", "Binding editor could not be renewed", &err);
+            let _ = open.window.hide();
+            if let Err(err) = open.window.show() {
+                log::write_err("UI", "Binding editor could not be shown", &err);
+                return;
+            }
+            set_owner(&open.window, owner);
+        }
     }
-    set_owner(&open, owner);
+}
+
+/// A new, shown editor with the state and the callbacks of `open`.
+fn successor(open: &Editor) -> Result<Editor, PlatformError> {
+    let window = BindingEditorWindow::new()?;
+    carry_over(&open.window, &window);
+    let next = Editor { window, ..open.share() };
+    wire(&next);
+    next.window.show()?;
+    Ok(next)
 }
 
 /// Opens the editor. `on_saved(name, kind, value)` runs when the user presses Save
-/// (the `ResultName` / `ResultKind` / `ResultValue` of the original), then the window
-/// hides. Cancel or closing the window hides it without calling `on_saved`.
+/// (the `ResultName` / `ResultKind` / `ResultValue` of the original); the window hides once it
+/// has saved, and stays with the reason otherwise. Cancel or closing the window hides it
+/// without calling `on_saved`.
 /// The editor is an owned window of `owner`, so it stays above it.
 pub fn show(
     owner: &MainWindow,
@@ -85,12 +169,11 @@ pub fn show(
     name: &str,
     kind: ActionKind,
     value: &str,
-    on_saved: impl FnOnce(String, ActionKind, String) + 'static,
+    on_saved: impl Fn(String, ActionKind, String) -> Result<(), String> + 'static,
 ) {
     // `ShowDialog()` is modal: one editor at a time. A second request leaves the open one and its
     // unsaved edits alone; it is above its owner already.
-    let already_open = OPEN.with(|slot| slot.borrow().as_ref().is_some_and(|open| open.window().is_visible()));
-    if already_open {
+    if open_editor().is_some_and(|open| open.window.window().is_visible()) {
         return;
     }
     let window = match BindingEditorWindow::new() {
@@ -126,15 +209,29 @@ pub fn show(
     // Selecting the item raises SelectionChanged in WPF; do the same here.
     action_type_on_selection_changed(&window, &choices[selected]);
     refresh_value_problem(&window, &choices);
-    let capture_previous = Rc::new(RefCell::new(None::<String>));
-    let selected_kind = Rc::new(Cell::new(choices[selected].kind));
+    let editor = Editor { window, choices, capture_previous: Rc::default(), on_saved: Rc::new(on_saved) };
+    wire(&editor);
+
+    if let Err(err) = editor.window.show() {
+        log::write_err("UI", "Binding editor could not be shown", &err);
+        return;
+    }
+    set_owner(&editor.window, owner);
+    OPEN.with(|slot| *slot.borrow_mut() = Some(editor));
+}
+
+/// Connects the callbacks of an editor whose properties are filled.
+fn wire(editor: &Editor) {
+    let Editor { window, choices, capture_previous, on_saved } = editor;
+    let chosen = usize::try_from(window.get_action_type_index()).ok().and_then(|i| choices.get(i));
+    let selected_kind = Cell::new(chosen.map_or(ActionKind::None, |choice| choice.kind));
+    let held = Rc::new(Held::default());
 
     let weak = window.as_weak();
     {
         let weak = weak.clone();
-        let choices = Rc::clone(&choices);
-        let capture_previous = Rc::clone(&capture_previous);
-        let selected_kind = Rc::clone(&selected_kind);
+        let choices = Rc::clone(choices);
+        let capture_previous = Rc::clone(capture_previous);
         window.on_action_type_changed(move |index| {
             let Some(window) = weak.upgrade() else { return };
             if let Some(choice) = usize::try_from(index).ok().and_then(|i| choices.get(i)) {
@@ -149,7 +246,7 @@ pub fn show(
     }
     {
         let weak = weak.clone();
-        let choices = Rc::clone(&choices);
+        let choices = Rc::clone(choices);
         window.on_value_edited(move || {
             if let Some(window) = weak.upgrade() {
                 refresh_value_problem(&window, &choices);
@@ -158,23 +255,24 @@ pub fn show(
     }
     {
         let weak = weak.clone();
+        let session = Rc::clone(choices);
         window.on_browse_clicked(move || {
             let Some(window) = weak.upgrade() else { return };
-            browse_on_click(&window);
+            browse_on_click(&window, Rc::clone(&session));
         });
     }
     {
         let weak = weak.clone();
-        let capture_previous = Rc::clone(&capture_previous);
+        let capture_previous = Rc::clone(capture_previous);
+        let held = Rc::clone(&held);
         window.on_capture_clicked(move || {
             let Some(window) = weak.upgrade() else { return };
-            capture_on_click(&window, &capture_previous);
+            capture_on_click(&window, &capture_previous, &held);
         });
     }
     {
         let weak = weak.clone();
-        let capture_previous = Rc::clone(&capture_previous);
-        let held = Held::default();
+        let capture_previous = Rc::clone(capture_previous);
         let ended_by = Cell::new(None);
         window.window().on_winit_window_event(move |_, event| match weak.upgrade() {
             Some(window) => on_window_event(&window, &held, &capture_previous, &ended_by, event),
@@ -190,25 +288,30 @@ pub fn show(
         });
     }
     {
-        let weak = weak.clone();
-        let on_saved = RefCell::new(Some(on_saved));
+        let choices = Rc::clone(choices);
+        let on_saved = Rc::clone(on_saved);
         window.on_save_clicked(move || {
-            let Some(window) = weak.upgrade() else { return };
-            if let Some((name, kind, value)) = save_on_click(&window, &choices) {
-                let _ = window.hide();
-                if let Some(on_saved) = on_saved.borrow_mut().take() {
-                    on_saved(name, kind, value);
-                }
+            if let Some(window) = weak.upgrade() {
+                attempt_save(&window, &choices, &on_saved);
             }
         });
     }
+}
 
-    if let Err(err) = window.show() {
-        log::write_err("UI", "Binding editor could not be shown", &err);
-        return;
+/// Save: the editor hides only after `on_saved` succeeded; otherwise it says why, with
+/// everything entered still there.
+fn attempt_save(window: &BindingEditorWindow, choices: &[Choice], on_saved: &OnSaved) {
+    let Some((name, kind, value)) = save_on_click(window, choices) else { return };
+    window.set_save_error_text("".into());
+    match on_saved(name, kind, value) {
+        Ok(()) => {
+            let _ = window.hide();
+        }
+        Err(reason) => {
+            window.set_save_error_entered(window.get_entered());
+            window.set_save_error_text(reason.into());
+        }
     }
-    set_owner(&window, owner);
-    OPEN.with(|slot| *slot.borrow_mut() = Some(window));
 }
 
 fn action_type_on_selection_changed(window: &BindingEditorWindow, choice: &Choice) {
@@ -228,8 +331,8 @@ fn action_type_on_selection_changed(window: &BindingEditorWindow, choice: &Choic
 /// The file dialog is the desktop portal's own window. It names the editor as its parent, so it
 /// stays above it, and one is open at a time.
 /// No filter: a program on Linux has no extension to filter by.
-fn browse_on_click(window: &BindingEditorWindow) {
-    let weak = window.as_weak();
+/// `session` tells the editor that asked: its component may have been replaced meanwhile.
+fn browse_on_click(window: &BindingEditorWindow, session: Rc<Vec<Choice>>) {
     let dialog = window
         .window()
         .with_winit_window(|editor| rfd::AsyncFileDialog::new().set_parent(editor))
@@ -237,7 +340,8 @@ fn browse_on_click(window: &BindingEditorWindow) {
     window.set_browse_button_enabled(false);
     let spawned = slint::spawn_local(async move {
         let file = dialog.pick_file().await;
-        let Some(window) = weak.upgrade() else { return };
+        let Some(open) = open_editor().filter(|open| Rc::ptr_eq(&open.choices, &session)) else { return };
+        let window = open.window;
         window.set_browse_button_enabled(true);
         // The path belongs to the program action: with another one chosen meanwhile the field holds
         // something else.
@@ -253,7 +357,9 @@ fn browse_on_click(window: &BindingEditorWindow) {
     }
 }
 
-fn capture_on_click(window: &BindingEditorWindow, previous: &RefCell<Option<String>>) {
+fn capture_on_click(window: &BindingEditorWindow, previous: &RefCell<Option<String>>, held: &Held) {
+    // A modifier pressed in an aborted capture is not this one's.
+    held.alone.set(false);
     *previous.borrow_mut() = Some(window.get_binding_value_text().to_string());
     window.set_capturing(true);
     window.set_binding_value_text(t("PressShortcut").into());
@@ -605,7 +711,10 @@ mod tests {
         assert!(!hint_shown());
         assert_eq!(save_enabled(), Some(true));
 
-        capture_on_click(&window, &previous);
+        let held = Held::default();
+        held.alone.set(true);
+        capture_on_click(&window, &previous, &held);
+        assert!(!held.alone.get(), "a modifier of an earlier capture would complete this one");
         assert!(hint_shown());
         assert_eq!(save_enabled(), Some(false));
 
@@ -613,5 +722,50 @@ mod tests {
         assert_eq!(window.get_binding_value_text(), "Ctrl+Z");
         assert!(!hint_shown());
         assert_eq!(save_enabled(), Some(true));
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_editor_open_with_the_reason_until_an_edit() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = BindingEditorWindow::new().unwrap();
+        window.set_binding_name_text("Mine".into());
+        window.set_action_type_index(0);
+        window.show().unwrap();
+        let choices = [Choice { label: "Disabled".into(), kind: ActionKind::None }];
+        let shown = || ElementHandle::find_by_accessible_label(&window, "disk full").next().is_some();
+
+        let failing: OnSaved = Rc::new(|_: String, _: ActionKind, _: String| -> Result<(), String> { Err("disk full".into()) });
+        attempt_save(&window, &choices, &failing);
+        assert!(window.window().is_visible() && shown());
+        assert_eq!(window.get_binding_name_text(), "Mine");
+        window.set_binding_name_text("Other".into());
+        assert!(!shown());
+
+        let working: OnSaved = Rc::new(|_: String, _: ActionKind, _: String| -> Result<(), String> { Ok(()) });
+        attempt_save(&window, &choices, &working);
+        assert!(!window.window().is_visible());
+    }
+
+    #[test]
+    fn every_property_of_the_markup_is_carried_over() {
+        let markup = include_str!("../ui/binding_editor_window.slint");
+        let mut expected: Vec<String> = markup
+            .lines()
+            .filter_map(|line| line.strip_prefix("    in property <").or_else(|| line.strip_prefix("    in-out property <")))
+            .filter_map(|rest| rest.split_once("> "))
+            .map(|(_, name)| name.split([':', ';']).next().unwrap_or_default().replace('-', "_"))
+            .collect();
+        let mut carried: Vec<String> = CARRIED
+            .iter()
+            .map(|(get, set)| {
+                let name = get.trim_start_matches("get_");
+                assert_eq!(name, set.trim_start_matches("set_"));
+                name.to_string()
+            })
+            .collect();
+        expected.sort();
+        carried.sort();
+        assert!(expected.len() > 20, "the markup was not read: {expected:?}");
+        assert_eq!(carried, expected);
     }
 }
