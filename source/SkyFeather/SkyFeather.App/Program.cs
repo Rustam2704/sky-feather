@@ -23,7 +23,12 @@ internal static class Program
         {
             VelopackApp.Build()
                 .SetAutoApplyOnStartup(false)
-                .OnAfterInstallFastCallback(_ => AppPaths.RescueReplacedCopy())
+                .OnAfterInstallFastCallback(_ =>
+                {
+                    // The rescue goes first: it may bring the settings that RestoreEntry reads.
+                    AppPaths.RescueReplacedCopy();
+                    AutoStartManager.RestoreEntry();
+                })
                 .OnBeforeUninstallFastCallback(_ => AutoStartManager.RemoveOwnEntry())
                 .Run();
         }
