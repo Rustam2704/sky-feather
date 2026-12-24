@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use i_slint_backend_winit::winit::event::WindowEvent;
 use i_slint_backend_winit::{EventResult, WinitWindowAccessor};
 use i_slint_backend_winit::winit::window::ResizeDirection;
+use slint::platform::{PointerEventButton, WindowEvent as PointerEvent};
 use slint::{CloseRequestResponse, Color, ComponentHandle, SharedString, TimerMode};
 use sky_feather_base::localization::{self, t};
 use sky_feather_base::health::{self, Problem};
@@ -661,6 +662,28 @@ impl MainWindowLogic {
                 log::write_err("UI", "Window drag failed", &err);
             }
         });
+        self.end_press();
+    }
+
+    /// The compositor keeps the button release of a move or a resize it was handed. The markup
+    /// must not wait for it: the area that saw the press would take every later click.
+    /// On the next turn of the loop, because the press itself is still being delivered here.
+    fn end_press(&self) {
+        let ended = self.window().as_weak().upgrade_in_event_loop(|window| {
+            // Outside the window, so nothing takes the release for a click.
+            let position = slint::LogicalPosition::new(-1.0, -1.0);
+            for event in [
+                PointerEvent::PointerReleased { position, button: PointerEventButton::Left },
+                PointerEvent::PointerExited,
+            ] {
+                if let Err(err) = window.window().dispatch_event_with_result(event) {
+                    log::write_err("UI", "The end of a window drag was not delivered", &err);
+                }
+            }
+        });
+        if let Err(err) = ended {
+            log::write_err("UI", "The end of a window drag was not delivered", &err);
+        }
     }
 
     // The edge-resize hit testing of the original's WM_NCHITTEST hook: the markup's edge
@@ -682,6 +705,7 @@ impl MainWindowLogic {
                 log::write_err("UI", "Window resize failed", &err);
             }
         });
+        self.end_press();
     }
 
     fn minimize_window_on_click(&self) {

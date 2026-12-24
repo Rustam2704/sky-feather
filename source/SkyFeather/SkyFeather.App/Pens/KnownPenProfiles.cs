@@ -78,6 +78,11 @@ public static class KnownPenProfiles
             try
             {
                 dto = JsonSerializer.Deserialize<DeviceProfileDto>(File.ReadAllText(file), options);
+                if (Problem(dto) is { } problem)
+                {
+                    Log.Write("PROFILE", $"Profile {file} is not used: {problem}");
+                    dto = null;
+                }
             }
             catch (Exception ex)
             {
@@ -85,5 +90,26 @@ public static class KnownPenProfiles
             }
             if (dto is not null) yield return dto;
         }
+    }
+
+    // A profile's numbers become report indexes and divisors, and its keyword selects
+    // which devices are read. A field that is missing from the file is null or 0 here.
+    private static string? Problem(DeviceProfileDto? profile)
+    {
+        // No HID report is longer than this many bytes.
+        const int maxOffset = 4096;
+        if (profile is null) return "the file is empty";
+        if (string.IsNullOrWhiteSpace(profile.Name)) return "name is missing";
+        if (profile.PathKeyword is not { } keyword || keyword.Trim().Length < 3)
+            return "pathKeyword must be at least 3 characters (an empty one would match every device)";
+        if (profile.MaxX <= 0 || profile.MaxY <= 0 || profile.MaxPressure < 0)
+            return "maxX and maxY must be positive, maxPressure not negative";
+        if (profile.Report is not { } report) return "report is missing";
+        // Byte 0 is the report id, so data starts at 1.
+        foreach (var offset in new[] { report.StatusByteOffset, report.XOffset, report.YOffset })
+            if (offset is < 1 or >= maxOffset) return $"offset {offset} is outside 1..{maxOffset}";
+        if (report.PressureOffset is < -1 or 0 or >= maxOffset)
+            return $"pressureOffset {report.PressureOffset} is neither -1 nor inside 1..{maxOffset}";
+        return null;
     }
 }

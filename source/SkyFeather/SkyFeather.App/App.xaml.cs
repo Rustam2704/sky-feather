@@ -55,7 +55,21 @@ public partial class App : System.Windows.Application
         };
         Log.Write("APP", "Started");
 
-        var window = new MainWindow();
+        MainWindow window;
+        try
+        {
+            window = new MainWindow();
+        }
+        catch (Exception ex)
+        {
+            // Without its window the process has no tray icon and reads no pen: it must
+            // not stay, and keep the next start out, as if it were running.
+            Log.Write("APP", "Start failed", ex);
+            MessageBox.Show(Localization.T("StartFailed") + ex.GetBaseException().Message + "\n\n" + AppPaths.LogDirectory,
+                "Sky Feather", MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown(1);
+            return;
+        }
         MainWindow = window;
         _showSettings = new EventWaitHandle(false, EventResetMode.AutoReset, ShowSettingsEvent);
         _showSettingsWait = ThreadPool.RegisterWaitForSingleObject(_showSettings,

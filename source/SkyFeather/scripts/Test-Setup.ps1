@@ -20,6 +20,7 @@ function Test-SettingsShown {
 function Write-OldData {
     New-Item -ItemType Directory -Force (Join-Path $install 'Profiles') | Out-Null
     Set-Content (Join-Path $install 'settings.json') '{ "Language": "RU", "AutoStartEnabled": false }'
+    # Not a usable profile: it must be left out, not stop the application.
     Set-Content (Join-Path $install 'Profiles\mine.json') '{}'
 }
 function Assert-Data([string]$when) {

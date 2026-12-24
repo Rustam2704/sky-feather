@@ -44,6 +44,7 @@ internal static class Localization
         ["UpperTarget"] = L("Upper side button", "Верхня бічна кнопка", "Верхняя боковая кнопка"),
         ["Center"] = L("center", "центр", "центр"), ["PressureLive"] = L("Pressure", "Тиск", "Давление"),
         ["SettingsSaved"] = L("Settings saved: ", "Налаштування збережено: ", "Настройки сохранены: "),
+        ["StartFailed"] = L("Sky Feather could not start: ", "Не вдалося запустити Sky Feather: ", "Не удалось запустить Sky Feather: "),
         ["SettingsSaveFailed"] = L("Could not save settings: ", "Не вдалося зберегти налаштування: ", "Не удалось сохранить настройки: "),
         ["AutostartFailed"] = L("Could not apply autostart: ", "Не вдалося застосувати автозапуск: ", "Не удалось применить автозапуск: "),
         ["ProgramMissing"] = L("No such file. Choose the program with Browse, without arguments, or leave the field empty for a screenshot.", "Такого файлу немає. Виберіть програму кнопкою «Огляд», без аргументів, або залиште поле порожнім для знімка екрана.", "Такого файла нет. Выберите программу кнопкой «Обзор», без аргументов, или оставьте поле пустым для снимка экрана."),
