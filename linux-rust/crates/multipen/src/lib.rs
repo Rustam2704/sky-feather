@@ -71,6 +71,10 @@ impl DigitizerArbiter for HingeArbiter {
             self.owner = None;
         }
     }
+
+    fn owner(&self) -> Option<TabletId> {
+        self.owner
+    }
 }
 
 #[cfg(test)]
@@ -155,6 +159,14 @@ mod tests {
         // A tap or press from A (not the owner) is rejected.
         assert!(!arbiter.admit(A, Some(true)));
         assert!(!arbiter.admit(A, None));
+        // The seam tells the same: the owner after a report, nobody after it leaves or is forgotten.
+        assert_eq!(arbiter.owner(), Some(B));
+        assert!(arbiter.admit(B, Some(false)));
+        assert_eq!(arbiter.owner(), None);
+        assert!(arbiter.admit(A, Some(true)));
+        assert_eq!(arbiter.owner(), Some(A));
+        arbiter.forget(A);
+        assert_eq!(arbiter.owner(), None);
     }
 
     #[test]

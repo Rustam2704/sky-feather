@@ -43,7 +43,7 @@ use smithay_client_toolkit::reexports::calloop::{
 };
 use tiny_skia::{BlendMode, FilterQuality, Pixmap, PixmapPaint, Transform};
 
-use crate::radial_menu_host::unpack;
+use crate::radial_menu_host::{unpack, PenContact};
 use crate::radial_renderer::{
     build_bitmap_cache, region_at, RadialBitmapCache, RadialBitmapTile, CENTER_REGION, CX, CY,
     HOVER_DURATION_MS, HOVER_SCALE, OUTER, SECTOR_HOVER_SCALE, SIZE,
@@ -207,29 +207,54 @@ fn disc_rows(cx: i32, cy: i32, radius: i32) -> Vec<(i32, i32, i32, i32)> {
         .collect()
 }
 
-/// What a pen tap does, given the window's state. WPF's `Show()` is synchronous, so in the
-/// original the menu is armed the moment it is shown; here the surface is mapped by its
-/// first `configure`, so a tap that lands in between is kept (`Defer`) and applied when the
-/// surface arms, instead of being lost with the menu left open.
+/// What the pen touching the screen does to the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TapDecision {
-    /// Not a menu in use (hidden, or being disposed of): the tap is not for it.
+enum TouchDown {
+    /// No menu in use (hidden, or being disposed of), or the place is not known yet.
     Ignore,
-    /// Shown but not yet configured: remember the tap, apply it on arming.
-    Defer,
-    /// Armed: handle it now.
-    Handle,
+    /// Shown but not yet on the screen: the stroke is drawn in the program below, and the
+    /// menu must not appear under it.
+    Cancel,
+    /// The touch began on the menu: its lift may choose.
+    Mark,
+    /// The touch began beside the menu: the person draws elsewhere.
+    Close,
 }
 
-fn tap_decision(closing: bool, armed: bool, shown: bool) -> TapDecision {
-    if closing {
-        TapDecision::Ignore
-    } else if armed {
-        TapDecision::Handle
-    } else if shown {
-        TapDecision::Defer
+/// `on_disc`: whether the touch began on the menu's disc; `None` while its place is unknown.
+fn touch_down_decision(closing: bool, shown: bool, armed: bool, on_disc: Option<bool>) -> TouchDown {
+    if closing || !shown {
+        TouchDown::Ignore
+    } else if !armed {
+        TouchDown::Cancel
     } else {
-        TapDecision::Ignore
+        match on_disc {
+            Some(true) => TouchDown::Mark,
+            Some(false) => TouchDown::Close,
+            None => TouchDown::Ignore,
+        }
+    }
+}
+
+/// What the lift of a tap does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lift {
+    /// Not the end of a touch that began on the open menu: nothing runs, the menu stays.
+    Ignore,
+    /// Such a touch lifted beside the disc: the menu closes and nothing runs.
+    Close,
+    /// The menu closes and the action of this region runs.
+    Run(i32),
+}
+
+/// `region`: the region under the lift, negative beside the disc.
+fn lift_decision(closing: bool, armed: bool, touch_on_menu: bool, region: i32) -> Lift {
+    if closing || !armed || !touch_on_menu {
+        Lift::Ignore
+    } else if region < 0 {
+        Lift::Close
+    } else {
+        Lift::Run(region)
     }
 }
 
@@ -267,9 +292,12 @@ pub struct RadialWindow {
     active: ActiveOverlay,
     selected: i32,
     armed: bool,
-    /// A pen tap that arrived after `show_at_cursor` but before the first `configure`;
-    /// applied when the surface arms, dropped when the menu hides.
-    pending_tap: Option<Point>,
+    /// The host's record of the pen touching the screen.
+    contact: Arc<PenContact>,
+    /// `PenContact::changes` as it was when the current menu was asked to show.
+    contacts_at_show: u64,
+    /// The touch in progress began on the open menu.
+    touch_on_menu: bool,
     closing: bool,
 
     /// The host's `_latestHover`, shared with the host's `hover`.
@@ -290,7 +318,7 @@ impl RadialWindow {
     /// The `WPF` warm-up (`Prepare`, off-screen show, `_warmupLayers`) only
     /// pre-heats WPF's GPU caches and has no counterpart here.
     pub fn connect(
-        config: Config, latest_hover: Arc<AtomicU64>,
+        config: Config, latest_hover: Arc<AtomicU64>, contact: Arc<PenContact>,
     ) -> Result<(Self, Connection, EventQueue<Self>), String> {
         let conn = Connection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
         let (globals, mut event_queue) =
@@ -329,7 +357,9 @@ impl RadialWindow {
             active: fresh_overlay(),
             selected: -1,
             armed: false,
-            pending_tap: None,
+            contact,
+            contacts_at_show: 0,
+            touch_on_menu: false,
             closing: false,
             latest_hover,
             rendered_hover: hover_now,
@@ -369,7 +399,9 @@ impl RadialWindow {
 
     // ------------------------------------------------------------ show / hide
 
-    pub fn show_at_cursor(&mut self, p: Point) {
+    /// `contacts`: the `PenContact::changes` value the request was let through with.
+    pub fn show_at_cursor(&mut self, p: Point, contacts: u64) {
+        self.contacts_at_show = contacts;
 
         let mut outputs: Vec<(wl_output::WlOutput, OutputRect, i32)> = Vec::new();
         for output in self.output_state.outputs() {
@@ -432,6 +464,12 @@ impl RadialWindow {
             log::write("RADIAL", "wl_surface buffer scale unsupported");
         }
         layer.commit();
+        // Opening the pointing devices below takes time, and until the loop turns the
+        // request would wait in this process: the compositor gets the surface first, so the
+        // gap in which the menu is asked for but not on the screen is not widened by it.
+        if let Err(err) = self.conn.flush() {
+            log::write_err("RADIAL", "cannot send the menu to the compositor", &err);
+        }
         self.layer = Some(layer);
         self.dirty = true;
         // `InstallDismissHooks`, mouse half only: a Wayland client has no global
@@ -521,7 +559,7 @@ impl RadialWindow {
             return;
         }
         self.armed = false;
-        self.pending_tap = None;
+        self.touch_on_menu = false;
         self.stop_pointer_watch();
         self.reset_visual_state();
         // Dropping the layer surface unmaps it; a new one is created on the next show.
@@ -660,29 +698,44 @@ impl RadialWindow {
         }
     }
 
+    /// The region under a global logical point, negative beside the menu's disc.
+    fn region_under(&self, screen: Point) -> i32 {
+        self.to_surface(screen).map_or(-1, |(x, y)| region_at(x, y))
+    }
+
+    /// The pen began or stopped touching the screen; `at`: where it began, when known.
+    pub fn handle_pen_contact(&mut self, touching: bool, at: Option<Point>) {
+        if !touching {
+            self.touch_on_menu = false;
+            return;
+        }
+        let on_disc = at.map(|point| self.region_under(point) >= 0);
+        match touch_down_decision(self.closing, self.layer.is_some(), self.armed, on_disc) {
+            TouchDown::Ignore => {}
+            TouchDown::Cancel => {
+                log::write("RADIAL", "menu not shown: the pen touched the screen before it appeared");
+                self.hide_menu();
+            }
+            TouchDown::Mark => self.touch_on_menu = true,
+            TouchDown::Close => self.hide_menu(),
+        }
+    }
+
     /// Commits a pen tap using the HID pen coordinate in global logical pixels.
     /// This is the single authoritative path: selection is driven by the HID
     /// stream, not by pointer events, so it does not depend on the window being
     /// active or foreground.
     pub fn handle_pen_tap(&mut self, screen: Point) {
-        match tap_decision(self.closing, self.armed, self.layer.is_some()) {
-            TapDecision::Ignore => return,
-            TapDecision::Defer => {
-                self.pending_tap = Some(screen);
-                return;
+        let region = self.region_under(screen);
+        let touch_on_menu = std::mem::take(&mut self.touch_on_menu);
+        match lift_decision(self.closing, self.armed, touch_on_menu, region) {
+            Lift::Ignore => {}
+            Lift::Close => self.hide_menu(),
+            Lift::Run(region) => {
+                self.hide_menu();
+                self.execute_region(region, Some(screen));
             }
-            TapDecision::Handle => {}
         }
-
-        // Tap outside the window: dismiss.
-        let Some((x, y)) = self.to_surface(screen) else {
-            self.hide_menu();
-            return;
-        };
-
-        let region = region_at(x, y);
-        self.hide_menu();
-        self.execute_region(region, Some(screen));
     }
 
     /// Mouse path (`Surface_OnMouseLeftButtonDown`), for opening the menu from the
@@ -903,16 +956,17 @@ impl LayerShellHandler for RadialWindow {
         // First `configure` -> first frame, which starts the frame-callback chain.
         if !self.configured {
             self.configured = true;
-            // Hover and taps count only from here on: until the first configure the
-            // menu is not on screen (WPF's `Show()` is synchronous, so the original
-            // has no such gap).
-            self.armed = true;
-            // A tap that came in before the surface was configured counts now, as if
-            // the menu had been armed when it was shown.
-            if let Some(tap) = self.pending_tap.take() {
-                self.handle_pen_tap(tap);
+            // The menu is not on the screen until now (WPF's `Show()` is synchronous, so
+            // the original has no such gap). A pen that touched meanwhile, lifted or not,
+            // drew in the program below; its commands may still be behind this event, so
+            // the host's record is asked, and the menu does not appear.
+            if self.contact.changes() != self.contacts_at_show {
+                log::write("RADIAL", "menu not shown: the pen touched the screen before it appeared");
+                self.hide_menu();
                 return;
             }
+            // Hover and touches count only from here on.
+            self.armed = true;
             self.dirty = false;
             self.present(true, true);
         } else {
@@ -1006,16 +1060,57 @@ mod tests {
     }
 
     #[test]
-    fn a_tap_before_the_first_configure_is_deferred_not_lost() {
-        // hidden: not for the menu
-        assert_eq!(tap_decision(false, false, false), TapDecision::Ignore);
-        // shown, waiting for the first configure: kept
-        assert_eq!(tap_decision(false, false, true), TapDecision::Defer);
-        // armed: handled at once
-        assert_eq!(tap_decision(false, true, true), TapDecision::Handle);
-        // being disposed of: never
-        assert_eq!(tap_decision(true, false, true), TapDecision::Ignore);
-        assert_eq!(tap_decision(true, true, true), TapDecision::Ignore);
+    fn a_touch_before_the_menu_is_on_screen_cancels_it() {
+        for on_disc in [None, Some(true), Some(false)] {
+            assert_eq!(touch_down_decision(false, true, false, on_disc), TouchDown::Cancel);
+        }
+    }
+
+    #[test]
+    fn a_touch_beside_the_open_menu_closes_it() {
+        assert_eq!(touch_down_decision(false, true, true, Some(false)), TouchDown::Close);
+    }
+
+    #[test]
+    fn a_touch_on_the_disc_or_its_centre_is_marked() {
+        for (x, y) in [(CX, CY), (CX + OUTER - 2.0, CY)] {
+            let on_disc = Some(region_at(x, y) >= 0);
+            assert_eq!(touch_down_decision(false, true, true, on_disc), TouchDown::Mark);
+        }
+    }
+
+    #[test]
+    fn a_touch_of_unknown_place_neither_marks_nor_closes() {
+        assert_eq!(touch_down_decision(false, true, true, None), TouchDown::Ignore);
+    }
+
+    #[test]
+    fn a_lift_without_a_touch_on_the_menu_runs_nothing() {
+        assert_eq!(lift_decision(false, true, false, 2), Lift::Ignore);
+        assert_eq!(lift_decision(false, true, false, -1), Lift::Ignore);
+    }
+
+    #[test]
+    fn a_touch_on_the_menu_runs_the_region_it_is_lifted_from() {
+        assert_eq!(lift_decision(false, true, true, 2), Lift::Run(2));
+        assert_eq!(lift_decision(false, true, true, CENTER_REGION), Lift::Run(CENTER_REGION));
+    }
+
+    #[test]
+    fn a_touch_on_the_menu_lifted_beside_it_closes_and_runs_nothing() {
+        assert_eq!(lift_decision(false, true, true, -1), Lift::Close);
+    }
+
+    #[test]
+    fn a_hidden_or_closing_menu_ignores_the_pen() {
+        for on_disc in [None, Some(true), Some(false)] {
+            assert_eq!(touch_down_decision(false, false, false, on_disc), TouchDown::Ignore);
+            assert_eq!(touch_down_decision(true, true, true, on_disc), TouchDown::Ignore);
+            assert_eq!(touch_down_decision(true, true, false, on_disc), TouchDown::Ignore);
+        }
+        // hidden: never armed
+        assert_eq!(lift_decision(false, false, true, 2), Lift::Ignore);
+        assert_eq!(lift_decision(true, true, true, 2), Lift::Ignore);
     }
 
     #[test]

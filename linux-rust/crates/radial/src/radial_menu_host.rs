@@ -32,8 +32,9 @@ enum Command {
     /// asks for the menu began (see `RadialMenuHost::stamp`).
     Show(Point, u64),
     Tap(Point),
-    /// The pen began (true) or stopped touching the screen.
-    Contact(bool),
+    /// The pen began (true) or stopped touching the screen, and where it began when that
+    /// is known.
+    Contact(bool, Option<Point>),
     Close,
     Refresh(Box<Config>),
     Shutdown,
@@ -77,9 +78,41 @@ impl Sequence {
     }
 }
 
+/// Whether the pen touches the screen. The host owns it and every host thread it starts
+/// reads it, so a thread started again does not believe the pen is up.
+#[derive(Default)]
+pub struct PenContact {
+    /// The number of times the pen began or stopped touching: odd while it touches. One
+    /// read tells both whether it touches and, against an earlier one, whether it has since.
+    changes: AtomicU64,
+}
+
+impl PenContact {
+    /// Records the state; repeating the current one changes nothing.
+    pub(crate) fn set(&self, on: bool) {
+        // The error is the unchanged state, not a failure.
+        let _ = self.changes.try_update(Ordering::SeqCst, Ordering::SeqCst, |changes| {
+            (touches(changes) != on).then_some(changes + 1)
+        });
+    }
+
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes.load(Ordering::SeqCst)
+    }
+}
+
+/// Whether a value read from `PenContact::changes` means that the pen touches.
+fn touches(changes: u64) -> bool {
+    changes % 2 == 1
+}
+
+/// Why the menu is not shown under a touching pen.
+const TOUCHING: &str = "the pen touches the screen";
+
 pub struct RadialMenuHost {
     latest_hover: Arc<AtomicU64>,
     sequence: Arc<Sequence>,
+    contact: Arc<PenContact>,
     /// The configuration the current (or the next) host thread draws from.
     config: Mutex<Config>,
     worker: Mutex<Worker>,
@@ -89,8 +122,9 @@ impl RadialMenuHost {
     pub fn new(config: Config) -> Self {
         let latest_hover = Arc::new(AtomicU64::new(0));
         let sequence = Arc::new(Sequence::default());
-        let worker = start_worker(config.clone(), &latest_hover, &sequence);
-        Self { latest_hover, sequence, config: Mutex::new(config), worker: Mutex::new(worker) }
+        let contact = Arc::new(PenContact::default());
+        let worker = start_worker(config.clone(), &latest_hover, &sequence, &contact);
+        Self { latest_hover, sequence, contact, config: Mutex::new(config), worker: Mutex::new(worker) }
     }
 
     /// A number for "now" in the order of this host's requests. The caller takes one when
@@ -106,8 +140,14 @@ impl RadialMenuHost {
     }
 
     /// Shows the menu for a gesture that began at `stamp`; if `close` was asked for after
-    /// that, the menu is not shown.
+    /// that, or the pen touches the screen, the menu is not shown.
     pub fn show_from(&self, stamp: u64, at: Point) {
+        // Refused here as well as where it is applied: a touch that ends while the command
+        // waits in the channel must not let through a menu asked for under it.
+        if touches(self.contact.changes()) {
+            log::write("RADIAL", &format!("menu not shown: {TOUCHING}"));
+            return;
+        }
         self.post(Command::Show(at, stamp));
     }
 
@@ -116,16 +156,26 @@ impl RadialMenuHost {
         self.latest_hover.store(pack(point), Ordering::SeqCst);
     }
 
-    /// Commits a pen tap.
+    /// Commits a pen tap. The window runs an action for it only when the touch it ends
+    /// began on the open menu (see `contact`).
     pub fn tap(&self, point: Point) {
         self.post(Command::Tap(point));
     }
 
-    /// The pen began (true) or stopped touching the screen. Asked for in the order of the
-    /// reports, the lift after its `tap`: while the pen touches, the menu does not open, so a
-    /// tap can only commit a touch that began on the open menu.
-    pub fn contact(&self, touching: bool) {
-        self.post(Command::Contact(touching));
+    /// The pen began (`touching`) or stopped touching the screen. A touch-down carries its
+    /// point (global logical coordinates, as `tap`), or `None` while the place is not known,
+    /// and then a second call may bring it. The reader makes these calls one at a time, the
+    /// lift after the `tap` of the same touch.
+    ///
+    /// While the pen touches, a request to show the menu is refused (`show_from`, and again
+    /// where it is applied). The window cancels a menu that is not yet on the screen when the
+    /// pen touches; on an open one, a touch that begins beside it closes it, and only a touch
+    /// that began on it can run an action.
+    pub fn contact(&self, touching: bool, at: Option<Point>) {
+        // Recorded before the command is queued: whatever the host thread handles first
+        // already sees it.
+        self.contact.set(touching);
+        self.post(Command::Contact(touching, at));
     }
 
     pub fn close(&self) {
@@ -157,7 +207,7 @@ impl RadialMenuHost {
         if let Some(thread) = worker.thread.take() {
             let _ = thread.join();
         }
-        *worker = start_worker(lock(&self.config).clone(), &self.latest_hover, &self.sequence);
+        *worker = start_worker(lock(&self.config).clone(), &self.latest_hover, &self.sequence, &self.contact);
         if worker.sender.send(command).is_err() {
             log::write("RADIAL", "radial menu thread could not be started; command dropped");
         }
@@ -177,15 +227,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// draws the menu's tiles on its own, and what is sent to it meanwhile waits in the channel.
 /// (Waiting for it here would stop the caller - the UI thread, or the pen's reader thread -
 /// for as long as the compositor takes to answer.)
-fn start_worker(config: Config, latest_hover: &Arc<AtomicU64>, sequence: &Arc<Sequence>) -> Worker {
+fn start_worker(
+    config: Config, latest_hover: &Arc<AtomicU64>, sequence: &Arc<Sequence>, contact: &Arc<PenContact>,
+) -> Worker {
     let (sender, commands) = channel::channel::<Command>();
     let hover = Arc::clone(latest_hover);
     let sequence = Arc::clone(sequence);
+    let contact = Arc::clone(contact);
     let serving = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&serving);
     let spawned = std::thread::Builder::new()
         .name("SkyFeather.RadialMenu".to_string())
-        .spawn(move || thread_main(config, hover, sequence, commands, &flag));
+        .spawn(move || thread_main(config, hover, sequence, contact, commands, &flag));
     let thread = match spawned {
         Ok(handle) => Some(handle),
         Err(e) => {
@@ -224,10 +277,11 @@ pub(crate) fn unpack(packed: u64) -> Point {
 /// thread ends after reporting `Problem::RadialMenu`: the host starts a new one on the next
 /// request to show the menu, and the problem is cleared when a thread serves its loop.
 fn thread_main(
-    config: Config, latest_hover: Arc<AtomicU64>, sequence: Arc<Sequence>, commands: Channel<Command>,
-    serving: &AtomicBool,
+    config: Config, latest_hover: Arc<AtomicU64>, sequence: Arc<Sequence>, contact: Arc<PenContact>,
+    commands: Channel<Command>, serving: &AtomicBool,
 ) {
-    let (mut window, conn, event_queue) = match RadialWindow::connect(config, latest_hover) {
+    let connected = RadialWindow::connect(config, latest_hover, Arc::clone(&contact));
+    let (mut window, conn, event_queue) = match connected {
         Ok(connected) => connected,
         Err(e) => return unavailable(&format!("radial menu unavailable: {e}"), &e),
     };
@@ -242,10 +296,9 @@ fn thread_main(
         .insert(handle.clone())
         .map_err(|e| e.to_string())
         .and_then(|_| {
-            let mut touching = false;
             handle
                 .insert_source(commands, move |event, _, window| match event {
-                    Event::Msg(command) => apply(window, command, &signal, &sequence, &mut touching),
+                    Event::Msg(command) => apply(window, command, &signal, &sequence, &contact),
                     Event::Closed => signal.stop(),
                 })
                 .map(|_| ())
@@ -271,9 +324,9 @@ fn unavailable(log_text: &str, detail: &str) {
 }
 
 /// Why a `Show` of the gesture begun at `stamp` is not carried out; `None` when it is.
-fn refusal(sequence: &Sequence, stamp: u64, touching: bool) -> Option<&'static str> {
-    if touching {
-        Some("the pen touches the screen")
+fn refusal(sequence: &Sequence, stamp: u64, contacts: u64) -> Option<&'static str> {
+    if touches(contacts) {
+        Some(TOUCHING)
     } else if sequence.is_stale(stamp) {
         Some("the pen left range after the button went down")
     } else {
@@ -283,22 +336,23 @@ fn refusal(sequence: &Sequence, stamp: u64, touching: bool) -> Option<&'static s
 
 /// Executes one command on the window (the lambdas of `Show`, `Tap`, `Close`,
 /// `Refresh` and `Dispose`).
-fn apply(window: &mut RadialWindow, command: Command, signal: &LoopSignal, sequence: &Sequence, touching: &mut bool) {
+fn apply(window: &mut RadialWindow, command: Command, signal: &LoopSignal, sequence: &Sequence, contact: &PenContact) {
     match command {
         Command::Show(at, stamp) => {
-            if let Some(why) = refusal(sequence, stamp, *touching) {
+            // Read once: the window compares this same value when the menu appears, so no
+            // touch falls between the check and the window.
+            let contacts = contact.changes();
+            if let Some(why) = refusal(sequence, stamp, contacts) {
                 log::write("RADIAL", &format!("menu not shown: {why}"));
                 return;
             }
             window.hide_menu();
-            window.show_at_cursor(at);
+            window.show_at_cursor(at, contacts);
             window.start_hover_rendering();
         }
-        Command::Tap(point) => {
-            window.stop_hover_rendering();
-            window.handle_pen_tap(point);
-        }
-        Command::Contact(on) => *touching = on,
+        // The hover rendering stops only if the tap takes the menu down (`hide_menu`).
+        Command::Tap(point) => window.handle_pen_tap(point),
+        Command::Contact(touching, at) => window.handle_pen_contact(touching, at),
         Command::Close => {
             window.stop_hover_rendering();
             window.hide_menu();
@@ -344,8 +398,41 @@ mod tests {
     #[test]
     fn the_menu_opens_only_for_a_pen_above_the_screen() {
         let sequence = Sequence::default();
-        assert!(refusal(&sequence, sequence.next(), true).is_some());
-        assert!(refusal(&sequence, sequence.next(), false).is_none());
+        let contact = PenContact::default();
+        assert!(refusal(&sequence, sequence.next(), contact.changes()).is_none());
+        contact.set(true);
+        assert!(refusal(&sequence, sequence.next(), contact.changes()).is_some());
+        contact.set(false);
+        assert!(refusal(&sequence, sequence.next(), contact.changes()).is_none());
+    }
+
+    #[test]
+    fn repeating_the_contact_state_changes_nothing() {
+        let contact = PenContact::default();
+        contact.set(false);
+        assert_eq!(contact.changes(), 0);
+        contact.set(true);
+        let down = contact.changes();
+        contact.set(true);
+        assert_eq!(contact.changes(), down);
+    }
+
+    #[test]
+    fn a_touch_and_lift_between_two_reads_is_seen() {
+        let contact = PenContact::default();
+        let before = contact.changes();
+        contact.set(true);
+        contact.set(false);
+        assert_ne!(contact.changes(), before);
+        assert!(!touches(contact.changes()));
+    }
+
+    #[test]
+    fn a_new_reader_of_the_contact_sees_the_current_state() {
+        let contact = Arc::new(PenContact::default());
+        contact.set(true);
+        let started_later = Arc::clone(&contact);
+        assert!(touches(started_later.changes()));
     }
 
     #[test]
@@ -362,7 +449,7 @@ mod tests {
     fn only_a_show_starts_a_new_thread() {
         assert!(asks_for_new_thread(&Command::Show(Point::new(0, 0), 1)));
         assert!(!asks_for_new_thread(&Command::Close));
-        assert!(!asks_for_new_thread(&Command::Contact(true)));
+        assert!(!asks_for_new_thread(&Command::Contact(true, Some(Point::new(0, 0)))));
         assert!(!asks_for_new_thread(&Command::Tap(Point::new(0, 0))));
         assert!(!asks_for_new_thread(&Command::Refresh(Box::default())));
         assert!(!asks_for_new_thread(&Command::Shutdown));

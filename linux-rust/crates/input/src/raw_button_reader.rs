@@ -12,6 +12,7 @@
 //! own decode state and its own screen mapping; reports are parsed at the
 //! offsets and masks the layout describes.
 
+use crate::button_gesture::ButtonChange;
 use crate::pen_screen_mapper;
 use sky_feather_base::health::{self, Problem};
 use sky_feather_base::localization::t;
@@ -24,6 +25,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 /// One decoded digitizer sample: position in the panel's raw units, raw
 /// pressure and the layout's full-scale pressure. Used for the live readout.
@@ -35,13 +37,18 @@ pub struct PenData {
     pub max_pressure: i32,
 }
 
-/// The events of the original, called on the reader threads.
+/// The events of the original, called on the reader threads (and by whoever stops or releases
+/// a digitizer). All but `status_changed` are called under the locks of the reader, so that they
+/// are heard in the order in which they were decided: a handler only posts to a queue, sets an
+/// atomic or takes a short lock of its own, never waits and never comes back into the reader.
 pub struct Handlers {
     /// Pen tip left the screen (commit on release), at the latest pen point.
     pub pen_tapped: Box<dyn Fn(Point) + Send + Sync>,
     /// The pen began (true) or stopped touching the screen. True comes before a button change
-    /// of the same report, false after the tap that the lift makes.
-    pub pen_contact_changed: Box<dyn Fn(bool) + Send + Sync>,
+    /// of the same report, false after the tap that the lift makes. True with a point is the
+    /// touch-down and where it was; true with `None` means the pen touches and the place is not
+    /// known (yet); it may be followed by one with the point.
+    pub pen_contact_changed: Box<dyn Fn(bool, Option<Point>) + Send + Sync>,
     /// Pen moved while hovering.
     pub pen_moved: Box<dyn Fn(Point) + Send + Sync>,
     pub pen_data_changed: Box<dyn Fn(PenData) + Send + Sync>,
@@ -51,20 +58,23 @@ pub struct Handlers {
     /// The pen is in range of no digitizer any more. Used to dismiss the radial
     /// menu.
     pub pen_left_range: Box<dyn Fn() + Send + Sync>,
-    pub side_button_changed: Box<dyn Fn(i32, bool, Point) + Send + Sync>,
+    /// The last argument is when the report was read, not when the button's news arrives.
+    pub side_button_changed: Box<dyn Fn(i32, ButtonChange, Point, Instant) + Send + Sync>,
     pub status_changed: Box<dyn Fn(String) + Send + Sync>,
 }
 
-/// What one report produced; collected under the state lock and dispatched
-/// after it is released.
+/// What one report produced; collected and dispatched under the digitizer's lock.
 #[derive(Clone)]
 enum Event {
     PenMoved(Point),
     PenData(PenData),
     InRange(TabletId, bool),
-    SideButton(i32, bool, Point),
+    /// The buttons this digitizer claims, a level; `Buttons::put_edges` turns it into changes.
+    Buttons([bool; 2]),
+    SideButton(i32, ButtonChange, Point),
     PenTapped(Point),
-    Contact(TabletId, bool),
+    /// A level while the pen touches, with the place if it is known; false once, at the lift.
+    Contact(TabletId, bool, Option<Point>),
 }
 
 /// The decode state of one digitizer.
@@ -73,6 +83,8 @@ struct DigitizerState {
     layout: PenReportLayout,
     button0: bool,
     button1: bool,
+    /// The buttons down here that count as claimed: their press was seen with a point.
+    held: [bool; 2],
     tip: bool,
     moved_x: i32,
     moved_y: i32,
@@ -91,6 +103,7 @@ impl DigitizerState {
             layout,
             button0: false,
             button1: false,
+            held: [false; 2],
             tip: false,
             moved_x: i32::MIN,
             moved_y: i32::MIN,
@@ -111,20 +124,16 @@ impl DigitizerState {
     fn release_tip(&mut self, events: &mut Vec<Event>) {
         if self.tip {
             self.tip = false;
-            events.push(Event::Contact(self.id, false));
+            events.push(Event::Contact(self.id, false, None));
         }
     }
 
+    /// Nobody let these buttons go: no report says what they do now.
     fn release_buttons(&mut self, events: &mut Vec<Event>) {
-        let point = self.last_pen_point.unwrap_or_default();
-        if self.button0 {
-            self.button0 = false;
-            events.push(Event::SideButton(0, false, point));
-        }
-        if self.button1 {
-            self.button1 = false;
-            events.push(Event::SideButton(1, false, point));
-        }
+        self.button0 = false;
+        self.button1 = false;
+        self.held = [false; 2];
+        events.push(Event::Buttons(self.held));
     }
 
     /// False when `map` ignored the point (the digitizer's input is ignored); a
@@ -152,46 +161,35 @@ impl DigitizerState {
     }
 
     fn update_tip(&mut self, down: bool, events: &mut Vec<Event>) {
-        if down == self.tip {
-            return;
-        }
-        self.tip = down;
+        let was_down = std::mem::replace(&mut self.tip, down);
         // Commit on release, not on press. If we acted on tip-down and closed the
         // overlay, the pen was still physically touching: the following contact
         // reports then landed on the window underneath and it began a drag-drop
         // (the blue move/copy cursor). Holding the commit until tip-up keeps the
         // whole press over our overlay, so nothing leaks to the app below.
         if down {
-            events.push(Event::Contact(self.id, true));
-        } else {
+            // In every report, so a touch that was released or rejected meanwhile is known again.
+            events.push(Event::Contact(self.id, true, self.last_pen_point));
+        } else if was_down {
             if let Some(point) = self.last_pen_point {
                 events.push(Event::PenTapped(point));
             }
-            events.push(Event::Contact(self.id, false));
+            events.push(Event::Contact(self.id, false, None));
         }
     }
 
     fn update_buttons(&mut self, button0: bool, button1: bool, events: &mut Vec<Event>) {
+        // A claim is decided at the press and lasts as long as the press does.
+        let placed = self.last_pen_point.is_some();
         if button0 != self.button0 {
             self.button0 = button0;
-            if button0 {
-                if let Some(point) = self.last_pen_point {
-                    events.push(Event::SideButton(0, true, point));
-                }
-            } else {
-                events.push(Event::SideButton(0, false, self.last_pen_point.unwrap_or_default()));
-            }
+            self.held[0] = button0 && placed;
         }
         if button1 != self.button1 {
             self.button1 = button1;
-            if button1 {
-                if let Some(point) = self.last_pen_point {
-                    events.push(Event::SideButton(1, true, point));
-                }
-            } else {
-                events.push(Event::SideButton(1, false, self.last_pen_point.unwrap_or_default()));
-            }
+            self.held[1] = button1 && placed;
         }
+        events.push(Event::Buttons(self.held));
     }
 
     /// Decodes one report (the loop body of the original's WndProc). `map` turns a
@@ -278,39 +276,127 @@ pub trait DigitizerArbiter: Send {
     fn admit(&mut self, id: TabletId, in_range: Option<bool>) -> bool;
     /// `id` stopped (removed, died or reconfigured): it no longer owns anything.
     fn forget(&mut self, id: TabletId);
+    /// Who owns the pen now.
+    fn owner(&self) -> Option<TabletId>;
 }
 
-/// Drops what a rejected report would tap, move or show; range changes pass. The buttons are
-/// [`Shared::merge_buttons`]' business.
+/// Drops what a rejected report would tap, move or show; range changes pass. A touch stays,
+/// without its place: this digitizer knows that the pen touches, not where. The buttons are
+/// [`Buttons::merge`]'s business.
 fn filter_rejected(events: &mut Vec<Event>) {
-    events.retain(|event| {
-        !matches!(event, Event::PenMoved(_) | Event::PenData(_) | Event::PenTapped(_))
+    events.retain_mut(|event| match event {
+        Event::PenMoved(_) | Event::PenData(_) | Event::PenTapped(_) => false,
+        Event::Contact(_, _, point) => {
+            *point = None;
+            true
+        }
+        _ => true,
     });
+}
+
+/// Where a digitizer's claims come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Claims {
+    /// A report; `placed` when its digitizer has a point, which a press needs.
+    Report { placed: bool },
+    /// A release made up for a digitizer that stopped, died or slept: no report says so.
+    MadeUp,
 }
 
 #[derive(Default)]
 struct Buttons {
-    /// What each digitizer reports as down, whether or not it owns the pen.
+    /// The buttons each digitizer claims as down, whether or not it owns the pen.
     reported: HashSet<(TabletId, i32)>,
     /// The buttons whose press was passed on and whose release was not yet.
     down: HashSet<i32>,
 }
 
+impl Buttons {
+    /// Makes one button of what several digitizers claim: near the hinge both see the same pen.
+    /// What is down is derived anew each time; returns the differences, `true` for a press.
+    ///
+    /// 1. The claims of `id` are set to `claims`. They are a level that every report renews:
+    ///    rule 2 may drop the claim of a digitizer that is alive and right, when the owner is
+    ///    one sample behind, and its next report brings the claim back.
+    /// 2. A report of the `owner` that does not claim a button saw it up: the claims of all
+    ///    others on it are dropped.
+    /// 3. A button is down when the owner claims it; while nobody owns the pen (the handover,
+    ///    or one digitizer without an arbiter), when any digitizer claims it.
+    /// 4. What became down is a press, passed on only by a report with a point (else the next
+    ///    such report brings it); what is down no more is a release.
+    ///
+    /// One case stays open on purpose: a digitizer that stays in range for ever without any
+    /// report cannot be told from a hovering pen without a timer, so its claim still counts
+    /// while nobody owns the pen.
+    fn merge(&mut self, id: TabletId, claims: [bool; 2], owner: Option<TabletId>, from: Claims) -> Vec<(i32, bool)> {
+        let mut edges = Vec::new();
+        for (button, claimed) in (0..).zip(claims) {
+            if claimed {
+                self.reported.insert((id, button));
+            } else {
+                self.reported.remove(&(id, button));
+                if owner == Some(id) && from != Claims::MadeUp {
+                    self.reported.retain(|&(_, held)| held != button);
+                }
+            }
+            let down = self.reported.iter().any(|&(by, held)| held == button && owner.is_none_or(|owner| owner == by));
+            if !down {
+                if self.down.remove(&button) {
+                    edges.push((button, false));
+                }
+            } else if from == (Claims::Report { placed: true }) && self.down.insert(button) {
+                edges.push((button, true));
+            }
+        }
+        edges
+    }
+
+    /// Replaces, where it stands, the level event of `id` by the changes it makes, at `point`.
+    fn put_edges(&mut self, id: TabletId, owner: Option<TabletId>, from: Claims, point: Point, events: &mut Vec<Event>) {
+        let level = events.iter().enumerate().find_map(|(at, event)| match event {
+            Event::Buttons(claims) => Some((at, *claims)),
+            _ => None,
+        });
+        let Some((at, claims)) = level else { return };
+        let release = if from == Claims::MadeUp { ButtonChange::Cancelled } else { ButtonChange::Up };
+        let edges = self.merge(id, claims, owner, from).into_iter().map(|(button, press)| {
+            Event::SideButton(button, if press { ButtonChange::Down } else { release }, point)
+        });
+        events.splice(at..=at, edges);
+    }
+}
+
+/// What the digitizers say of the one pen.
+#[derive(Default)]
+struct Pen {
+    /// The digitizers that currently see the pen.
+    in_range: HashSet<TabletId>,
+    /// The digitizers the pen touches.
+    touching: HashSet<TabletId>,
+    /// The digitizer whose point of this touch was passed on.
+    placed_by: Option<TabletId>,
+    /// The side buttons of the one pen (see `Buttons::merge`).
+    buttons: Buttons,
+    /// Set only when several digitizers see the pen; `None` passes every event.
+    arbiter: Option<Box<dyn DigitizerArbiter>>,
+}
+
+// Lock order: `Inner::running` -> a digitizer's state -> `Shared::pen` -> whatever a handler
+// takes for a moment (the config, the menu host's channel). Nothing takes them the other way round.
 struct Shared {
     handlers: Handlers,
-    /// The digitizers that currently see the pen.
-    in_range: Mutex<HashSet<TabletId>>,
-    /// The digitizers the pen touches.
-    touching: Mutex<HashSet<TabletId>>,
-    /// The side buttons of the one pen (see `merge_buttons`).
-    buttons: Mutex<Buttons>,
+    /// One lock for all of it, held while the handlers are called: the order in which it was
+    /// decided is the order in which they hear it.
+    pen: Mutex<Pen>,
     /// Per hidraw node: the digitizer's keyword and whether the node reads.
     status: Mutex<NodeStatus>,
-    /// Set only when several digitizers see the pen; `None` passes every event.
-    arbiter: Mutex<Option<Box<dyn DigitizerArbiter>>>,
 }
 
 impl Shared {
+    fn pen(&self) -> MutexGuard<'_, Pen> {
+        self.pen.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Records the state of one node (`None` removes it) and, when that changed
     /// anything, reports the status of all of them.
     fn set_node_status(&self, node: &Path, keyword: &str, ok: Option<bool>) {
@@ -362,58 +448,67 @@ impl Shared {
         }
     }
 
-    /// Lets the arbiter, if one is set, drop the events of a report of `id` it rejects.
-    fn arbitrate(&self, id: TabletId, events: &mut Vec<Event>) {
-        let mut arbiter = self.arbiter.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(arbiter) = arbiter.as_mut() else {
-            self.merge_buttons(id, true, events);
-            return;
-        };
+    /// One report of the digitizer of `state`, read at `at`: decoded and delivered under its
+    /// lock, so no release of it can come between the two.
+    fn take_report(
+        &self,
+        state: &Mutex<DigitizerState>,
+        report: &[u8],
+        map: &dyn Fn(i32, i32) -> Option<Point>,
+        at: Instant,
+        events: &mut Vec<Event>,
+    ) {
+        let mut state = lock(state);
+        state.process_report(report, map, events);
+        let mut pen = self.pen();
+        Self::arbitrate(&mut pen, state.id, state.last_pen_point, events);
+        self.dispatch(&mut pen, events, at);
+    }
+
+    /// Releases what the digitizer of `state` still holds and delivers that under its lock: it
+    /// is `gone` (stopped or died), or else the machine woke from suspend.
+    fn take_release(&self, state: &Mutex<DigitizerState>, gone: bool, events: &mut Vec<Event>) {
+        let mut state = lock(state);
+        if gone {
+            state.release(events);
+        } else {
+            state.release_buttons(events);
+            state.release_tip(events);
+        }
+        let mut pen = self.pen();
+        // Before the owner is asked: what a dead owner claimed or not does not count.
+        if gone {
+            if let Some(arbiter) = pen.arbiter.as_mut() {
+                arbiter.forget(state.id);
+            }
+        }
+        let owner = pen.arbiter.as_ref().and_then(|arbiter| arbiter.owner());
+        pen.buttons.put_edges(state.id, owner, Claims::MadeUp, state.last_pen_point.unwrap_or_default(), events);
+        self.dispatch(&mut pen, events, Instant::now());
+    }
+
+    /// Lets the arbiter, if one is set, drop the events of a report of `id` it rejects, and
+    /// merges the buttons. `point` is where `id` last saw the pen.
+    fn arbitrate(pen: &mut Pen, id: TabletId, point: Option<Point>, events: &mut Vec<Event>) {
         let in_range = events.iter().rev().find_map(|event| match event {
             Event::InRange(event_id, on) if *event_id == id => Some(*on),
             _ => None,
         });
-        let admitted = arbiter.admit(id, in_range);
-        self.merge_buttons(id, admitted, events);
+        let admitted = match pen.arbiter.as_mut() {
+            Some(arbiter) => arbiter.admit(id, in_range),
+            None => true,
+        };
         if !admitted {
             filter_rejected(events);
         }
-    }
-
-    /// Makes one button of what several digitizers report: near the hinge both see the same pen.
-    /// It goes down with the first press that is `admitted` and up when no digitizer reports it
-    /// down any more, so a hold goes on while the pen crosses from one screen to the other,
-    /// whichever of them reported the press first.
-    fn merge_buttons(&self, id: TabletId, admitted: bool, events: &mut Vec<Event>) {
-        let mut buttons = self.buttons.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Buttons { reported, down } = &mut *buttons;
-        events.retain(|event| match event {
-            Event::SideButton(button, true, _) => {
-                reported.insert((id, *button));
-                admitted && down.insert(*button)
-            }
-            Event::SideButton(button, false, _) => {
-                reported.remove(&(id, *button));
-                !reported.iter().any(|(_, held)| held == button) && down.remove(button)
-            }
-            _ => true,
-        });
-    }
-
-    /// What a digitizer that stops, dies or wakes from suspend still held.
-    fn deliver_release(&self, id: TabletId, events: &mut Vec<Event>) {
-        self.merge_buttons(id, false, events);
-        self.dispatch(events);
-    }
-
-    /// Tells the arbiter, if one is set, that `id` stopped.
-    fn forget(&self, id: TabletId) {
-        self.forget_all(&[id]);
+        let owner = pen.arbiter.as_ref().and_then(|arbiter| arbiter.owner());
+        let from = Claims::Report { placed: point.is_some() };
+        pen.buttons.put_edges(id, owner, from, point.unwrap_or_default(), events);
     }
 
     /// Tells the arbiter, if one is set, that every digitizer of `ids` stopped reporting.
     fn forget_all(&self, ids: &[TabletId]) {
-        if let Some(arbiter) = self.arbiter.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
+        if let Some(arbiter) = self.pen().arbiter.as_mut() {
             for &id in ids {
                 arbiter.forget(id);
             }
@@ -424,28 +519,24 @@ impl Shared {
     /// quiet in range never reports out of range). Clears the set and, if the pen was in range,
     /// reports that it left, so what the pen opened (the radial menu) closes.
     fn reset_range(&self) {
-        let was_in_range = {
-            let mut set = self.in_range.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let was = !set.is_empty();
-            set.clear();
-            was
-        };
+        let mut pen = self.pen();
+        let was_in_range = !pen.in_range.is_empty();
+        pen.in_range.clear();
         if was_in_range {
             (self.handlers.pen_left_range)();
         }
     }
 
-    fn dispatch(&self, events: &mut Vec<Event>) {
+    /// Calls the handlers; `pen` is the guard of `Shared::pen`, `at` when the events happened.
+    fn dispatch(&self, pen: &mut Pen, events: &mut Vec<Event>, at: Instant) {
         let handlers = &self.handlers;
         for event in events.drain(..) {
             match event {
                 Event::PenMoved(point) => (handlers.pen_moved)(point),
                 Event::PenData(data) => (handlers.pen_data_changed)(data),
                 Event::InRange(id, on) => {
-                    let (entered, left) = {
-                        let mut set = self.in_range.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        (on && !set.contains(&id), range_left(&mut set, id, on))
-                    };
+                    let entered = on && !pen.in_range.contains(&id);
+                    let left = range_left(&mut pen.in_range, id, on);
                     if entered {
                         (handlers.pen_entered_range)();
                     }
@@ -453,17 +544,27 @@ impl Shared {
                         (handlers.pen_left_range)();
                     }
                 }
-                Event::SideButton(index, down, point) => (handlers.side_button_changed)(index, down, point),
+                // Replaced by its changes before anything is dispatched.
+                Event::Buttons(_) => {}
+                Event::SideButton(index, change, point) => (handlers.side_button_changed)(index, change, point, at),
                 Event::PenTapped(point) => (handlers.pen_tapped)(point),
-                Event::Contact(id, on) => {
-                    let changed = {
-                        let mut set = self.touching.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let before = set.is_empty();
-                        if on { set.insert(id) } else { set.remove(&id) };
-                        set.is_empty() != before
-                    };
-                    if changed {
-                        (handlers.pen_contact_changed)(on);
+                Event::Contact(id, true, point) => {
+                    let first = pen.touching.is_empty();
+                    pen.touching.insert(id);
+                    if first || (point.is_some() && pen.placed_by.is_none()) {
+                        if point.is_some() {
+                            pen.placed_by = Some(id);
+                        }
+                        (handlers.pen_contact_changed)(true, point);
+                    }
+                }
+                Event::Contact(id, false, _) => {
+                    let removed = pen.touching.remove(&id);
+                    if pen.placed_by == Some(id) {
+                        pen.placed_by = None;
+                    }
+                    if removed && pen.touching.is_empty() {
+                        (handlers.pen_contact_changed)(false, None);
                     }
                 }
             }
@@ -556,10 +657,7 @@ impl Digitizer {
         for node in &self.binding.nodes {
             shared.set_node_status(node, &self.binding.device_keyword, None);
         }
-        let mut events = Vec::new();
-        lock(&self.state).release(&mut events);
-        shared.deliver_release(self.binding.id, &mut events);
-        shared.forget(self.binding.id);
+        shared.take_release(&self.state, true, &mut Vec::new());
     }
 }
 
@@ -590,13 +688,7 @@ impl Inner {
         let ids: Vec<TabletId> = running.iter().map(|digitizer| digitizer.binding.id).collect();
         self.shared.forget_all(&ids);
         for digitizer in running.iter_mut() {
-            let mut events = Vec::new();
-            {
-                let mut state = lock(&digitizer.state);
-                state.release_buttons(&mut events);
-                state.release_tip(&mut events);
-            }
-            self.shared.deliver_release(digitizer.binding.id, &mut events);
+            self.shared.take_release(&digitizer.state, false, &mut Vec::new());
             digitizer.revive(&self.shared);
         }
     }
@@ -611,11 +703,8 @@ impl RawButtonReader {
         let inner = Arc::new(Inner {
             shared: Arc::new(Shared {
                 handlers,
-                in_range: Mutex::new(HashSet::new()),
-                touching: Mutex::new(HashSet::new()),
-                buttons: Mutex::default(),
+                pen: Mutex::default(),
                 status: Mutex::new(HashMap::new()),
-                arbiter: Mutex::new(None),
             }),
             running: Mutex::new(Vec::new()),
         });
@@ -634,7 +723,7 @@ impl RawButtonReader {
     /// Sets (or with `None` removes) the arbiter that decides which digitizer's
     /// input counts when several see the pen. Without one every event passes.
     pub fn set_arbiter(&self, arbiter: Option<Box<dyn DigitizerArbiter>>) {
-        *self.inner.shared.arbiter.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = arbiter;
+        self.inner.shared.pen().arbiter = arbiter;
     }
 
     /// Binds the reader to the given digitizers. A digitizer whose binding is unchanged
@@ -718,6 +807,12 @@ fn read_node(shared: &Shared, state: &Mutex<DigitizerState>, node: &Path, keywor
     log::write("RAW-PEN", &format!("Reading hidraw node {} ({keyword})", node.display()));
     shared.set_node_status(node, keyword, Some(true));
 
+    // A state keeps its digitizer and layout for its whole life.
+    let (id, layout) = {
+        let state = lock(state);
+        (state.id, state.layout)
+    };
+    let map = |x: i32, y: i32| pen_screen_mapper::map(id, x, y, layout.max_x, layout.max_y);
     let mut buffer = [0u8; 4096];
     let mut events = Vec::new();
     loop {
@@ -744,15 +839,8 @@ fn read_node(shared: &Shared, state: &Mutex<DigitizerState>, node: &Path, keywor
             }
             Ok(length) => {
                 // One read() returns exactly one report.
-                let id = {
-                    let mut state = lock(state);
-                    let (id, layout) = (state.id, state.layout);
-                    let map = |x: i32, y: i32| pen_screen_mapper::map(id, x, y, layout.max_x, layout.max_y);
-                    state.process_report(&buffer[..length], &map, &mut events);
-                    id
-                };
-                shared.arbitrate(id, &mut events);
-                shared.dispatch(&mut events);
+                let at = Instant::now();
+                shared.take_report(state, &buffer[..length], &map, at, &mut events);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => {
@@ -762,13 +850,7 @@ fn read_node(shared: &Shared, state: &Mutex<DigitizerState>, node: &Path, keywor
         }
     }
     shared.set_node_status(node, keyword, status_after_exit(node.exists()));
-    let id = {
-        let mut state = lock(state);
-        state.release(&mut events);
-        state.id
-    };
-    shared.deliver_release(id, &mut events);
-    shared.forget(id);
+    shared.take_release(state, true, &mut events);
 }
 
 #[cfg(test)]
@@ -777,6 +859,8 @@ mod tests {
     use sky_feather_base::pens::{PenCapabilities, PenProfileSource};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{OnceLock, TryLockError, Weak};
+    use std::time::Duration;
 
     const A: TabletId = TabletId::new(0x04F3, 0x4063);
     const B: TabletId = TabletId::new(0x04F3, 0x4068);
@@ -844,12 +928,12 @@ mod tests {
     #[test]
     fn disabled_output_suppresses_press_tap_and_move() {
         let events = run(&|_, _| None);
-        assert!(!events.iter().any(|e| matches!(e, Event::SideButton(_, true, _))));
+        assert!(!events.iter().any(|e| matches!(e, Event::Buttons([true, _] | [_, true]))));
         assert!(!events.iter().any(|e| matches!(e, Event::PenTapped(_))));
         assert!(!events.iter().any(|e| matches!(e, Event::PenMoved(_))));
 
         let events = run(&|x, y| Some(Point::new(x, y)));
-        assert!(events.iter().any(|e| matches!(e, Event::SideButton(0, true, _))));
+        assert!(events.iter().any(|e| matches!(e, Event::Buttons([true, _]))));
         assert!(events.iter().any(|e| matches!(e, Event::PenTapped(_))));
         assert!(events.iter().any(|e| matches!(e, Event::PenMoved(_))));
     }
@@ -892,26 +976,84 @@ mod tests {
         fn forget(&mut self, id: TabletId) {
             self.0.lock().unwrap().push(id);
         }
+        fn owner(&self) -> Option<TabletId> {
+            None
+        }
     }
 
     fn shared(statuses: Arc<Mutex<Vec<String>>>) -> Shared {
         Shared {
             handlers: Handlers {
                 pen_tapped: Box::new(|_| {}),
-                pen_contact_changed: Box::new(|_| {}),
+                pen_contact_changed: Box::new(|_, _| {}),
                 pen_moved: Box::new(|_| {}),
                 pen_data_changed: Box::new(|_| {}),
                 pen_entered_range: Box::new(|| {}),
                 pen_left_range: Box::new(|| {}),
-                side_button_changed: Box::new(|_, _, _| {}),
+                side_button_changed: Box::new(|_, _, _, _| {}),
                 status_changed: Box::new(move |text| statuses.lock().unwrap().push(text)),
             },
-            in_range: Mutex::new(HashSet::new()),
-            touching: Mutex::new(HashSet::new()),
-            buttons: Mutex::default(),
+            pen: Mutex::default(),
             status: Mutex::new(HashMap::new()),
-            arbiter: Mutex::new(None),
         }
+    }
+
+    fn screen(x: i32, y: i32) -> Option<Point> {
+        Some(Point::new(x, y))
+    }
+
+    /// Feeds one report the way a reader thread does.
+    fn feed(shared: &Shared, state: &Mutex<DigitizerState>, bits: u8) {
+        shared.take_report(state, &report(bits), &screen, Instant::now(), &mut Vec::new());
+    }
+
+    fn state(id: TabletId) -> Mutex<DigitizerState> {
+        Mutex::new(DigitizerState::new(id, layout(6144.0)))
+    }
+
+    fn deliver(shared: &Shared, events: &[Event]) {
+        shared.dispatch(&mut shared.pen(), &mut events.to_vec(), Instant::now());
+    }
+
+    /// A running digitizer without nodes: nothing reports unless the test feeds its state.
+    fn idle_digitizer(state: Arc<Mutex<DigitizerState>>) -> Digitizer {
+        let (stop_reader, stop_writer) = std::io::pipe().unwrap();
+        Digitizer {
+            binding: PenInputBinding { nodes: Vec::new(), ..binding(0x4063, "/dev/hidraw0", 6144.0) },
+            state,
+            stop: Some(stop_writer),
+            stop_reader,
+            readers: Vec::new(),
+        }
+    }
+
+    /// Admits only the digitizer that owns the pen.
+    struct Owner(Arc<Mutex<TabletId>>);
+
+    impl DigitizerArbiter for Owner {
+        fn admit(&mut self, id: TabletId, _in_range: Option<bool>) -> bool {
+            *self.0.lock().unwrap() == id
+        }
+        fn forget(&mut self, _id: TabletId) {}
+        fn owner(&self) -> Option<TabletId> {
+            Some(*self.0.lock().unwrap())
+        }
+    }
+
+    type Calls<T> = Arc<Mutex<Vec<T>>>;
+
+    fn record_buttons(shared: &mut Shared) -> Calls<(i32, ButtonChange)> {
+        let calls: Calls<(i32, ButtonChange)> = Arc::default();
+        let seen = Arc::clone(&calls);
+        shared.handlers.side_button_changed = Box::new(move |button, change, _, _| seen.lock().unwrap().push((button, change)));
+        calls
+    }
+
+    fn record_contacts(shared: &mut Shared) -> Calls<(bool, Option<Point>)> {
+        let calls: Calls<(bool, Option<Point>)> = Arc::default();
+        let seen = Arc::clone(&calls);
+        shared.handlers.pen_contact_changed = Box::new(move |on, at| seen.lock().unwrap().push((on, at)));
+        calls
     }
 
     #[test]
@@ -926,19 +1068,14 @@ mod tests {
         shared.reset_range();
         assert_eq!(left.load(Ordering::SeqCst), 0);
         // Two digitizers that saw the pen when the machine went to sleep: one report, set empty.
-        {
-            let mut set = shared.in_range.lock().unwrap();
-            set.insert(A);
-            set.insert(B);
-        }
+        shared.pen().in_range.extend([A, B]);
         shared.reset_range();
         assert_eq!(left.load(Ordering::SeqCst), 1);
-        assert!(shared.in_range.lock().unwrap().is_empty());
+        assert!(shared.pen().in_range.is_empty());
         shared.reset_range();
         assert_eq!(left.load(Ordering::SeqCst), 1);
         // A digitizer that reports the pen after waking starts from an empty set, so leaving closes again.
-        let mut events = vec![Event::InRange(A, true), Event::InRange(A, false)];
-        shared.dispatch(&mut events);
+        deliver(&shared, &[Event::InRange(A, true), Event::InRange(A, false)]);
         assert_eq!(left.load(Ordering::SeqCst), 2);
     }
 
@@ -951,7 +1088,7 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
         });
         let after = |events: &[Event]| {
-            shared.dispatch(&mut events.to_vec());
+            deliver(&shared, events);
             entered.load(Ordering::SeqCst)
         };
         // A digitizer that never saw the pen reports out of range: nothing.
@@ -975,57 +1112,51 @@ mod tests {
         shared.handlers.pen_left_range = Box::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
         });
-        let map = |x: i32, y: i32| Some(Point::new(x, y));
         // One digitizer with the real decode state; every report is fed the way a reader does.
-        let mut state = DigitizerState::new(A, layout(6144.0));
-        let mut feed = |bits: u8| {
-            let mut events = Vec::new();
-            state.process_report(&report(bits), &map, &mut events);
-            shared.dispatch(&mut events);
-        };
+        let state = state(A);
+        let feed = |bits: u8| feed(&shared, &state, bits);
         feed(0x20); // hovering in range
-        assert!(shared.in_range.lock().unwrap().contains(&A));
+        assert!(shared.pen().in_range.contains(&A));
         shared.reset_range(); // the machine resumed; the pen still hovers
         assert_eq!(left.load(Ordering::SeqCst), 1);
         feed(0x22); // the side button goes down: the report announces the pen in range again
-        assert!(shared.in_range.lock().unwrap().contains(&A));
+        assert!(shared.pen().in_range.contains(&A));
         feed(0x00); // the pen leaves
         assert_eq!(left.load(Ordering::SeqCst), 2);
     }
 
     #[test]
-    fn a_button_held_into_suspend_is_released_on_resume() {
-        let buttons = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&buttons);
+    fn a_button_held_into_suspend_is_cancelled_on_resume() {
         let mut shared = shared(Arc::default());
-        shared.handlers.side_button_changed = Box::new(move |button, down, _| seen.lock().unwrap().push((button, down)));
-        let (stop_reader, stop_writer) = std::io::pipe().unwrap();
-        // No node: nothing reports after the resume, like a pen lifted away while the machine slept.
-        let digitizer = Digitizer {
-            binding: PenInputBinding { nodes: Vec::new(), ..binding(0x4063, "/dev/hidraw0", 6144.0) },
-            state: Arc::new(Mutex::new(DigitizerState::new(A, layout(6144.0)))),
-            stop: Some(stop_writer),
-            stop_reader,
-            readers: Vec::new(),
-        };
-        let state = Arc::clone(&digitizer.state);
+        let buttons = record_buttons(&mut shared);
+        // Nothing reports after the resume, like a pen lifted away while the machine slept.
+        let state = Arc::new(state(A));
+        let digitizer = idle_digitizer(Arc::clone(&state));
         let inner = Inner { shared: Arc::new(shared), running: Mutex::new(vec![digitizer]) };
-        let map = |x: i32, y: i32| Some(Point::new(x, y));
-        let feed = |bits: u8| {
-            let mut events = Vec::new();
-            lock(&state).process_report(&report(bits), &map, &mut events);
-            inner.shared.arbitrate(A, &mut events);
-            inner.shared.dispatch(&mut events);
-        };
-        feed(0x22); // hovering, the first side button goes down
+        let held = [(0, ButtonChange::Down), (0, ButtonChange::Cancelled)];
+        feed(&inner.shared, &state, 0x22); // hovering, the first side button goes down
         inner.resumed();
-        assert_eq!(*buttons.lock().unwrap(), vec![(0, true), (0, false)]);
+        assert_eq!(*buttons.lock().unwrap(), held);
         // Nothing is held any more: a second resume has nothing to release.
         inner.resumed();
         assert_eq!(buttons.lock().unwrap().len(), 2);
         // A button that is still down in the next report is a new press.
-        feed(0x22);
-        assert_eq!(*buttons.lock().unwrap(), vec![(0, true), (0, false), (0, true)]);
+        feed(&inner.shared, &state, 0x22);
+        assert_eq!(*buttons.lock().unwrap(), [held[0], held[1], held[0]]);
+    }
+
+    #[test]
+    fn a_touch_that_goes_on_through_a_resume_is_on_again_with_the_next_report() {
+        let mut shared = shared(Arc::default());
+        let contacts = record_contacts(&mut shared);
+        let state = Arc::new(state(A));
+        let digitizer = idle_digitizer(Arc::clone(&state));
+        let inner = Inner { shared: Arc::new(shared), running: Mutex::new(vec![digitizer]) };
+        let at = Some(Point::new(100, 100));
+        feed(&inner.shared, &state, 0x21);
+        inner.resumed();
+        feed(&inner.shared, &state, 0x21);
+        assert_eq!(*contacts.lock().unwrap(), [(true, at), (false, None), (true, at)]);
     }
 
     #[test]
@@ -1033,15 +1164,14 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut shared = shared(Arc::default());
         let (contact, button, tap) = (Arc::clone(&calls), Arc::clone(&calls), Arc::clone(&calls));
-        shared.handlers.pen_contact_changed = Box::new(move |on| contact.lock().unwrap().push(if on { "touch" } else { "lift" }));
-        shared.handlers.side_button_changed = Box::new(move |_, down, _| button.lock().unwrap().push(if down { "down" } else { "up" }));
+        shared.handlers.pen_contact_changed = Box::new(move |on, _| contact.lock().unwrap().push(if on { "touch" } else { "lift" }));
+        shared.handlers.side_button_changed = Box::new(move |_, change, _, _| {
+            button.lock().unwrap().push(if change == ButtonChange::Down { "down" } else { "up" })
+        });
         shared.handlers.pen_tapped = Box::new(move |_| tap.lock().unwrap().push("tap"));
-        let map = |x: i32, y: i32| Some(Point::new(x, y));
-        let mut state = DigitizerState::new(A, layout(6144.0));
-        let mut feed = |bits: u8| {
-            let mut events = Vec::new();
-            state.process_report(&report(bits), &map, &mut events);
-            shared.dispatch(&mut events);
+        let state = state(A);
+        let feed = |bits: u8| {
+            feed(&shared, &state, bits);
             std::mem::take(&mut *calls.lock().unwrap())
         };
         assert_eq!(feed(0x21), ["touch"]);
@@ -1054,16 +1184,109 @@ mod tests {
     }
 
     #[test]
+    fn a_touch_is_delivered_once_with_the_point_it_began_at() {
+        let mut shared = shared(Arc::default());
+        let contacts = record_contacts(&mut shared);
+        let state = state(A);
+        feed(&shared, &state, 0x21);
+        feed(&shared, &state, 0x21);
+        feed(&shared, &state, 0x21);
+        feed(&shared, &state, 0x20);
+        feed(&shared, &state, 0x20);
+        assert_eq!(*contacts.lock().unwrap(), [(true, Some(Point::new(100, 100))), (false, None)]);
+    }
+
+    #[test]
+    fn the_place_of_a_touch_comes_from_the_digitizer_that_owns_the_pen() {
+        let mut shared = shared(Arc::default());
+        let contacts = record_contacts(&mut shared);
+        shared.pen().arbiter = Some(Box::new(Owner(Arc::new(Mutex::new(A)))));
+        let (a, b) = (state(A), state(B));
+        feed(&shared, &b, 0x21);
+        feed(&shared, &b, 0x21);
+        assert_eq!(*contacts.lock().unwrap(), [(true, None)]);
+        feed(&shared, &a, 0x21);
+        feed(&shared, &a, 0x21);
+        feed(&shared, &b, 0x20);
+        feed(&shared, &a, 0x20);
+        let at = Some(Point::new(100, 100));
+        assert_eq!(*contacts.lock().unwrap(), [(true, None), (true, at), (false, None)]);
+    }
+
+    #[test]
+    fn a_press_the_non_owner_saw_first_counts_when_it_becomes_the_owner() {
+        let mut shared = shared(Arc::default());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        shared.handlers.side_button_changed =
+            Box::new(move |button, change, point, at| seen.lock().unwrap().push((button, change, point, at)));
+        let owner = Arc::new(Mutex::new(A));
+        shared.pen().arbiter = Some(Box::new(Owner(Arc::clone(&owner))));
+        let b = state(B);
+        feed(&shared, &b, 0x22);
+        assert!(calls.lock().unwrap().is_empty());
+        *owner.lock().unwrap() = B;
+        let at = Instant::now() + Duration::from_secs(1);
+        shared.take_report(&b, &report(0x22), &screen, at, &mut Vec::new());
+        feed(&shared, &b, 0x22);
+        assert_eq!(*calls.lock().unwrap(), [(0, ButtonChange::Down, Point::new(100, 100), at)]);
+    }
+
+    #[test]
+    fn a_raised_press_comes_before_the_tap_of_its_report() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut shared = shared(Arc::default());
+        let (button, tap) = (Arc::clone(&calls), Arc::clone(&calls));
+        shared.handlers.side_button_changed = Box::new(move |_, _, _, _| button.lock().unwrap().push("down"));
+        shared.handlers.pen_tapped = Box::new(move |_| tap.lock().unwrap().push("tap"));
+        let owner = Arc::new(Mutex::new(A));
+        shared.pen().arbiter = Some(Box::new(Owner(Arc::clone(&owner))));
+        let b = state(B);
+        feed(&shared, &b, 0x23);
+        *owner.lock().unwrap() = B;
+        feed(&shared, &b, 0x22);
+        assert_eq!(*calls.lock().unwrap(), ["down", "tap"]);
+    }
+
+    #[test]
+    fn handlers_are_called_under_the_pen_lock_and_the_digitizers_lock() {
+        let digitizer = Arc::new(state(A));
+        let slot: Arc<OnceLock<Weak<Shared>>> = Arc::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let check = {
+            let (digitizer, slot, calls) = (Arc::clone(&digitizer), Arc::clone(&slot), Arc::clone(&calls));
+            Arc::new(move || {
+                let shared = slot.get().and_then(Weak::upgrade).unwrap();
+                assert!(matches!(shared.pen.try_lock(), Err(TryLockError::WouldBlock)));
+                assert!(matches!(digitizer.try_lock(), Err(TryLockError::WouldBlock)));
+                calls.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let mut shared = shared(Arc::default());
+        let (button, contact) = (Arc::clone(&check), Arc::clone(&check));
+        shared.handlers.side_button_changed = Box::new(move |_, _, _, _| button());
+        shared.handlers.pen_contact_changed = Box::new(move |_, _| contact());
+        let shared = Arc::new(shared);
+        slot.set(Arc::downgrade(&shared)).unwrap();
+        feed(&shared, &digitizer, 0x23); // touch and press
+        shared.take_release(&digitizer, false, &mut Vec::new()); // cancel and lift
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
     fn an_eraser_touch_is_a_touch() {
         // The lower button of the ELAN pens: Invert (0x08) above the screen, Eraser (0x10) on it.
         let layout = PenReportLayout { button0_mask: 0x18, button1_mask: 0x04, tip_mask: 0x02, in_range_mask: 0x01, ..layout(6144.0) };
         let mut state = DigitizerState::new(A, layout);
+        let mut was = false;
         let mut feed = |bits: u8| -> Vec<&'static str> {
             let mut events = Vec::new();
             state.process_report(&report(bits), &|x, y| Some(Point::new(x, y)), &mut events);
             events.iter().filter_map(|event| match event {
-                Event::Contact(_, on) => Some(if *on { "touch" } else { "lift" }),
-                Event::SideButton(0, down, _) => Some(if *down { "down" } else { "up" }),
+                Event::Contact(_, on, _) => Some(if *on { "touch" } else { "lift" }),
+                Event::Buttons([down, _]) => {
+                    (std::mem::replace(&mut was, *down) != *down).then_some(if *down { "down" } else { "up" })
+                }
                 _ => None,
             }).collect()
         };
@@ -1074,18 +1297,30 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_digitizer_does_not_keep_the_pen_on_the_screen() {
-        let contacts = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&contacts);
+    fn a_stopped_digitizer_cancels_its_button_and_does_not_keep_the_pen_on_the_screen() {
         let mut shared = shared(Arc::default());
-        shared.handlers.pen_contact_changed = Box::new(move |on| seen.lock().unwrap().push(on));
+        let contacts = record_contacts(&mut shared);
+        let buttons = record_buttons(&mut shared);
         shared.handlers.pen_tapped = Box::new(|_| panic!("this is no tap"));
-        let mut state = DigitizerState::new(A, layout(6144.0));
-        let mut events = Vec::new();
-        state.process_report(&report(0x21), &|x, y| Some(Point::new(x, y)), &mut events);
-        state.release(&mut events);
-        shared.dispatch(&mut events);
-        assert_eq!(*contacts.lock().unwrap(), [true, false]);
+        let state = Arc::new(state(A));
+        let digitizer = idle_digitizer(Arc::clone(&state));
+        feed(&shared, &state, 0x23);
+        digitizer.stop(&shared);
+        assert_eq!(*contacts.lock().unwrap(), [(true, Some(Point::new(100, 100))), (false, None)]);
+        assert_eq!(*buttons.lock().unwrap(), [(0, ButtonChange::Down), (0, ButtonChange::Cancelled)]);
+    }
+
+    #[test]
+    fn a_button_two_digitizers_hold_is_cancelled_only_when_both_let_go() {
+        let mut shared = shared(Arc::default());
+        let buttons = record_buttons(&mut shared);
+        let (a, b) = (state(A), state(B));
+        feed(&shared, &a, 0x22);
+        feed(&shared, &b, 0x22);
+        shared.take_release(&a, true, &mut Vec::new());
+        assert_eq!(*buttons.lock().unwrap(), [(0, ButtonChange::Down)]);
+        shared.take_release(&b, true, &mut Vec::new());
+        assert_eq!(*buttons.lock().unwrap(), [(0, ButtonChange::Down), (0, ButtonChange::Cancelled)]);
     }
 
     #[test]
@@ -1103,7 +1338,7 @@ mod tests {
     fn resume_frees_every_digitizer_in_the_arbiter() {
         let forgotten = Arc::new(Mutex::new(Vec::new()));
         let shared = shared(Arc::default());
-        *shared.arbiter.lock().unwrap() = Some(Box::new(Forgets(Arc::clone(&forgotten))));
+        shared.pen().arbiter = Some(Box::new(Forgets(Arc::clone(&forgotten))));
         shared.forget_all(&[A, B]);
         assert_eq!(*forgotten.lock().unwrap(), vec![A, B]);
     }
@@ -1152,43 +1387,197 @@ mod tests {
             Event::PenMoved(point),
             Event::PenData(data),
             Event::InRange(B, true),
-            Event::SideButton(1, false, point),
+            Event::Buttons([false, true]),
             Event::PenTapped(point),
             Event::InRange(B, false),
+            Event::Contact(B, true, Some(point)),
         ];
         filter_rejected(&mut events);
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 4);
+        assert!(matches!(events[3], Event::Contact(id, true, None) if id == B));
         assert!(matches!(events[0], Event::InRange(id, true) if id == B));
-        assert!(matches!(events[1], Event::SideButton(1, false, _)));
+        assert!(matches!(events[1], Event::Buttons([false, true])));
         assert!(matches!(events[2], Event::InRange(id, false) if id == B));
     }
 
     #[test]
     fn two_digitizers_that_see_one_button_press_and_release_it_once() {
-        let shared = shared(Arc::default());
-        let passes = |id: TabletId, admitted: bool, down: bool| {
-            let mut events = vec![Event::SideButton(1, down, Point::new(1, 2))];
-            shared.merge_buttons(id, admitted, &mut events);
-            !events.is_empty()
+        let mut buttons = Buttons::default();
+        let mut edges = |id: TabletId, down: bool, owner: Option<TabletId>| {
+            buttons.merge(id, [false, down], owner, Claims::Report { placed: true })
         };
         // Near the hinge: B does not own the pen; its press and release change nothing.
-        assert!(passes(A, true, true));
-        assert!(!passes(B, false, true));
-        assert!(!passes(B, false, false));
-        // The pen crosses to B with the button held: A lets go, the hold goes on until B does.
-        assert!(!passes(B, false, true));
-        assert!(!passes(A, true, false));
-        assert!(passes(B, true, false));
-        // The same when B reports the press before A, the owner.
-        assert!(!passes(B, false, true));
-        assert!(passes(A, true, true));
-        assert!(!passes(A, true, false));
-        assert!(passes(B, true, false));
-        // A press that never counted has no release.
-        assert!(!passes(B, false, true));
-        assert!(!passes(B, true, false));
-        let buttons = shared.buttons.lock().unwrap();
+        assert_eq!(edges(A, true, Some(A)), [(1, true)]);
+        assert!(edges(B, true, Some(A)).is_empty());
+        assert!(edges(B, false, Some(A)).is_empty());
+        // The pen crosses to B with the button held: A leaves, the hold goes on until B lets go.
+        assert!(edges(B, true, Some(A)).is_empty());
+        assert!(edges(A, false, None).is_empty());
+        assert_eq!(edges(B, false, Some(B)), [(1, false)]);
+        // B reports the press before A, the owner.
+        assert!(edges(B, true, Some(A)).is_empty());
+        assert_eq!(edges(A, true, Some(A)), [(1, true)]);
+        assert_eq!(edges(A, false, Some(A)), [(1, false)]);
+        // B's late release of a press that the owner already let go is nothing.
+        assert!(edges(B, false, Some(A)).is_empty());
         assert!(buttons.reported.is_empty() && buttons.down.is_empty());
+    }
+
+    /// The first digitizer in range owns the pen until it reports out of range.
+    struct Hinge(Option<TabletId>);
+
+    impl DigitizerArbiter for Hinge {
+        fn admit(&mut self, id: TabletId, in_range: Option<bool>) -> bool {
+            if self.0.is_none() && in_range == Some(true) {
+                self.0 = Some(id);
+            }
+            let admitted = self.0.is_none_or(|owner| owner == id);
+            if admitted && in_range == Some(false) {
+                self.0 = None;
+            }
+            admitted
+        }
+        fn forget(&mut self, id: TabletId) {
+            if self.0 == Some(id) {
+                self.0 = None;
+            }
+        }
+        fn owner(&self) -> Option<TabletId> {
+            self.0
+        }
+    }
+
+    type State = Mutex<DigitizerState>;
+    type Changes = Calls<(i32, ButtonChange)>;
+
+    /// Two digitizers at the hinge and the button changes that are passed on.
+    fn hinge() -> (Shared, State, State, Changes) {
+        let mut shared = shared(Arc::default());
+        let buttons = record_buttons(&mut shared);
+        shared.pen().arbiter = Some(Box::new(Hinge(None)));
+        (shared, state(A), state(B), buttons)
+    }
+
+    const DOWN: (i32, ButtonChange) = (0, ButtonChange::Down);
+    const UP: (i32, ButtonChange) = (0, ButtonChange::Up);
+    const CANCELLED: (i32, ButtonChange) = (0, ButtonChange::Cancelled);
+
+    #[test]
+    fn crossing_with_a_held_button_makes_no_change() {
+        let (shared, a, b, buttons) = hinge();
+        feed(&shared, &a, 0x22);
+        feed(&shared, &b, 0x22);
+        feed(&shared, &a, 0x00);
+        feed(&shared, &b, 0x22);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN]);
+        feed(&shared, &b, 0x20);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN, UP]);
+    }
+
+    #[test]
+    fn an_owner_one_sample_behind_does_not_release_the_button_at_the_crossing() {
+        let (shared, a, b, buttons) = hinge();
+        feed(&shared, &a, 0x20);
+        feed(&shared, &b, 0x22);
+        feed(&shared, &a, 0x20);
+        feed(&shared, &a, 0x22);
+        feed(&shared, &b, 0x22);
+        feed(&shared, &a, 0x00);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN]);
+    }
+
+    #[test]
+    fn a_press_only_the_non_owner_sees_counts_once_when_the_owner_leaves() {
+        let (shared, a, b, buttons) = hinge();
+        feed(&shared, &a, 0x20);
+        feed(&shared, &b, 0x22);
+        feed(&shared, &b, 0x22);
+        assert!(buttons.lock().unwrap().is_empty());
+        feed(&shared, &a, 0x00);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN]);
+        feed(&shared, &b, 0x22);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN]);
+    }
+
+    #[test]
+    fn the_owners_release_overrules_a_quiet_digitizer_and_the_button_lives_on() {
+        let (shared, a, b, buttons) = hinge();
+        feed(&shared, &a, 0x22);
+        feed(&shared, &b, 0x22); // and then B is quiet
+        feed(&shared, &a, 0x20);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN, UP]);
+        feed(&shared, &a, 0x22);
+        feed(&shared, &a, 0x20);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN, UP, DOWN, UP]);
+    }
+
+    #[test]
+    fn an_overruled_claim_raises_nothing_when_the_owner_leaves() {
+        let (shared, a, b, buttons) = hinge();
+        feed(&shared, &a, 0x20);
+        feed(&shared, &b, 0x22);
+        feed(&shared, &a, 0x20);
+        feed(&shared, &a, 0x00);
+        assert!(buttons.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_made_up_release_of_the_only_claimant_cancels_once() {
+        let (shared, a, _, buttons) = hinge();
+        feed(&shared, &a, 0x22);
+        shared.take_release(&a, true, &mut Vec::new());
+        assert_eq!(*buttons.lock().unwrap(), [DOWN, CANCELLED]);
+    }
+
+    #[test]
+    fn a_made_up_release_of_a_non_owner_leaves_the_owners_hold() {
+        let (shared, a, b, buttons) = hinge();
+        feed(&shared, &a, 0x22);
+        feed(&shared, &b, 0x22);
+        shared.take_release(&b, true, &mut Vec::new());
+        assert_eq!(*buttons.lock().unwrap(), [DOWN]);
+    }
+
+    #[test]
+    fn a_dead_owner_leaves_the_hold_to_the_other_claimant() {
+        let (shared, a, b, buttons) = hinge();
+        feed(&shared, &a, 0x22);
+        feed(&shared, &b, 0x22);
+        shared.take_release(&a, true, &mut Vec::new());
+        assert_eq!(*buttons.lock().unwrap(), [DOWN]);
+        feed(&shared, &b, 0x00);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN, UP]);
+    }
+
+    #[test]
+    fn a_press_without_a_point_never_becomes_a_claim() {
+        let (shared, a, _, buttons) = hinge();
+        shared.take_report(&a, &report(0x22), &|_, _| None, Instant::now(), &mut Vec::new());
+        feed(&shared, &a, 0x22);
+        assert!(buttons.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_report_without_a_point_raises_no_press_and_the_next_with_one_does() {
+        let (shared, a, b, buttons) = hinge();
+        feed(&shared, &a, 0x20);
+        feed(&shared, &b, 0x22);
+        // A loses its output: it is out of range and has no point to press at.
+        shared.take_report(&a, &report(0x20), &|_, _| None, Instant::now(), &mut Vec::new());
+        assert!(buttons.lock().unwrap().is_empty());
+        feed(&shared, &b, 0x22);
+        assert_eq!(*buttons.lock().unwrap(), [DOWN]);
+    }
+
+    #[test]
+    fn one_digitizer_without_an_arbiter_presses_and_releases() {
+        let mut shared = shared(Arc::default());
+        let buttons = record_buttons(&mut shared);
+        let a = state(A);
+        for bits in [0x22, 0x20, 0x02, 0x00] {
+            feed(&shared, &a, bits);
+        }
+        assert_eq!(*buttons.lock().unwrap(), [DOWN, UP, DOWN, UP]);
     }
 
     #[test]

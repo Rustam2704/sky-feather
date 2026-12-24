@@ -34,7 +34,7 @@ use sky_feather_base::health::{self, Problem};
 use sky_feather_base::{ActionKind, Config, Point, log};
 use sky_feather_input::action_executor;
 use sky_feather_input::auto_start_manager;
-use sky_feather_input::button_gesture::{ButtonGestures, ButtonInput, Gesture, GestureEvent};
+use sky_feather_input::button_gesture::{ButtonChange, ButtonGestures, ButtonInput, Gesture, GestureEvent};
 use sky_feather_input::device_monitor::DeviceMonitor;
 use sky_feather_input::kwin_tablet_binding;
 use sky_feather_input::pressure_curve::{self, Controls, Curve, CurveWriter, PressureError};
@@ -318,7 +318,8 @@ impl MainWindowLogic {
         logic.create_tray(true);
 
         logic.update_sync_status();
-        logic.rescan_all();
+        // Subscribe before the first read, so a change in between is queued, not lost: both
+        // only post to this thread, which takes the event after `new` returned.
         // Debounced re-scan when devices are plugged/unplugged.
         match DeviceMonitor::start(Box::new(|| post(|logic| logic.on_device_change()))) {
             Ok(monitor) => *logic.device_monitor.borrow_mut() = Some(monitor),
@@ -328,6 +329,7 @@ impl MainWindowLogic {
         if let Err(err) = pressure_curve::watch_devices(|| post(|logic| logic.probe_pressure_curve())) {
             log::write_err("PRESSURE", "KWin device watcher failed to start", &err);
         }
+        logic.rescan_all();
         logic.settings_ready.set(true);
         Ok(logic)
     }
@@ -354,7 +356,7 @@ impl MainWindowLogic {
         let stamps = Arc::clone(press_stamps);
         Handlers {
             pen_tapped: Box::new(move |point: Point| tapped_host.tap(point)),
-            pen_contact_changed: Box::new(move |touching: bool| contact_host.contact(touching)),
+            pen_contact_changed: Box::new(move |touching: bool, at: Option<Point>| contact_host.contact(touching, at)),
             pen_moved: Box::new(move |point: Point| moved_host.hover(point)),
             pen_data_changed: Box::new(move |data: PenData| {
                 Self::update_live_status(&last_ui, data.x, data.y, data.pressure, data.max_pressure);
@@ -363,10 +365,10 @@ impl MainWindowLogic {
             // pen arrives. This only queues the read.
             pen_entered_range: Box::new(kwin_tablet_binding::request_refresh),
             pen_left_range: Box::new(move || range_host.close()),
-            side_button_changed: Box::new(move |hardware_button: i32, down: bool, pen_point: Point| {
+            side_button_changed: Box::new(move |hardware_button: i32, change: ButtonChange, pen_point: Point, at: Instant| {
                 let Ok(button) = usize::try_from(hardware_button) else { return };
                 if button >= 2 { return; }
-                if down {
+                if change == ButtonChange::Down {
                     // Taken here, on the pen's thread, in the order the host sees `close`.
                     stamps[button].store(stamp_host.stamp(), Ordering::SeqCst);
                 }
@@ -374,8 +376,13 @@ impl MainWindowLogic {
                     let config = button_config.lock().unwrap_or_else(PoisonError::into_inner);
                     Duration::from_millis(u64::from(config.hold_delay_ms))
                 };
-                log::write("BUTTON", &format!("Side button {hardware_button} {} at {},{}", if down { "pressed" } else { "released" }, pen_point.x, pen_point.y));
-                button_gestures.send(ButtonInput { button, down, point: pen_point, hold_delay });
+                let what = match change {
+                    ButtonChange::Down => "pressed",
+                    ButtonChange::Up => "released",
+                    ButtonChange::Cancelled => "cancelled",
+                };
+                log::write("BUTTON", &format!("Side button {hardware_button} {what} at {},{}", pen_point.x, pen_point.y));
+                button_gestures.send(ButtonInput { button, change, at, point: pen_point, hold_delay });
             }),
             status_changed: Box::new(|text: String| post(move |logic| logic.set_device_status(text))),
         }

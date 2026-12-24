@@ -21,9 +21,21 @@ pub struct GestureEvent {
     pub point: Point,
 }
 
+/// What a side button did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonChange {
+    Down,
+    Up,
+    /// Nobody let it go: the digitizer stopped, its reader died or the machine slept, so no
+    /// report says what the button does now.
+    Cancelled,
+}
+
 pub struct ButtonInput {
     pub button: usize,
-    pub down: bool,
+    pub change: ButtonChange,
+    /// When the report was read.
+    pub at: Instant,
     pub point: Point,
     pub hold_delay: Duration,
 }
@@ -44,15 +56,47 @@ impl Machine {
         Self { state: [ButtonState::Idle; 2] }
     }
 
-    fn press(&mut self, input: &ButtonInput, now: Instant) -> Vec<GestureEvent> {
-        let Some(state) = self.state.get_mut(input.button) else { return Vec::new() };
+    /// One button change, timed by when its report was read, not by when it is handled.
+    fn input(&mut self, input: &ButtonInput) -> Vec<GestureEvent> {
+        match input.change {
+            // A deadline that passed before the report was read is a hold already:
+            // expire first, so a late release ends the hold instead of firing a tap.
+            ButtonChange::Down => {
+                let events = self.expire(input.at);
+                self.press(input);
+                events
+            }
+            ButtonChange::Up => {
+                let mut events = self.expire(input.at);
+                events.extend(self.release(input));
+                events
+            }
+            // Cancel first: a press nobody let go must not become a hold, however late.
+            ButtonChange::Cancelled => {
+                let mut events = self.cancel(input);
+                events.extend(self.expire(input.at));
+                events
+            }
+        }
+    }
+
+    fn press(&mut self, input: &ButtonInput) {
+        let Some(state) = self.state.get_mut(input.button) else { return };
         if !matches!(state, ButtonState::Idle) {
-            return Vec::new();
+            return;
         }
         // No dead time after a press (the original ignores 300 ms): a quick second click is a click.
         // In the log of 179 presses 16 came within 195..285 ms of the one before, none was a bounce.
-        *state = ButtonState::Pending { since: now, point: input.point, delay: input.hold_delay };
-        Vec::new()
+        *state = ButtonState::Pending { since: input.at, point: input.point, delay: input.hold_delay };
+    }
+
+    /// Drops a pending press without a gesture; a hold ends, so its chord is let go.
+    fn cancel(&mut self, input: &ButtonInput) -> Vec<GestureEvent> {
+        let Some(state) = self.state.get_mut(input.button) else { return Vec::new() };
+        match std::mem::replace(state, ButtonState::Idle) {
+            ButtonState::Holding => vec![GestureEvent { button: input.button, gesture: Gesture::HoldEnd, point: input.point }],
+            ButtonState::Pending { .. } | ButtonState::Idle => Vec::new(),
+        }
     }
 
     fn release(&mut self, input: &ButtonInput) -> Vec<GestureEvent> {
@@ -125,15 +169,10 @@ impl ButtonGestures {
                         }
                     },
                 };
-                // A deadline that passed before this message was taken is a hold already:
-                // expire first, so a late release ends the hold instead of firing a tap.
-                let now = Instant::now();
-                let mut events = machine.expire(now);
-                match message {
-                    Some(input) if input.down => events.extend(machine.press(&input, now)),
-                    Some(input) => events.extend(machine.release(&input)),
-                    None => {}
-                }
+                let events = match message {
+                    Some(input) => machine.input(&input),
+                    None => machine.expire(Instant::now()),
+                };
                 for event in events { on_gesture(event); }
             }
         })?;
@@ -156,43 +195,89 @@ impl Drop for ButtonGestures {
 mod tests {
     use super::*;
 
-    fn input(down: bool) -> ButtonInput {
-        ButtonInput { button: 0, down, point: Point::new(12, 34), hold_delay: Duration::from_millis(250) }
+    fn input(change: ButtonChange, at: Instant) -> ButtonInput {
+        ButtonInput { button: 0, change, at, point: Point::new(12, 34), hold_delay: Duration::from_millis(250) }
+    }
+
+    fn event(gesture: Gesture) -> GestureEvent {
+        GestureEvent { button: 0, gesture, point: Point::new(12, 34) }
+    }
+
+    fn ms(milliseconds: u64) -> Duration {
+        Duration::from_millis(milliseconds)
     }
 
     #[test]
     fn short_press_taps_on_release() {
         let now = Instant::now();
         let mut machine = Machine::new();
-        assert!(machine.press(&input(true), now).is_empty());
-        assert!(machine.expire(now + Duration::from_millis(249)).is_empty());
-        assert_eq!(machine.release(&input(false)), vec![GestureEvent { button: 0, gesture: Gesture::Tap, point: Point::new(12, 34) }]);
+        assert!(machine.input(&input(ButtonChange::Down, now)).is_empty());
+        assert!(machine.expire(now + ms(249)).is_empty());
+        assert_eq!(machine.input(&input(ButtonChange::Up, now + ms(249))), vec![event(Gesture::Tap)]);
     }
 
     #[test]
     fn long_press_starts_and_ends_hold() {
         let now = Instant::now();
         let mut machine = Machine::new();
-        machine.press(&input(true), now);
-        assert_eq!(machine.expire(now + Duration::from_millis(250)), vec![GestureEvent { button: 0, gesture: Gesture::HoldStart, point: Point::new(12, 34) }]);
-        assert_eq!(machine.release(&input(false)), vec![GestureEvent { button: 0, gesture: Gesture::HoldEnd, point: Point::new(12, 34) }]);
+        machine.input(&input(ButtonChange::Down, now));
+        assert_eq!(machine.expire(now + ms(250)), vec![event(Gesture::HoldStart)]);
+        assert_eq!(machine.input(&input(ButtonChange::Up, now + ms(400))), vec![event(Gesture::HoldEnd)]);
+    }
+
+    #[test]
+    fn a_release_is_timed_by_its_report_not_by_when_it_is_handled() {
+        // The machine is told no other time than the reports', however late it hears them.
+        let read = Instant::now();
+        let mut machine = Machine::new();
+        machine.input(&input(ButtonChange::Down, read));
+        assert_eq!(machine.input(&input(ButtonChange::Up, read + ms(100))), vec![event(Gesture::Tap)]);
+        machine.input(&input(ButtonChange::Down, read + ms(200)));
+        assert_eq!(
+            machine.input(&input(ButtonChange::Up, read + ms(500))),
+            vec![event(Gesture::HoldStart), event(Gesture::HoldEnd)]
+        );
+    }
+
+    #[test]
+    fn a_cancelled_press_fires_nothing_even_past_its_deadline() {
+        let now = Instant::now();
+        let mut machine = Machine::new();
+        machine.input(&input(ButtonChange::Down, now));
+        assert!(machine.input(&input(ButtonChange::Cancelled, now + ms(100))).is_empty());
+        machine.input(&input(ButtonChange::Down, now + ms(200)));
+        assert!(machine.input(&input(ButtonChange::Cancelled, now + ms(900))).is_empty());
+        assert_eq!(machine.deadline(), None);
+    }
+
+    #[test]
+    fn a_cancelled_hold_ends_and_the_next_press_is_a_normal_one() {
+        let now = Instant::now();
+        let mut machine = Machine::new();
+        machine.input(&input(ButtonChange::Down, now));
+        machine.expire(now + ms(250));
+        assert_eq!(machine.input(&input(ButtonChange::Cancelled, now + ms(300))), vec![event(Gesture::HoldEnd)]);
+        assert!(machine.input(&input(ButtonChange::Down, now + ms(400))).is_empty());
+        assert_eq!(machine.input(&input(ButtonChange::Up, now + ms(500))), vec![event(Gesture::Tap)]);
     }
 
     #[test]
     fn two_quick_clicks_are_two_taps_and_a_click_does_not_eat_the_hold_after_it() {
         let now = Instant::now();
         let mut machine = Machine::new();
-        machine.press(&input(true), now);
-        assert_eq!(machine.release(&input(false)).len(), 1);
-        machine.press(&input(true), now + Duration::from_millis(200));
-        assert_eq!(machine.release(&input(false))[0].gesture, Gesture::Tap);
-        machine.press(&input(true), now + Duration::from_millis(400));
-        assert_eq!(machine.expire(now + Duration::from_millis(650))[0].gesture, Gesture::HoldStart);
+        machine.input(&input(ButtonChange::Down, now));
+        assert_eq!(machine.input(&input(ButtonChange::Up, now + ms(100))).len(), 1);
+        machine.input(&input(ButtonChange::Down, now + ms(200)));
+        assert_eq!(machine.input(&input(ButtonChange::Up, now + ms(300)))[0].gesture, Gesture::Tap);
+        machine.input(&input(ButtonChange::Down, now + ms(400)));
+        assert_eq!(machine.expire(now + ms(650))[0].gesture, Gesture::HoldStart);
     }
 
     #[test]
     fn release_without_press_does_nothing() {
-        assert!(Machine::new().release(&input(false)).is_empty());
+        let now = Instant::now();
+        assert!(Machine::new().input(&input(ButtonChange::Up, now)).is_empty());
+        assert!(Machine::new().input(&input(ButtonChange::Cancelled, now)).is_empty());
     }
 
     #[test]
@@ -200,14 +285,13 @@ mod tests {
         let now = Instant::now();
         let mut machine = Machine::new();
         assert_eq!(machine.deadline(), None);
-        machine.press(&input(true), now);
-        let mut upper = input(true);
-        upper.button = 1;
-        machine.press(&upper, now + Duration::from_millis(50));
-        assert_eq!(machine.deadline(), Some(now + Duration::from_millis(250)));
-        machine.expire(now + Duration::from_millis(250));
-        assert_eq!(machine.deadline(), Some(now + Duration::from_millis(300)));
-        machine.release(&upper);
+        machine.input(&input(ButtonChange::Down, now));
+        let upper = |change, at| ButtonInput { button: 1, ..input(change, at) };
+        machine.input(&upper(ButtonChange::Down, now + ms(50)));
+        assert_eq!(machine.deadline(), Some(now + ms(250)));
+        machine.expire(now + ms(250));
+        assert_eq!(machine.deadline(), Some(now + ms(300)));
+        machine.input(&upper(ButtonChange::Up, now + ms(260)));
         assert_eq!(machine.deadline(), None);
     }
 }
