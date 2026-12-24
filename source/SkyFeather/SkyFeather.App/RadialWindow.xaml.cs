@@ -26,6 +26,8 @@ public partial class RadialWindow : Window
     private bool _armed;
     // The pen's present touch began on this open menu.
     private bool _touchOnMenu;
+    // When the menu was last shown (PenTime).
+    private int _shownAt;
     private bool _closing;
 
     public RadialWindow(Config config)
@@ -118,6 +120,7 @@ public partial class RadialWindow : Window
         Show();
         _armed = true;
         _touchOnMenu = false;
+        _shownAt = PenTime.Now;
         InstallDismissHooks();
     }
 
@@ -403,10 +406,21 @@ public partial class RadialWindow : Window
     /// <summary>
     /// The pen touched the screen, at a HID coordinate in physical screen pixels. Only a touch that begins
     /// on the menu may choose from it; one beside it belongs to the program below and closes the menu at once.
+    /// A touch not after the menu was shown (time, PenTime) closes it too, and nothing is chosen.
     /// </summary>
-    public void HandlePenDown(System.Drawing.Point? screen)
+    public void HandlePenDown(System.Drawing.Point? screen, int time)
     {
         if (_closing || !_armed || !IsVisible) return;
+        // Such a touch began before the person could see the menu (its report waited while the UI thread was
+        // busy). The menu must not stand under a touching pen, and its lift, which finds the menu hidden,
+        // chooses nothing.
+        if (!PenTime.IsAfter(time, _shownAt))
+        {
+            HideMenu();
+            // Both times, so that a real machine's log shows whether the two clocks agree.
+            Log.Write("RADIAL", $"menu hidden: the pen touched before the menu was shown (touch at {time}, shown at {_shownAt})");
+            return;
+        }
         if (screen is { } point && IsOnDisc(point)) _touchOnMenu = true;
         else HideMenu();
     }

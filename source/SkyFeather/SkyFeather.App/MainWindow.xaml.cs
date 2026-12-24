@@ -23,8 +23,8 @@ public partial class MainWindow : Window
     // Times are Environment.TickCount64: the clock can be set back.
     private long _lastUi;
     private readonly RadialMenuHost _radialMenu;
-    // Debounces each side button so one physical press fires once.
-    private readonly long?[] _lastButtonFire = [null, null];
+    // Debounces each side button: the time (PenTime) of the last press that counted, null before the first.
+    private readonly int?[] _lastButtonFire = [null, null];
     private OtdProfileIndex _otdIndex = OtdProfileIndex.Load();
     private readonly OtdSyncService _otdSync = new();
     private bool _syncing;
@@ -87,8 +87,8 @@ public partial class MainWindow : Window
         _rawButtons.SideButtonPressed += OnSideButton;
         // Raised on this thread by the raw-input hook; the host marshals onto its own
         // dispatcher, so the menu itself does not run on the main UI thread.
-        _rawButtons.PenLeftRange += () => _radialMenu.Close();
-        _rawButtons.PenContact += (down, point) => _radialMenu.Contact(down, point);
+        _rawButtons.PenLeftRange += _ => _radialMenu.Close();
+        _rawButtons.PenContact += (down, point, time) => _radialMenu.Contact(down, point, time);
         _rawButtons.ContactLost += () => _radialMenu.ContactLost();
         _rawButtons.PenMoved += point => _radialMenu.Hover(point);
         _rawButtons.PenDataChanged += data =>
@@ -133,7 +133,7 @@ public partial class MainWindow : Window
             LiveStatus.Text = $"X {x}  Y {y}  {Localization.T("PressureLive")} {pressureText}");
     }
 
-    private void OnSideButton(int hardwareButton, System.Drawing.Point penPoint)
+    private void OnSideButton(int hardwareButton, System.Drawing.Point penPoint, int time)
     {
         if (hardwareButton < 0 || hardwareButton >= _lastButtonFire.Length) return;
         if (OwnedWindows.OfType<BindingEditorWindow>().Any(editor => editor.TakesKeys))
@@ -141,11 +141,16 @@ public partial class MainWindow : Window
             Log.Write("BUTTON", $"Side button {hardwareButton} ignored: the binding editor is capturing a shortcut");
             return;
         }
-        var now = Environment.TickCount64;
-        // Against a bouncing contact only: a quick second click comes 200 to 300 ms
-        // after the first and must count.
-        if (now - _lastButtonFire[hardwareButton] < 100) return;
-        _lastButtonFire[hardwareButton] = now;
+        // By the time of the presses, not of their handling: after a stall of this thread two real clicks are
+        // handled right after each other.
+        var last = _lastButtonFire[hardwareButton];
+        if (PenTime.IsBounce(last, time))
+        {
+            Log.Write("BUTTON",
+                $"Side button {hardwareButton} ignored as a bounce: pressed at {time} ms, the press before at {last} ms");
+            return;
+        }
+        _lastButtonFire[hardwareButton] = time;
         Log.Write("BUTTON", $"Side button {hardwareButton} pressed at {penPoint.X},{penPoint.Y}");
         var binding = hardwareButton == 0 ? _config.LowerButton : _config.UpperButton;
         if (binding.Kind == ActionKind.RadialMenu) _radialMenu.Show(penPoint);

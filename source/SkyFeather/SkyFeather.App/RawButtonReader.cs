@@ -86,22 +86,23 @@ public sealed class RawButtonReader : IDisposable
     /// position in physical pixels. The point is null while none is known; the contact
     /// is reported all the same, because the menu must not open under it. The touch
     /// is told before a button press of the report that began it, and the lift after
-    /// one of the report that ends it.
+    /// one of the report that ends it. The last argument is the event's time (PenTime).
     /// </summary>
-    public event Action<bool, System.Drawing.Point?>? PenContact;
+    public event Action<bool, System.Drawing.Point?, int>? PenContact;
 
     /// <summary>Pen moved while hovering, in physical screen pixels.</summary>
     public event Action<System.Drawing.Point>? PenMoved;
     public event Action<PenData>? PenDataChanged;
 
-    /// <summary>A report said that the pen went out of range.</summary>
-    public event Action? PenLeftRange;
+    /// <summary>A report said that the pen went out of range. The argument is the event's time (PenTime).</summary>
+    public event Action<int>? PenLeftRange;
 
     /// <summary>The report stream broke off (sleep, session switch, pen removed):
     /// no lift and no leaving of range will be told for what came before.</summary>
     public event Action? ContactLost;
 
-    public event Action<int, System.Drawing.Point>? SideButtonPressed;
+    /// <summary>A side button was pressed: the button, the pen's position and the event's time (PenTime).</summary>
+    public event Action<int, System.Drawing.Point, int>? SideButtonPressed;
     public event Action<string>? StatusChanged;
 
     public RawButtonReader(Window window)
@@ -173,6 +174,8 @@ public sealed class RawButtonReader : IDisposable
         else if (message == WmInputDeviceChange && wParam.ToInt64() == GidcRemoval && lParam == _lastDevice)
             LoseContact("pen device removed");
         if (message != WmInput) return IntPtr.Zero;
+        // The reports may have waited in this thread's queue; their time is that of the message being dispatched.
+        var time = GetMessageTime();
         uint size = 0;
         var headerSize = (uint)Marshal.SizeOf<RawInputHeader>();
         if (GetRawInputData(lParam, RidInput, IntPtr.Zero, ref size, headerSize) != 0 || size == 0) return IntPtr.Zero;
@@ -208,14 +211,14 @@ public sealed class RawButtonReader : IDisposable
                     UpdatePenPoint(x, y);
                     PenDataChanged?.Invoke(new PenData(x, y, pressure, layout.MaxPressure));
                     var inRange = (bits & layout.InRangeMask) != 0;
-                    if (_inRange && !inRange) PenLeftRange?.Invoke();
+                    if (_inRange && !inRange) PenLeftRange?.Invoke(time);
                     _inRange = inRange;
                 }
                 // A touch encloses the button changes of its first and last report.
                 var tip = layout.IsTouch(bits);
-                if (tip) UpdateTip(true);
-                UpdateButtons((bits & layout.Button0Mask) != 0, (bits & layout.Button1Mask) != 0);
-                if (!tip) UpdateTip(false);
+                if (tip) UpdateTip(true, time);
+                UpdateButtons((bits & layout.Button0Mask) != 0, (bits & layout.Button1Mask) != 0, time);
+                if (!tip) UpdateTip(false, time);
             }
         }
         catch (Exception ex)
@@ -240,7 +243,7 @@ public sealed class RawButtonReader : IDisposable
         }
     }
 
-    private void UpdateTip(bool down)
+    private void UpdateTip(bool down, int time)
     {
         if (down == _tip) return;
         _tip = down;
@@ -250,10 +253,10 @@ public sealed class RawButtonReader : IDisposable
         // and it began a drag-drop (the blue move/copy cursor). Holding the commit
         // until tip-up keeps the whole press over our overlay, so nothing leaks to
         // the app below.
-        PenContact?.Invoke(down, LastPenPoint);
+        PenContact?.Invoke(down, LastPenPoint, time);
     }
 
-    private void UpdateButtons(bool button0, bool button1)
+    private void UpdateButtons(bool button0, bool button1, int time)
     {
         // A button found held in the first report after a loss was not pressed now.
         if (_takeOverButtons)
@@ -266,13 +269,23 @@ public sealed class RawButtonReader : IDisposable
         if (button0 != _button0)
         {
             _button0 = button0;
-            if (button0 && LastPenPoint is { } point0) SideButtonPressed?.Invoke(0, point0);
+            if (button0) Press(0, time);
         }
         if (button1 != _button1)
         {
             _button1 = button1;
-            if (button1 && LastPenPoint is { } point1) SideButtonPressed?.Invoke(1, point1);
+            if (button1) Press(1, time);
         }
+    }
+
+    private void Press(int button, int time)
+    {
+        if (LastPenPoint is not { } point) return;
+        // A measurement of how long this thread keeps pen reports waiting, no decision depends on it; written
+        // after the handlers so that it does not delay them.
+        var late = PenTime.Since(time);
+        SideButtonPressed?.Invoke(button, point, time);
+        if (late > 100) Log.Write("RAW-PEN", $"Side button {button} was handled {late} ms after its press");
     }
 
     // Raised every time, also with nothing held here: the menu may be open all the same.
@@ -318,6 +331,9 @@ public sealed class RawButtonReader : IDisposable
 
     [DllImport("wtsapi32.dll", SetLastError = true)]
     private static extern bool WTSUnRegisterSessionNotification(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern int GetMessageTime();
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr RegisterSuspendResumeNotification(IntPtr recipient, uint flags);

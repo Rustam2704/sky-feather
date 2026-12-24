@@ -184,8 +184,9 @@ public sealed class RadialMenuHost : IDisposable
     private static System.Drawing.Point Unpack(long packed) =>
         new((int)(packed >> 32), (int)packed);
 
-    /// <summary>Both edges of the pen's contact with the screen; the point is null when unknown.</summary>
-    public void Contact(bool down, System.Drawing.Point? point)
+    /// <summary>Both edges of the pen's contact with the screen; the point is null when unknown,
+    /// time is when it happened (PenTime).</summary>
+    public void Contact(bool down, System.Drawing.Point? point, int time)
     {
         if (down) Interlocked.Increment(ref _penEvents);
         Post(() =>
@@ -193,7 +194,7 @@ public sealed class RadialMenuHost : IDisposable
             _touching = down;
             if (down)
             {
-                _window?.HandlePenDown(point);
+                _window?.HandlePenDown(point, time);
                 return;
             }
             StopHoverRendering();
