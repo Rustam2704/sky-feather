@@ -67,7 +67,7 @@ pub fn package(dir: &Path) -> Result<String, String> {
     Package::seal(&APP, dir, &own()).map(|package| package.id).map_err(|error| error.to_string())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Placed { label: String, fresh: bool },
     Current { label: String, changed: bool },
@@ -562,6 +562,23 @@ pub fn update(mode: Mode, env: &dyn Fn(&str) -> Option<OsString>, exe: &Path, ma
     }
 }
 
+/// The update as the command runs it, with a result that is no error put into the program's log: the window sends the
+/// person there, and a start from the window has no terminal. An error is written by `main`.
+fn logged_update(
+    mode: Mode, env: &dyn Fn(&str) -> Option<OsString>, exe: &Path, manager: &mut dyn Manager, tell: &mut dyn FnMut(Event),
+    log: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    let mut events = Vec::new();
+    let result = update(mode, env, exe, manager, &mut |event| {
+        events.push(event.clone());
+        tell(event);
+    });
+    if mode != Mode::Check && result.is_ok() {
+        log(&format!("Update result: {}", result_note(mode, &events, &result)));
+    }
+    result
+}
+
 /// Two notes of `result_note` as they go to the copy started next, which may be older or newer than this
 /// one: the words stay as they are, and the copy that shows them puts them into its language.
 pub(crate) const UPDATE_FAILED_NOTE: &str = "Update failed: ";
@@ -643,7 +660,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 _ => return Err("usage".into()),
             };
             let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-            update(mode, &env, &exe, &mut session()?, &mut tell)
+            let mut log = |line: &str| sky_feather_base::log::write("UPDATE", line);
+            logged_update(mode, &env, &exe, &mut session()?, &mut tell, &mut log)
         }
         _ => Err("usage".into()),
     }
@@ -821,6 +839,60 @@ mod tests {
         assert_eq!(fake.calls, ["is_running", "stop", "start"]);
         assert_eq!(fake.notes, ["Updated to 2.0"]);
         assert!(layout::failed(&dirs).is_none());
+    }
+
+    /// The folders of `setup`, as the environment names them.
+    fn stand(temp: &Temp) -> impl Fn(&str) -> Option<OsString> {
+        let root = temp.path().to_path_buf();
+        move |name: &str| match name {
+            "HOME" => Some(root.clone().into_os_string()),
+            "XDG_DATA_HOME" => Some(root.join("prefix/share").into_os_string()),
+            "XDG_BIN_HOME" => Some(root.join("prefix/bin").into_os_string()),
+            "XDG_CACHE_HOME" => Some(root.join("cache").into_os_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_release_that_was_taken_back_is_offered_as_one_that_did_not_start() {
+        use crate::update_service::{UpdateCheck, answer};
+        let temp = Temp::new("offer-failed");
+        let (dirs, _old, new) = setup(&temp);
+        let mut fake = Fake { running: true, starts: VecDeque::from([Err("not READY".into()), Ok(())]), ..Fake::default() };
+        go_to(&dirs, &new.id, &mut fake, "updated 2.0", &mut |_| {}).unwrap_err();
+        let offer = |version: &str| {
+            let artifact = feed::Artifact { url: String::new(), size: 0, sha256: String::new(), unpacked: 0 };
+            let release = feed::Release {
+                version: version.into(), date: String::new(), notes_url: String::new(), attaches_sessions_from: None, artifact,
+            };
+            answer(Check::Available(release), &dirs)
+        };
+        assert_eq!(offer("2.0"), UpdateCheck::Available { version: "2.0".into(), failed: true });
+        assert_eq!(offer("3.0"), UpdateCheck::Available { version: "3.0".into(), failed: false });
+    }
+
+    #[test]
+    fn the_build_that_runs_is_not_offered_as_the_previous_one() {
+        use crate::update_service::previous_with;
+        let temp = Temp::new("previous-runs");
+        let (dirs, old, new) = setup(&temp);
+        go_to(&dirs, &new.id, &mut Fake::default(), "updated 2.0", &mut |_| {}).unwrap();
+        let env = stand(&temp);
+        let exe = |id: &str| dirs.versions().join(id).join("sky-feather");
+        assert_eq!(previous_with(&env, &exe(&new.id)).as_deref(), Some("1.0"));
+        assert_eq!(previous_with(&env, &exe(&old.id)), None);
+    }
+
+    #[test]
+    fn an_update_that_succeeds_leaves_its_result_in_the_log() {
+        let temp = Temp::new("logged");
+        let (dirs, _old, new) = setup(&temp);
+        go_to(&dirs, &new.id, &mut Fake::default(), "updated 2.0", &mut |_| {}).unwrap();
+        let mut lines = Vec::new();
+        let exe = dirs.versions().join(&new.id).join("sky-feather");
+        let mut fake = Fake { running: true, ..Fake::default() };
+        logged_update(Mode::Back, &stand(&temp), &exe, &mut fake, &mut |_| {}, &mut |line| lines.push(line.to_owned())).unwrap();
+        assert_eq!(lines, ["Update result: back 1.0"]);
     }
 
     #[test]

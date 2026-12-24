@@ -106,6 +106,13 @@ fn update_status(result: &Result<UpdateEnd, String>) -> String {
     }
 }
 
+/// The question of the offer: a version that was already taken back is not offered in the words of a fresh one.
+fn offer_body(version: &str, failed: bool) -> String {
+    t(if failed { "UpdateAvailableFailedBody" } else { "UpdateAvailableBody" })
+        .replace("{0}", update_service::current_version())
+        .replace("{1}", version)
+}
+
 impl MainWindowLogic {
     pub(super) fn refresh_previous_button(&self) {
         self.window().set_back_button_visible(update_service::previous().is_some());
@@ -145,10 +152,8 @@ impl MainWindowLogic {
                 self.set_device_status(format!("{}{}", t("UpdateFailed"), error));
                 self.updates_done();
             }
-            UpdateCheck::Available(version) => {
-                let body = t("UpdateAvailableBody")
-                    .replace("{0}", update_service::current_version())
-                    .replace("{1}", &version);
+            UpdateCheck::Available { version, failed } => {
+                let body = offer_body(&version, failed);
                 let this = Rc::downgrade(self);
                 confirm(&t("UpdateAvailableTitle"), &body, move |yes| {
                     if let Some(logic) = this.upgrade() {
@@ -247,6 +252,13 @@ mod tests {
             .build(&(UPDATE_UNIT, path))
             .unwrap();
         assert_eq!(follow_update([Ok(removed)].into_iter()), UpdateEnd::Done);
+    }
+
+    #[test]
+    fn a_version_that_did_not_start_is_offered_with_that_said() {
+        let again = offer_body("9.9.9", true);
+        assert_eq!(again, t("UpdateAvailableFailedBody").replace("{0}", update_service::current_version()).replace("{1}", "9.9.9"));
+        assert_ne!(again, offer_body("9.9.9", false));
     }
 
     #[test]

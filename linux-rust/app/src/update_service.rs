@@ -16,7 +16,8 @@ pub enum UpdateCheck {
     UpToDate,
     /// A developer build with nothing newer published: its version and the release it is ahead of.
     Ahead { version: String, release: String },
-    Available(String),
+    /// `failed`: this version was tried here, did not start and was taken back.
+    Available { version: String, failed: bool },
     NoBuild(String),
     /// The feed address answered 404: the latest release carries no update list for this platform.
     NoLinuxRelease,
@@ -50,9 +51,18 @@ fn check_with(env: &dyn Fn(&str) -> Option<OsString>, exe: &Path) -> UpdateCheck
     }
 
     let net = Net::new(&updater::APP.user_agent(&updater::own()));
-    match feed::check(&net, &feed::address(&updater::APP, env), &updater::APP.keys(), &updater::own(), feed::platform()) {
+    answer(feed::check(&net, &feed::address(&updater::APP, env), &updater::APP.keys(), &updater::own(), feed::platform()), &dirs)
+}
+
+/// What the window is told of what the feed said, against what this install remembers.
+pub(crate) fn answer(found: Check, dirs: &Dirs) -> UpdateCheck {
+    match found {
         Check::UpToDate { published } => newest(&updater::own(), published.as_deref()),
-        Check::Available(release) => UpdateCheck::Available(release.version),
+        Check::Available(release) => {
+            // The engine keeps the record of a release it took back, so that it is not offered as a fresh one.
+            let failed = layout::failed(dirs).is_some_and(|record| record.release && record.version == release.version);
+            UpdateCheck::Available { version: release.version, failed }
+        }
         Check::NoBuildForThisPlatform { version } => UpdateCheck::NoBuild(version),
         Check::Failed(why) => failure(why, &updater::APP),
     }
@@ -76,12 +86,20 @@ fn newest(own: &Build, published: Option<&str>) -> UpdateCheck {
 
 pub fn previous() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    let env = |name: &str| std::env::var_os(name);
-    let dirs = Dirs::from_env(&updater::APP, &env).ok()?;
-    if command::updates_itself(&updater::APP, &layout::origin(&dirs, &exe)).is_err() {
+    previous_with(&|name| std::env::var_os(name), &exe)
+}
+
+pub(crate) fn previous_with(env: &dyn Fn(&str) -> Option<OsString>, exe: &Path) -> Option<String> {
+    let dirs = Dirs::from_env(&updater::APP, env).ok()?;
+    let origin = layout::origin(&dirs, exe);
+    if command::updates_itself(&updater::APP, &origin).is_err() {
         return None;
     }
     let id = layout::previous(&dirs)?;
+    // An install beside a running copy makes that copy's build the "previous" one: going there would undo the install.
+    if matches!(&origin, layout::Origin::Managed { id: runs, .. } if *runs == id) {
+        return None;
+    }
     layout::build_of(&dirs, &id).map(|build| build.version)
 }
 
