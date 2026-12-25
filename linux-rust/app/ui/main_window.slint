@@ -480,6 +480,8 @@ export component MainWindow inherits Window {
                                     spacing: 8px;
                                     SfButton {
                                         text: root.lower-binding-button-text;
+                                        // The two buttons of a row share it equally, whatever their names are.
+                                        preferred-width: 0px;
                                         enabled: root.lower-binding-button-enabled;
                                         text-align: left;
                                         pad-x: 10px;
@@ -496,6 +498,8 @@ export component MainWindow inherits Window {
                                         // A hold needs the same physical button as the press.
                                         enabled: root.lower-binding-button-enabled;
                                         text: root.lower-hold-button-text;
+                                        // The two buttons of a row share it equally, whatever their names are.
+                                        preferred-width: 0px;
                                         text-align: left;
                                         pad-x: 10px;
                                         pad-y: 7px;
@@ -513,6 +517,8 @@ export component MainWindow inherits Window {
                                     spacing: 8px;
                                     SfButton {
                                         text: root.upper-binding-button-text;
+                                        // The two buttons of a row share it equally, whatever their names are.
+                                        preferred-width: 0px;
                                         enabled: root.upper-binding-button-enabled;
                                         text-align: left;
                                         pad-x: 10px;
@@ -529,6 +535,8 @@ export component MainWindow inherits Window {
                                         // A hold needs the same physical button as the press.
                                         enabled: root.upper-binding-button-enabled;
                                         text: root.upper-hold-button-text;
+                                        // The two buttons of a row share it equally, whatever their names are.
+                                        preferred-width: 0px;
                                         text-align: left;
                                         pad-x: 10px;
                                         pad-y: 7px;

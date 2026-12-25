@@ -418,6 +418,18 @@ fn titles_and_buttons_take_the_width_of_a_new_text() {
     assert!(new_title > title && new_button > button, "title {title} -> {new_title}, button {button} -> {new_button}");
 }
 
+/// A long name on one side button does not take the row from the button beside it.
+#[test]
+fn the_two_side_buttons_of_a_row_share_it_equally() {
+    let window = main_window(900.0, 696.0);
+    let (long, short) = ("Lower · SHORT:\nA name far longer than the half of the row that its button has", "Lower · LONG:\nDisabled");
+    window.set_lower_binding_button_text(long.into());
+    window.set_lower_hold_button_text(short.into());
+    settle();
+    let (long, short) = (element(&window, long).size().width, element(&window, short).size().width);
+    assert!((long - short).abs() < 1.0 && short > 100.0, "the button with the long name is {long} wide, the one beside it {short}");
+}
+
 /// A main window with a usable pressure slider at preset 3, and the presets it reports. As the program does,
 /// the handler shows the reported preset as text.
 fn pressure_window() -> (MainWindow, Calls) {
