@@ -24,7 +24,7 @@
 use sky_feather_base::health::{self, Problem};
 use sky_feather_base::pens::TabletId;
 use sky_feather_base::Point;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// One resolved digitizer-to-display mapping: the target rectangle in global
 /// logical coordinates plus the display's current rotation.
@@ -134,6 +134,40 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+type IgnoredListener = Arc<dyn Fn(TabletId) + Send + Sync>;
+
+static IGNORED: Mutex<Option<IgnoredListener>> = Mutex::new(None);
+
+/// `listener` is told of every pen whose input begins to be ignored (see [`Policy`]): its output
+/// went away, or the compositor's binding of it did. A digitizer that goes quiet together with
+/// its screen sends no report that would say so. One listener, the reader of the pens: a later
+/// one takes the place of the earlier.
+pub fn on_ignored(listener: impl Fn(TabletId) + Send + Sync + 'static) {
+    *IGNORED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(listener));
+}
+
+/// Changes the state with `edit`, resolves every pen again and tells what follows from it.
+fn change(edit: impl FnOnce(&mut State)) {
+    let ignored = {
+        let mut state = state();
+        edit(&mut state);
+        let ignored = state.refresh();
+        publish_problem(state.problem());
+        ignored
+    };
+    if ignored.is_empty() {
+        return;
+    }
+    // Outside both locks: the listener takes the reader's locks, and a reader that holds its own
+    // maps a point here.
+    let listener = IGNORED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    if let Some(listener) = listener {
+        for id in ignored {
+            listener(id);
+        }
+    }
+}
+
 impl State {
     fn resolve(&self, pen: TabletId) -> PenTarget {
         let (Some(default), Some(workspace)) = (self.default_output(), self.workspace()) else {
@@ -173,11 +207,16 @@ impl State {
         Some(PenMapping { left, top, width: right - left, height: bottom - top, orientation: 1 })
     }
 
-    fn refresh(&mut self) {
+    /// Resolves every pen again. Gives the pens whose input is ignored from now on.
+    fn refresh(&mut self) -> Vec<TabletId> {
         let resolved: Vec<(TabletId, PenTarget)> = self.pens.iter().map(|&id| (id, self.resolve(id))).collect();
+        let mut ignored = Vec::new();
         for &(id, target) in &resolved {
             if self.resolved.iter().any(|&(p, t)| p == id && t == target) {
                 continue;
+            }
+            if target == PenTarget::Disabled {
+                ignored.push(id);
             }
             let line = match target {
                 PenTarget::Output(m) => {
@@ -191,6 +230,7 @@ impl State {
             sky_feather_base::log::write("PEN-MAP", &line);
         }
         self.resolved = resolved;
+        ignored
     }
 
     /// Whether [`Problem::CompositorBinding`] is active for the current state.
@@ -255,18 +295,12 @@ fn apply_area(m: PenMapping, (x, y, w, h): (f64, f64, f64, f64)) -> PenMapping {
 
 /// Called by the output listener with every current output.
 pub fn set_outputs(outputs: Vec<Output>) {
-    let mut state = state();
-    state.outputs = outputs;
-    state.refresh();
-    publish_problem(state.problem());
+    change(|state| state.outputs = outputs);
 }
 
 /// Called by the tablet-binding listener with the compositor's settings of every tablet.
 pub fn set_tablet_bindings(bindings: Vec<TabletBinding>) {
-    let mut state = state();
-    state.bindings = bindings;
-    state.refresh();
-    publish_problem(state.problem());
+    change(|state| state.bindings = bindings);
 }
 
 /// Called by the tablet-binding listener: whether the compositor's binding source is
@@ -280,18 +314,12 @@ pub fn set_binding_source(running: bool) {
 
 /// Called by the app with the HID ids of every digitizer the reader is bound to.
 pub fn set_active_pens(pens: Vec<TabletId>) {
-    let mut state = state();
-    state.pens = pens;
-    state.refresh();
-    publish_problem(state.problem());
+    change(|state| state.pens = pens);
 }
 
 /// Called with the mapping policy for pens whose target is not known.
 pub fn set_policy(policy: Policy) {
-    let mut state = state();
-    state.policy = policy;
-    state.refresh();
-    publish_problem(state.problem());
+    change(|state| state.policy = policy);
 }
 
 /// The HID ids of every digitizer Sky Feather reads, as the app last set them.
@@ -453,6 +481,28 @@ mod tests {
         // A twin KWin does not know is unbound, not the first device's output.
         let alone = with_policy(state(vec![bound(MAIN, "eDP-1")]), IGNORE_BOTH);
         assert_eq!(alone.resolve(twin), PenTarget::Disabled);
+    }
+
+    #[test]
+    fn a_pen_whose_output_goes_away_is_told_ignored_once_each_time() {
+        let mut s = with_policy(state(vec![bound(MAIN, "eDP-1"), bound(LOWER, "DP-1")]), IGNORE_BOTH);
+        s.pens = vec![MAIN, LOWER];
+        let (both, upper_only) = (s.outputs.clone(), vec![s.outputs[1].clone()]);
+        assert!(s.refresh().is_empty());
+        // The lower screen is switched off: its pen is ignored from now on, the other is not.
+        s.outputs = upper_only.clone();
+        assert_eq!(s.refresh(), vec![LOWER]);
+        // Nothing changed for it since.
+        s.outputs[0].mapping.left = 0;
+        assert!(s.refresh().is_empty());
+        // Back and away again is said again.
+        s.outputs = both;
+        assert!(s.refresh().is_empty());
+        s.outputs = upper_only;
+        assert_eq!(s.refresh(), vec![LOWER]);
+        // So is a pen that loses its binding.
+        s.bindings.remove(0);
+        assert_eq!(s.refresh(), vec![MAIN]);
     }
 
     #[test]

@@ -874,6 +874,17 @@ impl Inner {
         }
     }
 
+    /// The screen map began to ignore the digitizer `id`: its screen went away. It holds nothing
+    /// and owns the pen no more, as if it were gone; one that goes quiet with its screen would
+    /// never report the pen out of range, and the other digitizers would stay rejected.
+    fn ignored(&self, id: TabletId) {
+        let running = self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for digitizer in running.iter().filter(|digitizer| digitizer.binding.id == id) {
+            log::write("RAW-PEN", &format!("{} is ignored from now on: what it held is released", digitizer.binding.device_keyword));
+            self.shared.take_release(&digitizer.state, true, &mut Vec::new());
+        }
+    }
+
     /// The machine woke from suspend. No digitizer owns the pen or sees it any more (one that
     /// went quiet without an out-of-range report would keep both for good), a button let go while
     /// the machine slept is up (no report says so, and its key would stay down), and a reader
@@ -928,6 +939,12 @@ impl RawButtonReader {
         if let Err(err) = watching {
             log::write("RAW-PEN", &format!("resume from suspend is not watched ({err}); readers restart on the next device event"));
         }
+        let weak = Arc::downgrade(&inner);
+        pen_screen_mapper::on_ignored(move |id| {
+            if let Some(inner) = weak.upgrade() {
+                inner.ignored(id);
+            }
+        });
         Self { inner }
     }
 
@@ -1764,6 +1781,39 @@ mod tests {
 
     type State = Mutex<DigitizerState>;
     type Changes = Calls<(i32, ButtonChange)>;
+
+    #[test]
+    fn a_digitizer_whose_screen_went_away_gives_the_pen_up_without_a_report() {
+        let (shared, _, _, buttons) = hinge();
+        let (main, lower) = (Arc::new(state(A)), Arc::new(state(B)));
+        let mut of_lower = idle_digitizer(Arc::clone(&lower));
+        of_lower.binding.id = B;
+        let inner = Inner { shared: Arc::new(shared), running: Mutex::new(vec![idle_digitizer(Arc::clone(&main)), of_lower]) };
+        // The pen hovers over the lower screen, which is switched off; its digitizer says no more.
+        feed(&inner.shared, &lower, 0x20);
+        // The pen goes to the main screen: the lower digitizer still owns it, the press is dropped.
+        feed(&inner.shared, &main, 0x22);
+        feed(&inner.shared, &main, 0x20);
+        assert!(buttons.lock().unwrap().is_empty());
+        inner.ignored(B);
+        feed(&inner.shared, &main, 0x22);
+        assert_eq!(*buttons.lock().unwrap(), [(0, ButtonChange::Down)]);
+    }
+
+    #[test]
+    fn a_digitizer_whose_screen_went_away_lets_go_of_what_it_held() {
+        let (shared, _, _, buttons) = hinge();
+        let lower = Arc::new(state(B));
+        let mut of_lower = idle_digitizer(Arc::clone(&lower));
+        of_lower.binding.id = B;
+        let inner = Inner { shared: Arc::new(shared), running: Mutex::new(vec![of_lower]) };
+        feed(&inner.shared, &lower, 0x22);
+        inner.ignored(A); // another digitizer: nothing of this one changes
+        assert_eq!(*buttons.lock().unwrap(), [(0, ButtonChange::Down)]);
+        inner.ignored(B);
+        assert_eq!(*buttons.lock().unwrap(), [(0, ButtonChange::Down), (0, ButtonChange::Cancelled)]);
+        assert!(inner.shared.pen().in_range.is_empty());
+    }
 
     /// Two digitizers at the hinge and the button changes that are passed on.
     fn hinge() -> (Shared, State, State, Changes) {
