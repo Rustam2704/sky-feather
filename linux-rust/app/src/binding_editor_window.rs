@@ -124,6 +124,12 @@ fn limited(before: &str, after: &str, cursor: usize, fits: impl Fn(&str) -> bool
     after.char_indices().rev().map(|(cut, _)| (after[..cut].to_string(), cut)).find(|(name, _)| fits(name))
 }
 
+/// The name of a binding whose name field was left empty: the label of its action, and of a label
+/// longer than the menu shows whole (another font, another language) the part that is shown.
+fn default_name(label: &str, fits: impl Fn(&str) -> bool) -> String {
+    limited("", label, label.len(), fits).map_or_else(|| label.to_string(), |(shown, _)| shown.trim_end().to_string())
+}
+
 /// Why `value` cannot be saved for an action of `kind`; `None` when it can. A key chord
 /// with a key the executor has no name for, or a program that is not there, would be saved and
 /// then never fire. An empty program is the screenshot.
@@ -699,7 +705,7 @@ fn key_token(code: KeyCode) -> Option<String> {
 fn save_on_click(window: &BindingEditorWindow, choices: &[Choice]) -> Option<(String, ActionKind, String)> {
     let choice = usize::try_from(window.get_action_type_index()).ok().and_then(|i| choices.get(i))?;
     let typed = window.get_binding_name_text();
-    let name = if typed.trim().is_empty() { t(choice.key) } else { typed.trim().to_string() };
+    let name = if typed.trim().is_empty() { default_name(&t(choice.key), name_fits) } else { typed.trim().to_string() };
     let value = window.get_binding_value_text().trim().to_string();
     // Save is disabled while the value has a problem; Enter reaches this too.
     if value_problem(choice.kind, &value).is_some() {
@@ -741,6 +747,14 @@ mod tests {
         assert_eq!(super::limited("abcdefg", "abcdef", 6, fits), Some(("abc".into(), 3)));
         // A cursor that is no place in the text is the end of it.
         assert_eq!(super::limited("abc", "abcd", 9, fits), Some(("abc".into(), 3)));
+    }
+
+    #[test]
+    fn a_name_left_empty_is_the_label_of_the_action_as_far_as_it_fits() {
+        let fits = |name: &str| name.chars().count() <= 12;
+        assert_eq!(default_name("Right click", fits), "Right click");
+        assert_eq!(default_name("Right mouse button", fits), "Right mouse");
+        assert_eq!(default_name("Правая кнопка мыши", fits), "Правая кнопк");
     }
 
     #[test]

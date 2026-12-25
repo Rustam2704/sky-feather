@@ -91,6 +91,11 @@ public partial class BindingEditorWindow : Window
         return null;
     }
 
+    // The name of a binding whose name field was left empty: the label of its action, and of a label longer than
+    // the menu shows whole (another language) the part that is shown.
+    internal static string DefaultName(string label, Func<string, bool> fits) =>
+        Limited("", label, label.Length, fits)?.Name.TrimEnd() ?? label;
+
     private void BindingName_OnTextChanged(object sender, TextChangedEventArgs e)
     {
         var kept = Limited(_nameHeld, BindingName.Text, BindingName.CaretIndex, RadialRenderer.NameFits);
@@ -257,7 +262,7 @@ public partial class BindingEditorWindow : Window
             MessageBox.Show(this, Localization.T("ProgramMissing"), Title, MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        ResultName = string.IsNullOrWhiteSpace(BindingName.Text) ? choice.Label : BindingName.Text.Trim();
+        ResultName = string.IsNullOrWhiteSpace(BindingName.Text) ? DefaultName(choice.Label, RadialRenderer.NameFits) : BindingName.Text.Trim();
         ResultKind = choice.Kind;
         ResultValue = value;
         DialogResult = true;

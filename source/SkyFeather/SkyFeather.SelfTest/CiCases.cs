@@ -1141,6 +1141,12 @@ internal static class CiCases
         Rule("a name from outside loses its end", "abcdefg", "abcdef", 6, "abc|3", name => name.Length <= 3);
         Rule("a caret outside the text is its end", "abc", "abcd", 9, "abc|3", name => name.Length <= 3);
 
+        Check("an empty name: a label that fits is the name",
+            BindingEditorWindow.DefaultName("Right click", name => name.Length <= 12) == "Right click");
+        Check("an empty name: of a longer label the part that fits",
+            BindingEditorWindow.DefaultName("Right mouse button", name => name.Length <= 12) == "Right mouse",
+            BindingEditorWindow.DefaultName("Right mouse button", name => name.Length <= 12));
+
         // The windows of the program belong to a thread of their own kind.
         var desktop = new Thread(() =>
         {
@@ -1164,6 +1170,16 @@ internal static class CiCases
             Check($"the menu shows all of \"{name}\"", RadialRenderer.NameFits(name));
         foreach (var name in new[] { "A very long name of an action that no sector has room for at all", new string('m', 60) })
             Check($"the menu does not show all of \"{name}\"", !RadialRenderer.NameFits(name));
+
+        // A name left empty becomes the label of the action: the menu shows every label whole.
+        foreach (var language in new[] { "EN", "UA", "RU" })
+        {
+            Localization.SetLanguage(language);
+            foreach (var key in new[] { "Disabled", "Keys", "Program", "RightClick" })
+                Check($"{language}: the menu shows all of the label \"{Localization.T(key)}\"", RadialRenderer.NameFits(Localization.T(key)));
+        }
+        Localization.SetLanguage("EN");
+        Check("the menu shows all of the label \"Radial Menu\"", RadialRenderer.NameFits("Radial Menu"));
 
         const string old = "A very long name of an action that no sector has room for at all";
         var editor = new BindingEditorWindow("target", old, ActionKind.Keys, "CTRL+Z");
