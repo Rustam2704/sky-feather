@@ -13,6 +13,8 @@ public partial class BindingEditorWindow : Window
     private bool _modifiersAlone;
     private string _beforeCapture = "";
     private ActionKind _shownKind;
+    // The name the field holds: what an edit that does not fit goes back to.
+    private string _nameHeld;
     private sealed record Choice(string Label, ActionKind Kind) { public override string ToString() => Label; }
 
     // A capture that waits in the background gets no keys: the pen's buttons go on
@@ -46,10 +48,61 @@ public partial class BindingEditorWindow : Window
             new Choice("Radial Menu", ActionKind.RadialMenu),
             new Choice(Localization.T("RightClick"), ActionKind.RightClick)
         };
-        BindingName.Text = name;
+        // A name from a settings file written by hand or by an earlier version may be longer than the menu
+        // shows: the field holds the part that is shown.
+        _nameHeld = Limited("", name, name.Length, RadialRenderer.NameFits)?.Name ?? name;
+        BindingName.Text = _nameHeld;
+        BindingName.TextChanged += BindingName_OnTextChanged;
         BindingValue.Text = value;
         // An action this version does not know has no choice of its own: it shows as Disabled, the first.
         ActionType.SelectedItem = ((Choice[])ActionType.ItemsSource).FirstOrDefault(c => c.Kind == kind) ?? ActionType.Items[0];
+    }
+
+    // What the name field holds after an edit that made `before` into `after` and left the caret at `caret`, and
+    // where the caret stands then; null when the field holds `after`. A name is as long as the menu shows whole
+    // (`fits`): of what the edit put in, as much stays as still fits, as in a field with a length limit. An edit
+    // that put nothing in and left a name that does not fit (two words joined into one that takes a line more) is
+    // not taken.
+    internal static (string Name, int Caret)? Limited(string before, string after, int caret, Func<string, bool> fits)
+    {
+        if (fits(after)) return null;
+        // What stands after the caret stood there before the edit; between the start the edit left alone and the
+        // caret stands what it put in.
+        var rest = caret >= 0 && caret <= after.Length && before.EndsWith(after[caret..], StringComparison.Ordinal)
+            ? after[caret..] : "";
+        var start = before[..^rest.Length];
+        var end = after.Length - rest.Length;
+        var head = 0;
+        while (head < start.Length && head < end && start[head] == after[head]) head++;
+        // The two halves of a letter outside the basic plane stay together.
+        if (head > 0 && char.IsHighSurrogate(after[head - 1])) head--;
+        for (var cut = end - 1; cut >= head; cut--)
+        {
+            if (char.IsLowSurrogate(after[cut])) continue;
+            var name = after[..cut] + rest;
+            if (fits(name)) return (name, cut);
+        }
+        if (fits(before)) return (before, start.Length);
+        // The field held a name that does not fit (it was put there from outside): the start of the new one stays.
+        for (var cut = after.Length - 1; cut >= 0; cut--)
+        {
+            if (!char.IsLowSurrogate(after[cut]) && fits(after[..cut])) return (after[..cut], cut);
+        }
+        return null;
+    }
+
+    private void BindingName_OnTextChanged(object sender, TextChangedEventArgs e)
+    {
+        var kept = Limited(_nameHeld, BindingName.Text, BindingName.CaretIndex, RadialRenderer.NameFits);
+        if (kept is not var (name, caret))
+        {
+            _nameHeld = BindingName.Text;
+            return;
+        }
+        // Setting the text raises this event again: the name fits then, and is only noted.
+        _nameHeld = name;
+        BindingName.Text = name;
+        BindingName.CaretIndex = caret;
     }
 
     private void ActionType_OnSelectionChanged(object sender, SelectionChangedEventArgs e)

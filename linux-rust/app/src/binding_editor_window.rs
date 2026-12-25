@@ -9,6 +9,7 @@ use slint::{ComponentHandle, ModelRc, PlatformError, SharedString, VecModel};
 use sky_feather_base::localization::t;
 use sky_feather_base::{ActionKind, log};
 use sky_feather_input::action_executor::{chord_is_valid, program_file};
+use sky_feather_radial::radial_renderer::name_fits;
 
 use crate::window_owner::set_owner;
 use crate::{BindingEditorWindow, MainWindow};
@@ -33,6 +34,8 @@ struct Editor {
     capture_previous: Rc<RefCell<Option<String>>>,
     on_saved: OnSaved,
     texts: Texts,
+    /// The name the field holds: what an edit that does not fit goes back to.
+    name_held: Rc<RefCell<String>>,
 }
 
 impl Editor {
@@ -43,6 +46,7 @@ impl Editor {
             capture_previous: Rc::clone(&self.capture_previous),
             on_saved: Rc::clone(&self.on_saved),
             texts: Rc::clone(&self.texts),
+            name_held: Rc::clone(&self.name_held),
         }
     }
 }
@@ -92,6 +96,32 @@ struct Choice {
     /// The localization key of the label: the label follows the language.
     key: &'static str,
     kind: ActionKind,
+}
+
+/// What the name field holds after an edit that made `before` into `after` and left the cursor at
+/// the byte offset `cursor`, and the offset the cursor stands at then; `None` when the field holds
+/// `after`. A name is as long as the menu shows whole (`fits`): of what the edit put in, as much
+/// stays as still fits, as in a field with a length limit. An edit that put nothing in and left a
+/// name that does not fit (two words joined into one that takes a line more) is not taken.
+fn limited(before: &str, after: &str, cursor: usize, fits: impl Fn(&str) -> bool) -> Option<(String, usize)> {
+    if fits(after) {
+        return None;
+    }
+    // What stands after the cursor stood there before the edit; between the start the edit left
+    // alone and the cursor stands what it put in.
+    let rest = after.get(cursor..).filter(|rest| before.ends_with(rest)).unwrap_or("");
+    let (start, end) = (&before[..before.len() - rest.len()], after.len() - rest.len());
+    let head: usize = start.chars().zip(after[..end].chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
+    let put_in = &after[head..end];
+    let mut shorter = put_in.char_indices().rev().map(|(cut, _)| (format!("{}{}{rest}", &after[..head], &put_in[..cut]), head + cut));
+    if let Some(kept) = shorter.find(|(name, _)| fits(name)) {
+        return Some(kept);
+    }
+    if fits(before) {
+        return Some((before.to_string(), start.len()));
+    }
+    // The field held a name that does not fit (it was put there from outside): the start of the new one stays.
+    after.char_indices().rev().map(|(cut, _)| (after[..cut].to_string(), cut)).find(|(name, _)| fits(name))
 }
 
 /// Why `value` cannot be saved for an action of `kind`; `None` when it can. A key chord
@@ -230,14 +260,18 @@ pub fn show(
     ]);
     let texts: Texts = Rc::new(texts);
     localize(&window, &choices, &texts);
-    window.set_binding_name_text(name.into());
+    // A name from a settings file written by hand or by an earlier version may be longer than the
+    // menu shows: the field holds the part that is shown.
+    let name = limited("", name, name.len(), name_fits).map_or_else(|| name.to_string(), |(shown, _)| shown);
+    window.set_binding_name_text(name.as_str().into());
     window.set_binding_value_text(value.into());
     let selected = choices.iter().position(|c| c.kind == kind).unwrap_or(0);
     window.set_action_type_index(selected as i32);
     // Selecting the item raises SelectionChanged in WPF; do the same here.
     action_type_on_selection_changed(&window, &choices[selected]);
     refresh_value_problem(&window, &choices);
-    let editor = Editor { window, choices, capture_previous: Rc::default(), on_saved: Rc::new(on_saved), texts };
+    let name_held = Rc::new(RefCell::new(name));
+    let editor = Editor { window, choices, capture_previous: Rc::default(), on_saved: Rc::new(on_saved), texts, name_held };
     wire(&editor);
 
     if let Err(err) = editor.window.show() {
@@ -250,7 +284,7 @@ pub fn show(
 
 /// Connects the callbacks of an editor whose properties are filled.
 fn wire(editor: &Editor) {
-    let Editor { window, choices, capture_previous, on_saved, .. } = editor;
+    let Editor { window, choices, capture_previous, on_saved, name_held, .. } = editor;
     let chosen = usize::try_from(window.get_action_type_index()).ok().and_then(|i| choices.get(i));
     let selected_kind = Cell::new(chosen.map_or(ActionKind::None, |choice| choice.kind));
     let held = Rc::new(Held::default());
@@ -270,6 +304,23 @@ fn wire(editor: &Editor) {
                 action_type_on_selection_changed(&window, choice);
             }
             refresh_value_problem(&window, &choices);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let held = Rc::clone(name_held);
+        window.on_name_edited(move |cursor| {
+            let Some(window) = weak.upgrade() else { return };
+            let typed = window.get_binding_name_text();
+            let kept = limited(&held.borrow(), &typed, usize::try_from(cursor).unwrap_or(typed.len()), name_fits);
+            *held.borrow_mut() = match kept {
+                Some((name, cursor)) => {
+                    window.set_binding_name_text(name.as_str().into());
+                    window.invoke_name_cursor(i32::try_from(cursor).unwrap_or(i32::MAX));
+                    name
+                }
+                None => typed.into(),
+            };
         });
     }
     {
@@ -664,6 +715,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_name_is_as_long_as_fits() {
+        // Five letters fit, and no word may stand third.
+        let fits = |name: &str| name.chars().count() <= 5 && name.split(' ').count() <= 2;
+        let limited = |before: &str, after: &str, cursor: usize| limited(before, after, cursor, fits);
+        assert_eq!(limited("abcd", "abcde", 5), None);
+        assert_eq!(limited("abcde", "abcd", 4), None);
+        // A letter more at the end, in the middle and at the start is not taken; the cursor stays where it was.
+        assert_eq!(limited("abcde", "abcdef", 6), Some(("abcde".into(), 5)));
+        assert_eq!(limited("abcde", "abXcde", 3), Some(("abcde".into(), 2)));
+        assert_eq!(limited("abcde", "Xabcde", 1), Some(("abcde".into(), 0)));
+        assert_eq!(limited("mmmmm", "mmmmmm", 1), Some(("mmmmm".into(), 0)));
+        // Of a pasted text the start that fits stays, where it was pasted.
+        assert_eq!(limited("", "abcdefgh", 8), Some(("abcde".into(), 5)));
+        assert_eq!(limited("ab", "aXYZWb", 5), Some(("aXYZb".into(), 4)));
+        assert_eq!(limited("яб", "яЦЦЦЦб", 10), Some(("яЦЦЦб".into(), 8)));
+        // A paste over a selection: the selection goes, of the paste stays what fits.
+        assert_eq!(limited("abcde", "aXYZWVe", 6), Some(("aXYZe".into(), 4)));
+        assert_eq!(limited("ab c", "ab c d", 6), Some(("ab c".into(), 4)));
+        // Deleting the space joins two words into a third "word" here: the edit is not taken.
+        let fits = |name: &str| !name.contains("bc");
+        assert_eq!(super::limited("b c", "bc", 1, fits), Some(("b c".into(), 2)));
+        // A name that was put in from outside and does not fit loses its end at the first edit.
+        let fits = |name: &str| name.chars().count() <= 3;
+        assert_eq!(super::limited("abcdefg", "abcdef", 6, fits), Some(("abc".into(), 3)));
+        // A cursor that is no place in the text is the end of it.
+        assert_eq!(super::limited("abc", "abcd", 9, fits), Some(("abc".into(), 3)));
+    }
+
+    #[test]
+    fn the_name_field_takes_no_more_than_the_menu_shows() {
+        use slint::platform::WindowEvent;
+
+        // A machine without a font lays out nothing: every name fits there.
+        if name_fits(&"m".repeat(60)) {
+            return;
+        }
+        i_slint_backend_testing::init_no_event_loop();
+        let window = BindingEditorWindow::new().unwrap();
+        window.set_action_type_index(0);
+        let editor = Editor {
+            window,
+            choices: Rc::new(vec![Choice { key: "Disabled", kind: ActionKind::None }]),
+            capture_previous: Rc::default(),
+            on_saved: Rc::new(|_: String, _: ActionKind, _: String| -> Result<(), String> { Ok(()) }),
+            texts: Rc::new(|| (String::new(), String::new())),
+            name_held: Rc::default(),
+        };
+        wire(&editor);
+        editor.window.show().unwrap();
+        let press = |text: SharedString| {
+            editor.window.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            editor.window.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        press(slint::platform::Key::Tab.into());
+        for _ in 0..60 {
+            press("m".into());
+        }
+        let held = editor.window.get_binding_name_text().to_string();
+        assert!(!held.is_empty() && held.len() < 60 && held.chars().all(|letter| letter == 'm'), "{held}");
+        assert!(name_fits(&held) && !name_fits(&format!("{held}m")), "{held}");
+        // Nor does a letter go in at the start, and the next one typed lands where the cursor was.
+        press(slint::platform::Key::Home.into());
+        press("m".into());
+        assert_eq!(editor.window.get_binding_name_text(), held.as_str());
+        press(slint::platform::Key::Backspace.into());
+        assert_eq!(editor.window.get_binding_name_text(), held.as_str(), "the cursor left the start");
+        press(slint::platform::Key::Delete.into());
+        press("i".into());
+        assert_eq!(editor.window.get_binding_name_text().to_string(), format!("i{}", &held[1..]));
+    }
+
+    #[test]
     fn a_chord_with_an_unknown_key_cannot_be_saved() {
         assert!(value_problem(ActionKind::Keys, "Ctrl+Hyper").is_some());
         assert!(value_problem(ActionKind::Keys, "").is_some());
@@ -820,7 +943,7 @@ mod tests {
         action_type_on_selection_changed(&window, &choices[1]);
         window.set_binding_value_text("Ctrl+Hyper".into());
         refresh_value_problem(&window, &choices);
-        let open = Editor { window, choices, capture_previous: Rc::default(), on_saved, texts };
+        let open = Editor { window, choices, capture_previous: Rc::default(), on_saved, texts, name_held: Rc::default() };
 
         sky_feather_base::localization::set_language("RU");
         let next = successor(&open).unwrap().window;

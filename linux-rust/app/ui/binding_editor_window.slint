@@ -41,6 +41,9 @@ export component BindingEditorWindow inherits Window {
     property <string> problem-text: root.value-error-text != "" ? root.value-error-text
         : root.save-error-entered == root.entered ? root.save-error-text : "";
 
+    /// The name was typed, pasted or deleted in, and the cursor stands at this byte offset now:
+    /// Rust keeps of the name what the menu shows whole.
+    callback name-edited(int);
     callback action-type-changed(int);
     callback value-edited();
     callback browse-clicked();
@@ -57,6 +60,11 @@ export component BindingEditorWindow inherits Window {
 
     public function focus-value() {
         value-scope.focus();
+    }
+
+    /// The cursor of the name field, after Rust put back a name that fits.
+    public function name-cursor(offset: int) {
+        name-field.set-cursor(offset);
     }
 
     // The parameter was typed, captured or browsed: Rust checks it.
@@ -116,8 +124,11 @@ export component BindingEditorWindow inherits Window {
                 vertical-alignment: center;
             }
 
-            SfLineEdit {
+            name-field := SfLineEdit {
                 text <=> root.binding-name-text;
+                edited => {
+                    root.name-edited(self.cursor);
+                }
                 accepted => {
                     root.default-action();
                 }

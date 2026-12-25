@@ -525,6 +525,16 @@ export component SfLineEdit inherits Rectangle {
     out property <bool> has-focus: input.has-focus;
     /// Enter in the field (the field takes that key, so a dialog's default button is pressed from here).
     callback accepted <=> input.accepted;
+    /// The person changed the text (typing, pasting, deleting); a text set from outside does not call it.
+    callback edited <=> input.edited;
+
+    /// The byte offset of the text the cursor stands at.
+    out property <int> cursor: input.cursor-position-byte-offset;
+
+    /// Puts the cursor at a byte offset of the text, with nothing selected.
+    public function set-cursor(offset: int) {
+        input.set-selection-offsets(offset, offset);
+    }
 
     forward-focus: input;
     height: 28px;

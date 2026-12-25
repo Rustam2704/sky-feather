@@ -77,6 +77,26 @@ public static class RadialRenderer
         return brush;
     }
 
+    // A sector's name as the menu shows it: wrapped by word, and with more of it than the box holds cut to an
+    // ellipsis on the last line that fits.
+    private static TextBlock Label(string caption) => new()
+    {
+        Text = caption,
+        Foreground = Brushes.White, FontFamily = new FontFamily("Segoe UI"), FontSize = LabelFontSize,
+        FontWeight = FontWeights.SemiBold, TextAlignment = TextAlignment.Center,
+        TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis,
+        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+    };
+
+    // Whether the menu shows a name whole in a sector: on the lines the label's box holds, with no ellipsis.
+    // The editor asks this before it takes a name, so it is the menu's own label, laid out in the box's width.
+    internal static bool NameFits(string name)
+    {
+        var label = Label(name);
+        label.Measure(new Size(LabelBoxWidth, double.PositiveInfinity));
+        return label.DesiredSize.Height <= LabelBoxHeight;
+    }
+
     public static RadialVisual Draw(Canvas surface, IReadOnlyList<RadialBinding> labels,
         string centerGlyph, double centerGlyphSize)
     {
@@ -137,14 +157,7 @@ public static class RadialRenderer
 
             var angle = (start + 22.5) * Math.PI / 180;
             var caption = i < labels.Count ? labels[i].Name : "Disabled";
-            var text = new TextBlock
-            {
-                Text = caption,
-                Foreground = Brushes.White, FontFamily = new FontFamily("Segoe UI"), FontSize = LabelFontSize,
-                FontWeight = FontWeights.SemiBold, TextAlignment = TextAlignment.Center,
-                TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis,
-                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
-            };
+            var text = Label(caption);
             var box = new Grid { Width = LabelBoxWidth, Height = LabelBoxHeight, Opacity = NormalOpacity, IsHitTestVisible = false, CacheMode = new BitmapCache(HoverScale) };
             box.Children.Add(text);
             Canvas.SetLeft(box, Cx + Math.Cos(angle) * LabelRadius - box.Width / 2);
@@ -152,13 +165,7 @@ public static class RadialRenderer
             boxes.Add(box);
             group.Children.Add(box);
 
-            var highlightText = new TextBlock
-            {
-                Text = caption, Foreground = Brushes.White, FontFamily = new FontFamily("Segoe UI"), FontSize = LabelFontSize,
-                FontWeight = FontWeights.SemiBold, TextAlignment = TextAlignment.Center,
-                TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis,
-                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
-            };
+            var highlightText = Label(caption);
             var highlightBox = new Grid { Width = box.Width, Height = box.Height, Opacity = DormantOpacity, IsHitTestVisible = false, CacheMode = new BitmapCache(HoverScale) };
             highlightBox.Children.Add(highlightText);
             Canvas.SetLeft(highlightBox, Canvas.GetLeft(box));

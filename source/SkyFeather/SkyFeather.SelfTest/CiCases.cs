@@ -55,6 +55,7 @@ internal static class CiCases
         ("43-refused-is-persons", Case43),
         ("44-duplicate-keys", Case44),
         ("autostart-without-run-key", AutoStartWithoutRunKey),
+        ("name-limit", NameLimit),
         ("raw-input-clock", RawInputClock),
     ];
 
@@ -1112,6 +1113,111 @@ internal static class CiCases
         Check("switched on", AutoStartManager.IsEnabled());
         AutoStartManager.SetEnabled(false);
         Check("switched off again", !AutoStartManager.IsEnabled());
+    }
+
+    // The name of a binding is as long as the menu shows whole: the rule, the menu's measure, and the field of
+    // the editor on a real desktop.
+    private static void NameLimit()
+    {
+        static string Show((string Name, int Caret)? kept) => kept is var (name, caret) ? $"{name}|{caret}" : "kept";
+        // Five letters fit, and no word may stand third.
+        static bool Five(string name) => name.Length <= 5 && name.Split(' ').Length <= 2;
+        void Rule(string label, string before, string after, int caret, string expected, Func<string, bool>? fits = null)
+        {
+            var got = Show(BindingEditorWindow.Limited(before, after, caret, fits ?? Five));
+            Check($"rule: {label}", got == expected, got);
+        }
+        Rule("a name that fits is kept", "abcd", "abcde", 5, "kept");
+        Rule("a letter more at the end", "abcde", "abcdef", 6, "abcde|5");
+        Rule("a letter more in the middle", "abcde", "abXcde", 3, "abcde|2");
+        Rule("a letter more at the start", "abcde", "Xabcde", 1, "abcde|0");
+        Rule("the same letter at the start", "mmmmm", "mmmmmm", 1, "mmmmm|0");
+        Rule("a paste into an empty field", "", "abcdefgh", 8, "abcde|5");
+        Rule("a paste in the middle", "ab", "aXYZWb", 5, "aXYZb|4");
+        Rule("a paste over a selection", "abcde", "aXYZWVe", 6, "aXYZe|4");
+        Rule("a third word", "ab c", "ab c d", 6, "ab c|4");
+        Rule("a letter of two halves is not cut", "", "ab\U0001F600\U0001F600", 6, "ab\U0001F600|4");
+        Rule("joined words are not taken", "b c", "bc", 1, "b c|2", name => !name.Contains("bc"));
+        Rule("a name from outside loses its end", "abcdefg", "abcdef", 6, "abc|3", name => name.Length <= 3);
+        Rule("a caret outside the text is its end", "abc", "abcd", 9, "abc|3", name => name.Length <= 3);
+
+        // The windows of the program belong to a thread of their own kind.
+        var desktop = new Thread(() =>
+        {
+            try
+            {
+                NameLimitOnDesktop();
+            }
+            catch (Exception ex)
+            {
+                Check("name limit on the desktop threw", false, ex.ToString());
+            }
+        });
+        desktop.SetApartmentState(ApartmentState.STA);
+        desktop.Start();
+        desktop.Join();
+    }
+
+    private static void NameLimitOnDesktop()
+    {
+        foreach (var name in new[] { "", "Undo", "Brush size", "Copy the whole page" })
+            Check($"the menu shows all of \"{name}\"", RadialRenderer.NameFits(name));
+        foreach (var name in new[] { "A very long name of an action that no sector has room for at all", new string('m', 60) })
+            Check($"the menu does not show all of \"{name}\"", !RadialRenderer.NameFits(name));
+
+        const string old = "A very long name of an action that no sector has room for at all";
+        var editor = new BindingEditorWindow("target", old, ActionKind.Keys, "CTRL+Z");
+        var shown = editor.BindingName.Text;
+        Console.WriteLine($"      of the old name the field holds \"{shown}\"");
+        Check("an old long name: the field holds its start, and it fits",
+            shown.Length > 0 && old.StartsWith(shown) && RadialRenderer.NameFits(shown), shown);
+        Check("an old long name: a letter more of it would not fit", !RadialRenderer.NameFits(old[..(shown.Length + 1)]));
+
+        editor.Show();
+        try
+        {
+            void Type(string text)
+            {
+                var composition = new System.Windows.Input.TextComposition(System.Windows.Input.InputManager.Current, editor.BindingName, text);
+                editor.BindingName.RaiseEvent(new System.Windows.Input.TextCompositionEventArgs(System.Windows.Input.Keyboard.PrimaryDevice, composition)
+                {
+                    RoutedEvent = System.Windows.Input.TextCompositionManager.TextInputEvent
+                });
+            }
+            editor.BindingName.Focus();
+            editor.BindingName.Text = "";
+            Type("a");
+            if (editor.BindingName.Text != "a")
+            {
+                Console.WriteLine($"      typing does not reach the field on this desktop (\"{editor.BindingName.Text}\"): the paste is checked alone");
+            }
+            else
+            {
+                editor.BindingName.Text = "";
+                for (var i = 0; i < 60; i++) Type("m");
+                var typed = editor.BindingName.Text;
+                Console.WriteLine($"      of 60 typed letters the field holds {typed.Length}");
+                Check("typing stops where the name stops fitting",
+                    typed.Length is > 0 and < 60 && typed.All(letter => letter == 'm') && RadialRenderer.NameFits(typed) && !RadialRenderer.NameFits(typed + "m"), typed);
+                Check("the caret stands at the end", editor.BindingName.CaretIndex == typed.Length, $"{editor.BindingName.CaretIndex}");
+                editor.BindingName.CaretIndex = 0;
+                Type("m");
+                Check("a letter more at the start is not taken", editor.BindingName.Text == typed, editor.BindingName.Text);
+                Check("the caret stays at the start", editor.BindingName.CaretIndex == 0, $"{editor.BindingName.CaretIndex}");
+            }
+
+            // A paste is a change of the selection's text.
+            editor.BindingName.Text = "";
+            editor.BindingName.SelectedText = new string('m', 60);
+            var pasted = editor.BindingName.Text;
+            Console.WriteLine($"      of 60 pasted letters the field holds {pasted.Length}");
+            Check("of a paste the start that fits stays",
+                pasted.Length is > 0 and < 60 && RadialRenderer.NameFits(pasted) && !RadialRenderer.NameFits(pasted + "m"), pasted);
+        }
+        finally
+        {
+            editor.Close();
+        }
     }
 
     private static void RawInputClock()
