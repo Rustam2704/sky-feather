@@ -5,6 +5,6 @@ edition.workspace = true
 
 [dependencies]
 chrono = "0.4.45"
-sky-feather-base = { version = "1.0.10", path = "../base" }
-sky-feather-pens = { version = "1.0.10", path = "../pens" }
+sky-feather-base = { version = "1.0.11", path = "../base" }
+sky-feather-pens = { version = "1.0.11", path = "../pens" }
 
