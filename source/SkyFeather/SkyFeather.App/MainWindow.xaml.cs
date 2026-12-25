@@ -36,6 +36,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         Localization.SetLanguage(_config.Language);
         ApplyLocalization();
+        DeviceStatus.Text = Localization.T("Searching");
         PenDatabaseMenuItem.ContextMenu!.CustomPopupPlacementCallback = PlaceDatabaseMenu;
         LanguageButton.ContextMenu!.CustomPopupPlacementCallback = PlaceLanguageMenu;
         _rawButtons = new RawButtonReader(this);
@@ -388,6 +389,8 @@ public partial class MainWindow : Window
         SideButtonsGroup.Header = Localization.T("SideButtons");
         StartupGroup.Header = Localization.T("Startup");
         RadialEditorGroup.Header = Localization.T("RadialEditor");
+        // Until a pen is seen; one in range writes the line anew with its next report.
+        LiveStatus.Text = $"X —  Y —  {Localization.T("PressureLive")} —";
         UpdatePressureModeUi();
         UpdateAutoStartUi();
         SaveButton.Content = Localization.T("Save");

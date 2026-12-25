@@ -553,7 +553,8 @@ impl MainWindowLogic {
             normal_size: Cell::new(None),
         });
         LOGIC.with(|cell| *cell.borrow_mut() = Rc::downgrade(&logic));
-        *logic.status_message.borrow_mut() = logic.window().get_device_status_text().to_string();
+        *logic.status_message.borrow_mut() = t("Searching");
+        logic.show_status();
         // The one listener of the problem registry: it is called from whatever thread reports,
         // so the problems are posted to the UI thread, where the status line is composed.
         health::listen(|problems| post(move |logic| logic.set_problems(problems)));
@@ -1240,6 +1241,8 @@ impl MainWindowLogic {
         window.set_side_buttons_group_text(t("SideButtons").into());
         window.set_startup_group_text(t("Startup").into());
         window.set_radial_editor_group_text(t("RadialEditor").into());
+        // Until a pen is seen; one in range writes the line anew with its next report.
+        window.set_live_status_text(format!("X —  Y —  {} —", t("PressureLive")).into());
         self.update_pressure_mode_ui();
         self.update_auto_start_ui();
         window.set_save_button_text(t("Save").into());
