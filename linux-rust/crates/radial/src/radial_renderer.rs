@@ -23,6 +23,7 @@ const LABEL_RADIUS: f64 = 122.0 * SCALE;
 const LABEL_FONT_SIZE: f64 = 14.0 * SCALE;
 const LABEL_BOX_WIDTH: f64 = 82.0 * SCALE;
 const LABEL_BOX_HEIGHT: f64 = 44.0 * SCALE;
+const LABEL_WEIGHT: u16 = 600;
 
 pub const NORMAL_OPACITY: f64 = 0.5;
 pub const HOVER_OPACITY: f64 = 0.9;
@@ -380,6 +381,55 @@ fn normal_fill_shader(bounds: (f64, f64, f64, f64)) -> Option<Shader<'static>> {
 
 // ---------------------------------------------------------------- text
 
+/// How many lines of text of `font_px` a box `box_h` high holds.
+fn lines_in(box_h: f32, font_px: f32) -> usize {
+    ((box_h / (font_px * LINE_HEIGHT_FACTOR)).floor() as usize).max(1)
+}
+
+/// The lines of `text` as the ring lays them out: wrapped at `wrap_width` when it is given, and
+/// with `ellipsis_after` cut to that many lines, the last of them ending in an ellipsis.
+fn laid_out(
+    fs: &mut FontSystem, text: &str, weight: u16, font_px: f32, wrap_width: Option<f32>, ellipsis_after: Option<usize>,
+) -> Buffer {
+    let mut buffer = Buffer::new(fs, Metrics::new(font_px, font_px * LINE_HEIGHT_FACTOR));
+    // WPF's `TextWrapping.Wrap`: by word, and a word wider than the box breaks inside.
+    buffer.set_wrap(if wrap_width.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
+    if let Some(lines) = ellipsis_after {
+        buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(lines)));
+    }
+    buffer.set_size(wrap_width, None);
+    let attrs = Attrs::new().family(Family::SansSerif).weight(Weight(weight));
+    buffer.set_text(text, &attrs, Shaping::Advanced, Some(Align::Center));
+    buffer.shape_until_scroll(fs, false);
+    buffer
+}
+
+/// The lines of `text` as the ring paints them in a box `box_h` high, and whether that is all of
+/// the text. A wrapped text longer than its box ends in an ellipsis on the last line that fits, as
+/// WPF's `TextTrimming.CharacterEllipsis` does: it does not run over the neighbours and the ring.
+/// Only such a text is laid out for the ellipsis: that layout keeps the blank its last line was
+/// broken at, which puts a text that fits off the centre and cuts one that fits to the letter.
+fn shown(
+    fs: &mut FontSystem, text: &str, weight: u16, font_px: f32, wrap_width: Option<f32>, box_h: f32,
+) -> (Buffer, bool) {
+    let whole = laid_out(fs, text, weight, font_px, wrap_width, None);
+    let room = lines_in(box_h, font_px);
+    if wrap_width.is_none() || whole.layout_runs().count() <= room {
+        return (whole, true);
+    }
+    (laid_out(fs, text, weight, font_px, wrap_width, Some(room)), false)
+}
+
+/// Whether the menu shows `name` whole in a sector: on the lines the label's box holds, with no
+/// ellipsis. The settings ask this before they take a name; the answer is the one `draw_text`
+/// paints by, at the size the menu is drawn in.
+pub fn name_fits(name: &str) -> bool {
+    let scale = (HOVER_SCALE * BITMAP_SUPERSAMPLING) as f32;
+    let (font_px, box_w, box_h) =
+        (LABEL_FONT_SIZE as f32 * scale, LABEL_BOX_WIDTH as f32 * scale, LABEL_BOX_HEIGHT as f32 * scale);
+    shown(&mut fonts().0, name, LABEL_WEIGHT, font_px, Some(box_w), box_h).1
+}
+
 /// Lays out `text` in white and paints it. With `wrap_width` (px) the text wraps by word
 /// and each line is centre-aligned in that width; without it the block is centred
 /// horizontally in `box_w`. The block is always centred vertically in `box_h`.
@@ -389,19 +439,7 @@ fn draw_text(
     font_px: f32, origin: (f32, f32), box_w: f32, box_h: f32, wrap_width: Option<f32>,
 ) -> Option<tiny_skia::Rect> {
     let line_height = font_px * LINE_HEIGHT_FACTOR;
-    let mut buffer = Buffer::new(fs, Metrics::new(font_px, line_height));
-    // WPF's `TextWrapping.Wrap`: by word, and a word wider than the box breaks inside.
-    buffer.set_wrap(if wrap_width.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
-    if wrap_width.is_some() {
-        // A name longer than its box ends in an ellipsis on the last line that fits, as WPF's
-        // `TextTrimming.CharacterEllipsis` does: it does not run over the neighbours and the ring.
-        let fit = ((box_h / line_height).floor() as usize).max(1);
-        buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(fit)));
-    }
-    buffer.set_size(wrap_width, None);
-    let attrs = Attrs::new().family(Family::SansSerif).weight(Weight(weight));
-    buffer.set_text(text, &attrs, Shaping::Advanced, Some(Align::Center));
-    buffer.shape_until_scroll(fs, false);
+    let (mut buffer, _) = shown(fs, text, weight, font_px, wrap_width, box_h);
     let mut lines = 0usize;
     let mut max_w = 0.0f32;
     for run in buffer.layout_runs() {
@@ -498,7 +536,7 @@ fn paint_state(
         for opacity in [look.label, look.highlight_label] {
             painter.layer(opacity * look.group, |pix, _| {
                 draw_text(
-                    pix, text.fs, text.swash, caption, 600, LABEL_FONT_SIZE as f32 * rs,
+                    pix, text.fs, text.swash, caption, LABEL_WEIGHT, LABEL_FONT_SIZE as f32 * rs,
                     label_args.0, label_args.1, label_args.2, Some(label_args.1),
                 )
             });
@@ -773,7 +811,7 @@ mod label_fit {
         let mut painted = |caption: &str| {
             let mut pix = Pixmap::new(300, 300).unwrap();
             draw_text(
-                &mut pix, &mut fs, &mut swash, caption, 600, LABEL_FONT_SIZE as f32, origin, box_w, box_h, Some(box_w),
+                &mut pix, &mut fs, &mut swash, caption, LABEL_WEIGHT, LABEL_FONT_SIZE as f32, origin, box_w, box_h, Some(box_w),
             )
         };
         // A machine without a font paints nothing: there is nothing to measure on it.
@@ -788,6 +826,64 @@ mod label_fit {
             assert!(long.top() >= origin.1 && long.bottom() <= origin.1 + box_h, "{caption}: {long:?}");
             assert!(long.left() >= origin.0 - 1.0 && long.right() <= origin.0 + box_w + 1.0, "{caption}: {long:?}");
         }
+    }
+
+    #[test]
+    fn a_name_fits_while_the_menu_shows_all_of_it() {
+        // A machine without a font lays out nothing: every name "fits" there.
+        if name_fits("Supercalifragilisticexpialidocious") {
+            return;
+        }
+        for name in ["", "Undo", "Copy", "Brush size", "Отменить"] {
+            assert!(name_fits(name), "{name}");
+        }
+        for name in [
+            "A very long name of an action that no sector has room for at all",
+            "Отменить последнее действие в редакторе",
+        ] {
+            assert!(!name_fits(name), "{name}");
+        }
+        // A name grows a letter at a time: once it stops fitting, it does not fit again.
+        let mut name = String::new();
+        let mut fitted = true;
+        for letter in "Screenshot of the selected part of the page".chars() {
+            name.push(letter);
+            let fits = name_fits(&name);
+            assert!(fitted || !fits, "{name} fits, a shorter one did not");
+            fitted = fits;
+        }
+        assert!(!fitted);
+    }
+
+    /// The letters of `text` the ring paints, line by line, and whether it says that is all of them.
+    fn painted_letters(text: &str) -> (Vec<String>, bool) {
+        let mut fonts = fonts();
+        let (font_px, box_w, box_h) = (LABEL_FONT_SIZE as f32, LABEL_BOX_WIDTH as f32, LABEL_BOX_HEIGHT as f32);
+        let (lines, whole) = shown(&mut fonts.0, text, LABEL_WEIGHT, font_px, Some(box_w), box_h);
+        let letters = |run: cosmic_text::LayoutRun| {
+            let (start, end) = run.glyphs.iter().fold((usize::MAX, 0), |(start, end), glyph| (start.min(glyph.start), end.max(glyph.end)));
+            run.text.get(start..end).unwrap_or_default().to_string()
+        };
+        (lines.layout_runs().map(letters).collect(), whole)
+    }
+
+    #[test]
+    fn a_name_that_fits_to_the_letter_is_painted_whole_and_centred() {
+        if name_fits("Supercalifragilisticexpialidocious") {
+            return;
+        }
+        // The longest name of two words that fits: its second line is as wide as the box lets it be.
+        let mut name = String::from("Screenshot of th");
+        while name_fits(&format!("{name}m")) {
+            name.push('m');
+        }
+        let (lines, whole) = painted_letters(&name);
+        assert!(whole);
+        assert_eq!(lines.concat().replace(' ', ""), name.replace(' ', ""), "{lines:?}");
+        assert!(lines.iter().all(|line| !line.starts_with(' ')), "a line starts with the blank it was broken at: {lines:?}");
+        // One letter more is cut, on the lines the box holds.
+        let (lines, whole) = painted_letters(&format!("{name}m"));
+        assert!(!whole && lines.len() == 2, "{lines:?}");
     }
 }
 
