@@ -1181,6 +1181,30 @@ internal static class CiCases
         Localization.SetLanguage("EN");
         Check("the menu shows all of the label \"Radial Menu\"", RadialRenderer.NameFits("Radial Menu"));
 
+        // The centre: a sign for the actions that have one, the name of any other on one short line.
+        Check("the centre of a right click shows the mouse",
+            RadialRenderer.GlyphFor(new ButtonBinding("Right Click", ActionKind.RightClick, "")) == RadialRenderer.RightClickGlyph);
+        Check("the centre that does nothing shows the cross",
+            RadialRenderer.GlyphFor(new ButtonBinding("Any name", ActionKind.None, "")) == RadialRenderer.CancelGlyph);
+        Check("the centre of keys shows their name", RadialRenderer.GlyphFor(new ButtonBinding("Esc", ActionKind.Keys, "ESC")) == "Esc");
+        Check("the centre shows all of \"Esc\"", RadialRenderer.CenterNameFits(ActionKind.Keys, "Esc"));
+        Check("the centre does not show all of the name \"Right Click\"", !RadialRenderer.CenterNameFits(ActionKind.Keys, "Right Click"));
+        Check("a sign needs no room for a name", RadialRenderer.CenterNameFits(ActionKind.RightClick, "Right Click"));
+        foreach (var glyph in new[] { RadialRenderer.CancelGlyph, RadialRenderer.RightClickGlyph, "Esc", "A name the centre has no room for" })
+        {
+            var cache = RadialRenderer.BuildBitmapCache(new Config().Radial, glyph, 25);
+            Check($"the menu is drawn with \"{glyph}\" in its centre", cache is not null);
+        }
+        var centre = new BindingEditorWindow("centre", "Right Click", ActionKind.RightClick, "", center: true);
+        Check("the centre's right click keeps its name", centre.BindingName.Text == "Right Click", centre.BindingName.Text);
+        Check("the centre's first action closes the menu", centre.ActionType.Items[0]?.ToString() == Localization.T("CloseMenu"));
+        centre.ActionType.SelectedIndex = 1;
+        var cut = centre.BindingName.Text;
+        Console.WriteLine($"      turned into keys, the centre's name is \"{cut}\"");
+        Check("turned into keys, the centre's name is what the centre shows",
+            cut.Length > 0 && "Right Click".StartsWith(cut) && cut != "Right Click" && RadialRenderer.CenterNameFits(ActionKind.Keys, cut), cut);
+        centre.Close();
+
         const string old = "A very long name of an action that no sector has room for at all";
         var editor = new BindingEditorWindow("target", old, ActionKind.Keys, "CTRL+Z");
         var shown = editor.BindingName.Text;

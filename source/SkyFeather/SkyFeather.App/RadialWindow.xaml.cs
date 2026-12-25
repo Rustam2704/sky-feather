@@ -185,7 +185,7 @@ public partial class RadialWindow : Window
 
     private void Draw()
     {
-        _bitmapCache = RadialRenderer.BuildBitmapCache(_config.Radial, "×", 25);
+        _bitmapCache = RadialRenderer.BuildBitmapCache(_config.Radial, RadialRenderer.GlyphFor(_config.RadialCenter), 25);
         Surface.Children.Clear();
         _normalLayers.Clear();
         _normalTransforms.Clear();

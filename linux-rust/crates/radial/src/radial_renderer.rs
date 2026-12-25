@@ -2,7 +2,7 @@ use cosmic_text::{
     Align, Attrs, Buffer, Color as TextColor, Ellipsize, EllipsizeHeightLimit, Family, FontSystem,
     Metrics, Shaping, SwashCache, Weight, Wrap,
 };
-use sky_feather_base::RadialBinding;
+use sky_feather_base::{ActionKind, ButtonBinding, RadialBinding};
 use tiny_skia::{
     BlendMode, Color, FillRule, GradientStop, IntRect, LineJoin, Paint, Path, PathBuilder, Pixmap,
     PixmapPaint, RadialGradient, Shader, SpreadMode, Stroke, Transform,
@@ -430,6 +430,70 @@ pub fn name_fits(name: &str) -> bool {
     shown(&mut fonts().0, name, LABEL_WEIGHT, font_px, Some(box_w), box_h).1
 }
 
+/// The centre's sign for a touch that only closes the menu.
+pub const CANCEL_GLYPH: &str = "×";
+/// The centre's sign for a right click; drawn as a mouse with its right button lit.
+pub const RIGHT_CLICK_GLYPH: &str = "\u{1F5B1}";
+
+/// The sign of an action that has one. The centre shows the name of any other action.
+fn center_sign(kind: ActionKind) -> Option<&'static str> {
+    match kind {
+        ActionKind::None => Some(CANCEL_GLYPH),
+        ActionKind::RightClick => Some(RIGHT_CLICK_GLYPH),
+        ActionKind::Keys | ActionKind::ScreenClip | ActionKind::RadialMenu => None,
+    }
+}
+
+/// What the centre of the menu shows for its binding: what a touch of it does.
+pub fn center_glyph(center: &ButtonBinding) -> &str {
+    center_sign(center.kind).unwrap_or(&center.name)
+}
+
+/// The one line of a name in the centre, in menu units: its width and the height it is laid out in.
+fn center_name_box() -> (f64, f64) {
+    let line = LABEL_FONT_SIZE * f64::from(LINE_HEIGHT_FACTOR);
+    // The chord of the centre's circle at the top and the bottom of the line, less the rim.
+    let width = 2.0 * (INNER * INNER - line * line / 4.0).sqrt() - 4.0;
+    (width, line * 1.5)
+}
+
+/// Whether the centre shows all of `name` for an action of `kind`: it has one short line, and
+/// an action with a sign of its own shows no name at all.
+pub fn center_name_fits(kind: ActionKind, name: &str) -> bool {
+    if center_sign(kind).is_some() {
+        return true;
+    }
+    let scale = (HOVER_SCALE * BITMAP_SUPERSAMPLING) as f32;
+    let (width, height) = center_name_box();
+    shown(&mut fonts().0, name, LABEL_WEIGHT, LABEL_FONT_SIZE as f32 * scale, Some(width as f32 * scale), height as f32 * scale).1
+}
+
+/// A mouse seen from above, `height` tall around the centre of the menu: its outline, its right
+/// button, and the lines between the buttons and under them.
+fn mouse(height: f64) -> Option<(Path, Path, Path)> {
+    let r = height * 0.32;
+    let (left, right, top, bottom) = (CX - r, CX + r, CY - height / 2.0, CY + height / 2.0);
+    let buttons = top + height * 0.42;
+    let mut body = PathBuilder::new();
+    move_to(&mut body, (left, top + r));
+    arc_to(&mut body, CX, top + r, r, 180.0, 360.0);
+    line_to(&mut body, (right, bottom - r));
+    arc_to(&mut body, CX, bottom - r, r, 0.0, 180.0);
+    body.close();
+    let mut button = PathBuilder::new();
+    move_to(&mut button, (CX, top));
+    arc_to(&mut button, CX, top + r, r, 270.0, 360.0);
+    line_to(&mut button, (right, buttons));
+    line_to(&mut button, (CX, buttons));
+    button.close();
+    let mut lines = PathBuilder::new();
+    move_to(&mut lines, (left, buttons));
+    line_to(&mut lines, (right, buttons));
+    move_to(&mut lines, (CX, top));
+    line_to(&mut lines, (CX, buttons));
+    Some((body.finish()?, button.finish()?, lines.finish()?))
+}
+
 /// Lays out `text` in white and paints it. With `wrap_width` (px) the text wraps by word
 /// and each line is centre-aligned in that width; without it the block is centred
 /// horizontally in `box_w`. The block is always centred vertically in `box_h`.
@@ -587,7 +651,7 @@ fn paint_state(
             });
         }
         let glyph_opacity = center.glyph * center.group;
-        if center_glyph == "×" {
+        if center_glyph == CANCEL_GLYPH {
             let cross = center_glyph_size * SCALE * 0.62;
             let (x0, y0) = (CX - cross / 2.0, CY - cross / 2.0);
             let mut pb = PathBuilder::new();
@@ -601,13 +665,23 @@ fn paint_state(
                     fill_and_stroke(pix, ts, &path, None, Some((&white, &stroke)))
                 });
             }
+        } else if center_glyph == RIGHT_CLICK_GLYPH {
+            if let Some((body, button, lines)) = mouse(center_glyph_size * SCALE * 0.9) {
+                let stroke = stroke_of(1.2, LineJoin::Round);
+                painter.layer(glyph_opacity, |pix, ts| {
+                    let lit = fill_and_stroke(pix, ts, &button, Some(&white), None);
+                    let outline = fill_and_stroke(pix, ts, &body, None, Some((&white, &stroke)));
+                    union(union(lit, outline), fill_and_stroke(pix, ts, &lines, None, Some((&white, &stroke))))
+                });
+            }
         } else {
-            let box_px = (INNER * 2.0) as f32 * rs;
-            let origin = ((CX - INNER) as f32 * rs, (CY - INNER) as f32 * rs);
+            let (width, height) = center_name_box();
+            let origin = ((CX - width / 2.0) as f32 * rs, (CY - height / 2.0) as f32 * rs);
+            let (width, height) = (width as f32 * rs, height as f32 * rs);
             painter.layer(glyph_opacity, |pix, _| {
                 draw_text(
-                    pix, text.fs, text.swash, center_glyph, 300,
-                    (center_glyph_size * SCALE) as f32 * rs, origin, box_px, box_px, None,
+                    pix, text.fs, text.swash, center_glyph, LABEL_WEIGHT,
+                    LABEL_FONT_SIZE as f32 * rs, origin, width, height, Some(width),
                 )
             });
         }
@@ -801,6 +875,44 @@ fn new_font_system() -> FontSystem {
 #[cfg(test)]
 mod label_fit {
     use super::*;
+
+    #[test]
+    fn the_centre_shows_what_a_touch_of_it_does() {
+        let center = |kind, name: &str| ButtonBinding::new(name, kind, "");
+        assert_eq!(center_glyph(&center(ActionKind::None, "Any name")), CANCEL_GLYPH);
+        assert_eq!(center_glyph(&center(ActionKind::RightClick, "Right Click")), RIGHT_CLICK_GLYPH);
+        assert_eq!(center_glyph(&center(ActionKind::Keys, "Esc")), "Esc");
+        // An action with a sign of its own shows no name, so any name does for it.
+        assert!(center_name_fits(ActionKind::RightClick, "Right Click"));
+        assert!(center_name_fits(ActionKind::None, "A name far longer than the centre"));
+        // A machine without a font lays out nothing: every name fits there.
+        if name_fits(&"m".repeat(60)) {
+            return;
+        }
+        assert!(center_name_fits(ActionKind::Keys, "Esc"));
+        assert!(!center_name_fits(ActionKind::Keys, "Right Click") && !center_name_fits(ActionKind::Keys, "a b c d e f"));
+    }
+
+    #[test]
+    fn every_sign_of_the_centre_is_painted_inside_it_and_differs_from_the_others() {
+        let labels = sky_feather_base::Config::default().radial;
+        let scale = 2.0;
+        let empty = render_editor(&labels, "", 25.0, -1, scale);
+        let inside = |x: u32, y: u32| (f64::from(x) / scale - CX).hypot(f64::from(y) / scale - CY) < INNER - 1.0;
+        let mut painted = Vec::new();
+        for glyph in [CANCEL_GLYPH, RIGHT_CLICK_GLYPH, "Esc", "A name the centre has no room for"] {
+            let picture = render_editor(&labels, glyph, 25.0, -1, scale);
+            let points = (0..picture.height()).flat_map(|y| (0..picture.width()).map(move |x| (x, y)));
+            let changed: Vec<(u32, u32)> = points.filter(|&(x, y)| picture.pixel(x, y) != empty.pixel(x, y)).collect();
+            if glyph.is_ascii() && name_fits(&"m".repeat(60)) {
+                continue; // no font on this machine: no name is painted
+            }
+            assert!(!changed.is_empty(), "{glyph}: nothing is painted");
+            assert!(changed.iter().all(|&(x, y)| inside(x, y)), "{glyph}: painted outside the centre");
+            assert!(!painted.contains(&changed), "{glyph}: the same picture as another sign");
+            painted.push(changed);
+        }
+    }
 
     #[test]
     fn a_name_longer_than_its_box_stays_inside_the_box() {

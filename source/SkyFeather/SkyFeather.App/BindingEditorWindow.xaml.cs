@@ -15,6 +15,8 @@ public partial class BindingEditorWindow : Window
     private ActionKind _shownKind;
     // The name the field holds: what an edit that does not fit goes back to.
     private string _nameHeld;
+    // The centre of the menu shows a name for some actions only, and less of it than a sector does.
+    private readonly bool _center;
     private sealed record Choice(string Label, ActionKind Kind) { public override string ToString() => Label; }
 
     // A capture that waits in the background gets no keys: the pen's buttons go on
@@ -25,9 +27,10 @@ public partial class BindingEditorWindow : Window
     public ActionKind ResultKind { get; private set; }
     public string ResultValue { get; private set; }
 
-    public BindingEditorWindow(string target, string name, ActionKind kind, string value)
+    public BindingEditorWindow(string target, string name, ActionKind kind, string value, bool center = false)
     {
         InitializeComponent();
+        _center = center;
         Title = Localization.T("Binding");
         NameLabel.Text = Localization.T("Name");
         ActionLabel.Text = Localization.T("Action");
@@ -42,15 +45,16 @@ public partial class BindingEditorWindow : Window
         _shownKind = kind;
         ActionType.ItemsSource = new[]
         {
-            new Choice(Localization.T("Disabled"), ActionKind.None),
+            // A touch of the centre that does nothing still closes the menu.
+            new Choice(Localization.T(center ? "CloseMenu" : "Disabled"), ActionKind.None),
             new Choice(Localization.T("Keys"), ActionKind.Keys),
             new Choice(Localization.T("Program"), ActionKind.ScreenClip),
-            new Choice("Radial Menu", ActionKind.RadialMenu),
+            new Choice(Localization.T("RadialMenu"), ActionKind.RadialMenu),
             new Choice(Localization.T("RightClick"), ActionKind.RightClick)
         };
         // A name from a settings file written by hand or by an earlier version may be longer than the menu
         // shows: the field holds the part that is shown.
-        _nameHeld = Limited("", name, name.Length, RadialRenderer.NameFits)?.Name ?? name;
+        _nameHeld = Limited("", name, name.Length, shown => Fits(kind, shown))?.Name ?? name;
         BindingName.Text = _nameHeld;
         BindingName.TextChanged += BindingName_OnTextChanged;
         BindingValue.Text = value;
@@ -96,9 +100,14 @@ public partial class BindingEditorWindow : Window
     internal static string DefaultName(string label, Func<string, bool> fits) =>
         Limited("", label, label.Length, fits)?.Name.TrimEnd() ?? label;
 
+    // Whether the menu shows all of `name` where this binding is, for an action of `kind`.
+    private bool Fits(ActionKind kind, string name) =>
+        _center ? RadialRenderer.CenterNameFits(kind, name) : RadialRenderer.NameFits(name);
+
     private void BindingName_OnTextChanged(object sender, TextChangedEventArgs e)
     {
-        var kept = Limited(_nameHeld, BindingName.Text, BindingName.CaretIndex, RadialRenderer.NameFits);
+        var kind = (ActionType.SelectedItem as Choice)?.Kind ?? ActionKind.None;
+        var kept = Limited(_nameHeld, BindingName.Text, BindingName.CaretIndex, shown => Fits(kind, shown));
         if (kept is not var (name, caret))
         {
             _nameHeld = BindingName.Text;
@@ -122,6 +131,9 @@ public partial class BindingEditorWindow : Window
         BrowseButton.Visibility = choice.Kind == ActionKind.ScreenClip ? Visibility.Visible : Visibility.Collapsed;
         CaptureButton.Visibility = choice.Kind == ActionKind.Keys ? Visibility.Visible : Visibility.Collapsed;
         ValueLabel.Text = choice.Kind == ActionKind.Keys ? Localization.T("KeyLabel") : choice.Kind == ActionKind.ScreenClip ? Localization.T("ProgramLabel") : Localization.T("Parameter");
+        // The name is drawn for this action: only what fits stays (the change of the text notes it as held).
+        if (Limited("", BindingName.Text, BindingName.Text.Length, shown => Fits(choice.Kind, shown)) is var (fitting, _))
+            BindingName.Text = fitting;
     }
 
     // Leaves capture without a new shortcut: the value from before it comes back.
@@ -262,7 +274,7 @@ public partial class BindingEditorWindow : Window
             MessageBox.Show(this, Localization.T("ProgramMissing"), Title, MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        ResultName = string.IsNullOrWhiteSpace(BindingName.Text) ? DefaultName(choice.Label, RadialRenderer.NameFits) : BindingName.Text.Trim();
+        ResultName = string.IsNullOrWhiteSpace(BindingName.Text) ? DefaultName(choice.Label, shown => Fits(choice.Kind, shown)) : BindingName.Text.Trim();
         ResultKind = choice.Kind;
         ResultValue = value;
         DialogResult = true;

@@ -5,16 +5,16 @@ use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use sky_feather_base::localization::t;
 use sky_feather_base::{ButtonBinding, RadialBinding, log};
 use sky_feather_input::auto_start_manager;
-use sky_feather_radial::radial_renderer::{CENTER_REGION, region_at, render_editor};
+use sky_feather_radial::radial_renderer::{center_glyph, CANCEL_GLYPH, CENTER_REGION, RIGHT_CLICK_GLYPH, region_at, render_editor};
 
 use super::{Failed, MainWindowLogic, Switch, auto_start_switch, end_owed_by_choice};
-use crate::binding_editor_window;
+use crate::binding_editor_window::{self, Place};
 
 impl MainWindowLogic {
     pub(super) fn lower_binding_on_click(self: &Rc<Self>) {
         let current = self.config().lower_button.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window(), || (t("LowerTarget"), String::new()), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), Place::Sector, || (t("LowerTarget"), String::new()), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return Ok(()) };
             logic.persist_bindings(|config| config.lower_button.edit(&name, kind, &value))
         });
@@ -23,7 +23,7 @@ impl MainWindowLogic {
     pub(super) fn upper_binding_on_click(self: &Rc<Self>) {
         let current = self.config().upper_button.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window(), || (t("UpperTarget"), String::new()), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), Place::Sector, || (t("UpperTarget"), String::new()), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return Ok(()) };
             logic.persist_bindings(|config| config.upper_button.edit(&name, kind, &value))
         });
@@ -32,7 +32,7 @@ impl MainWindowLogic {
     pub(super) fn lower_hold_on_click(self: &Rc<Self>) {
         let current = self.config().lower_button_hold.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window(), || (t("LowerHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), Place::Sector, || (t("LowerHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return Ok(()) };
             logic.persist_bindings(|config| config.lower_button_hold.edit(&name, kind, &value))
         });
@@ -41,7 +41,7 @@ impl MainWindowLogic {
     pub(super) fn upper_hold_on_click(self: &Rc<Self>) {
         let current = self.config().upper_button_hold.clone();
         let this = Rc::downgrade(self);
-        binding_editor_window::show(&self.window(), || (t("UpperHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
+        binding_editor_window::show(&self.window(), Place::Sector, || (t("UpperHoldTarget"), t("HoldHint")), &current.name, current.kind, &current.value, move |name, kind, value| {
             let Some(logic) = this.upgrade() else { return Ok(()) };
             logic.persist_bindings(|config| config.upper_button_hold.edit(&name, kind, &value))
         });
@@ -161,8 +161,11 @@ impl MainWindowLogic {
     // the pen shows. On top of that shared visual the editor adds click-to-edit and a
     // hover that brightens the sector label and a tooltip naming the binding of the sector.
     fn render_radial_editor(&self) -> Image {
-        let radial = self.config().radial.clone();
-        let pixmap = render_editor(&radial, "×", 25.0, self.radial_hovered.get(), 2.0);
+        let (radial, center) = {
+            let config = self.config();
+            (config.radial.clone(), config.radial_center.clone())
+        };
+        let pixmap = render_editor(&radial, center_glyph(&center), 25.0, self.radial_hovered.get(), 2.0);
         let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(pixmap.width(), pixmap.height());
         for (target, source) in buffer.make_mut_slice().iter_mut().zip(pixmap.pixels()) {
             let color = source.demultiply();
@@ -209,6 +212,7 @@ impl MainWindowLogic {
         let position = current.position.clone();
         binding_editor_window::show(
             &self.window(),
+            Place::Sector,
             move || (format!("{} — {}", t("RadialMenu"), t(&position)), String::new()),
             &current.name,
             current.kind,
@@ -229,6 +233,7 @@ impl MainWindowLogic {
         let this = Rc::downgrade(self);
         binding_editor_window::show(
             &self.window(),
+            Place::Center,
             || (format!("{} — {}", t("RadialMenu"), t("Center")), String::new()),
             &current.name,
             current.kind,
@@ -245,7 +250,13 @@ impl MainWindowLogic {
 // "Edit" prefix, the centre's after "EditCenter"; no region (or a stale index) has none.
 fn radial_tooltip_text(region: i32, radial: &[RadialBinding], center: &ButtonBinding) -> String {
     if region == CENTER_REGION {
-        return format!("{}{}", t("EditCenter"), center.name);
+        // An action the centre shows by a sign has no name there: the tooltip names the action.
+        let shown = match center_glyph(center) {
+            CANCEL_GLYPH => t("CloseMenu"),
+            RIGHT_CLICK_GLYPH => t("RightClick"),
+            name => name.to_string(),
+        };
+        return format!("{}{shown}", t("EditCenter"));
     }
     match usize::try_from(region).ok().and_then(|index| radial.get(index)) {
         Some(sector) => format!("{}{}", t("Edit"), sector.name),
@@ -271,5 +282,8 @@ mod tests {
         assert_eq!(radial_tooltip_text(1, &radial, &center), format!("{}Redo", t("Edit")));
         assert_eq!(radial_tooltip_text(2, &radial, &center), "");
         assert_eq!(radial_tooltip_text(CENTER_REGION, &radial, &center), format!("{}Brush", t("EditCenter")));
+        // A centre that shows a sign is named by what it does, whatever name the file keeps for it.
+        let cancel = ButtonBinding::new("Right Click", ActionKind::None, "");
+        assert_eq!(radial_tooltip_text(CENTER_REGION, &radial, &cancel), format!("{}{}", t("EditCenter"), t("CloseMenu")));
     }
 }

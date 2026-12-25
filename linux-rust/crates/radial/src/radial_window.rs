@@ -46,7 +46,7 @@ use tiny_skia::{BlendMode, FilterQuality, Pixmap, PixmapPaint, Transform};
 
 use crate::radial_menu_host::{unpack, PenContact};
 use crate::radial_renderer::{
-    build_bitmap_cache, region_at, RadialBitmapCache, RadialBitmapTile, CENTER_REGION, CX, CY,
+    build_bitmap_cache, center_glyph, region_at, RadialBitmapCache, RadialBitmapTile, CENTER_REGION, CX, CY,
     HOVER_DURATION_MS, HOVER_SCALE, OUTER, SECTOR_HOVER_SCALE, SIZE,
 };
 
@@ -938,7 +938,7 @@ impl RadialWindow {
 /// `Draw`: renders the bitmap cache and the nine normal layers. The nine
 /// highlight tiles are only used through the active overlay.
 fn draw_cache(config: &Config) -> (RadialBitmapCache, Vec<NormalLayer>) {
-    (build_bitmap_cache(&config.radial, "×", 25.0), fresh_layers())
+    (build_bitmap_cache(&config.radial, center_glyph(&config.radial_center), 25.0), fresh_layers())
 }
 
 fn tile_paint(opacity: f64) -> PixmapPaint {

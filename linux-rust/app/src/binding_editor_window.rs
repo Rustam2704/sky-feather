@@ -9,7 +9,7 @@ use slint::{ComponentHandle, ModelRc, PlatformError, SharedString, VecModel};
 use sky_feather_base::localization::t;
 use sky_feather_base::{ActionKind, log};
 use sky_feather_input::action_executor::{chord_is_valid, program_file};
-use sky_feather_radial::radial_renderer::name_fits;
+use sky_feather_radial::radial_renderer::{center_name_fits, name_fits};
 
 use crate::window_owner::set_owner;
 use crate::{BindingEditorWindow, MainWindow};
@@ -21,6 +21,32 @@ thread_local! {
     static OPEN: RefCell<Option<Editor>> = const { RefCell::new(None) };
 }
 
+/// Where the edited binding is used: the centre of the menu shows and names things its own way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// A sector of the menu, or a side button of the pen.
+    Sector,
+    Center,
+}
+
+impl Place {
+    /// Whether the menu shows all of `name` there for an action of `kind`.
+    fn fits(self, kind: ActionKind, name: &str) -> bool {
+        match self {
+            Place::Sector => name_fits(name),
+            Place::Center => center_name_fits(kind, name),
+        }
+    }
+
+    /// The label of "no action": a touch of the centre that does nothing still closes the menu.
+    fn no_action(self) -> &'static str {
+        match self {
+            Place::Sector => "Disabled",
+            Place::Center => "CloseMenu",
+        }
+    }
+}
+
 /// Saves what was entered; `Err` is why it could not, in words for the person.
 type OnSaved = Rc<dyn Fn(String, ActionKind, String) -> Result<(), String>>;
 
@@ -30,6 +56,7 @@ type Texts = Rc<dyn Fn() -> (String, String)>;
 /// The component of an editor and what outlives it when another one takes its place.
 struct Editor {
     window: BindingEditorWindow,
+    place: Place,
     choices: Rc<Vec<Choice>>,
     capture_previous: Rc<RefCell<Option<String>>>,
     on_saved: OnSaved,
@@ -42,6 +69,7 @@ impl Editor {
     fn share(&self) -> Editor {
         Editor {
             window: self.window.clone_strong(),
+            place: self.place,
             choices: Rc::clone(&self.choices),
             capture_previous: Rc::clone(&self.capture_previous),
             on_saved: Rc::clone(&self.on_saved),
@@ -239,6 +267,7 @@ fn successor(open: &Editor) -> Result<Editor, PlatformError> {
 /// The editor is an owned window of `owner`, so it stays above it.
 pub fn show(
     owner: &MainWindow,
+    place: Place,
     texts: impl Fn() -> (String, String) + 'static,
     name: &str,
     kind: ActionKind,
@@ -258,7 +287,7 @@ pub fn show(
         }
     };
     let choices = Rc::new(vec![
-        Choice { key: "Disabled", kind: ActionKind::None },
+        Choice { key: place.no_action(), kind: ActionKind::None },
         Choice { key: "Keys", kind: ActionKind::Keys },
         Choice { key: "Program", kind: ActionKind::ScreenClip },
         Choice { key: "RadialMenu", kind: ActionKind::RadialMenu },
@@ -268,7 +297,7 @@ pub fn show(
     localize(&window, &choices, &texts);
     // A name from a settings file written by hand or by an earlier version may be longer than the
     // menu shows: the field holds the part that is shown.
-    let name = limited("", name, name.len(), name_fits).map_or_else(|| name.to_string(), |(shown, _)| shown);
+    let name = limited("", name, name.len(), |name| place.fits(kind, name)).map_or_else(|| name.to_string(), |(shown, _)| shown);
     window.set_binding_name_text(name.as_str().into());
     window.set_binding_value_text(value.into());
     let selected = choices.iter().position(|c| c.kind == kind).unwrap_or(0);
@@ -277,7 +306,7 @@ pub fn show(
     action_type_on_selection_changed(&window, &choices[selected]);
     refresh_value_problem(&window, &choices);
     let name_held = Rc::new(RefCell::new(name));
-    let editor = Editor { window, choices, capture_previous: Rc::default(), on_saved: Rc::new(on_saved), texts, name_held };
+    let editor = Editor { window, place, choices, capture_previous: Rc::default(), on_saved: Rc::new(on_saved), texts, name_held };
     wire(&editor);
 
     if let Err(err) = editor.window.show() {
@@ -291,6 +320,7 @@ pub fn show(
 /// Connects the callbacks of an editor whose properties are filled.
 fn wire(editor: &Editor) {
     let Editor { window, choices, capture_previous, on_saved, name_held, .. } = editor;
+    let place = editor.place;
     let chosen = usize::try_from(window.get_action_type_index()).ok().and_then(|i| choices.get(i));
     let selected_kind = Cell::new(chosen.map_or(ActionKind::None, |choice| choice.kind));
     let held = Rc::new(Held::default());
@@ -300,6 +330,7 @@ fn wire(editor: &Editor) {
         let weak = weak.clone();
         let choices = Rc::clone(choices);
         let capture_previous = Rc::clone(capture_previous);
+        let held = Rc::clone(name_held);
         window.on_action_type_changed(move |index| {
             let Some(window) = weak.upgrade() else { return };
             if let Some(choice) = usize::try_from(index).ok().and_then(|i| choices.get(i)) {
@@ -308,6 +339,12 @@ fn wire(editor: &Editor) {
                     window.set_binding_value_text("".into());
                 }
                 action_type_on_selection_changed(&window, choice);
+                // The centre shows a name for some actions only, and less of it than a sector.
+                let name = window.get_binding_name_text();
+                if let Some((shown, _)) = limited("", &name, name.len(), |name| place.fits(choice.kind, name)) {
+                    window.set_binding_name_text(shown.as_str().into());
+                    *held.borrow_mut() = shown;
+                }
             }
             refresh_value_problem(&window, &choices);
         });
@@ -315,10 +352,14 @@ fn wire(editor: &Editor) {
     {
         let weak = weak.clone();
         let held = Rc::clone(name_held);
+        let choices = Rc::clone(choices);
         window.on_name_edited(move |cursor| {
             let Some(window) = weak.upgrade() else { return };
             let typed = window.get_binding_name_text();
-            let kept = limited(&held.borrow(), &typed, usize::try_from(cursor).unwrap_or(typed.len()), name_fits);
+            let chosen = usize::try_from(window.get_action_type_index()).ok().and_then(|i| choices.get(i));
+            let kind = chosen.map_or(ActionKind::None, |choice| choice.kind);
+            let fits = |name: &str| place.fits(kind, name);
+            let kept = limited(&held.borrow(), &typed, usize::try_from(cursor).unwrap_or(typed.len()), fits);
             *held.borrow_mut() = match kept {
                 Some((name, cursor)) => {
                     window.set_binding_name_text(name.as_str().into());
@@ -377,7 +418,7 @@ fn wire(editor: &Editor) {
         let on_saved = Rc::clone(on_saved);
         window.on_save_clicked(move || {
             if let Some(window) = weak.upgrade() {
-                attempt_save(&window, &choices, &on_saved);
+                attempt_save(&window, &choices, place, &on_saved);
             }
         });
     }
@@ -385,8 +426,8 @@ fn wire(editor: &Editor) {
 
 /// Save: the editor hides only after `on_saved` succeeded; otherwise it says why, with
 /// everything entered still there.
-fn attempt_save(window: &BindingEditorWindow, choices: &[Choice], on_saved: &OnSaved) {
-    let Some((name, kind, value)) = save_on_click(window, choices) else { return };
+fn attempt_save(window: &BindingEditorWindow, choices: &[Choice], place: Place, on_saved: &OnSaved) {
+    let Some((name, kind, value)) = save_on_click(window, choices, place) else { return };
     window.set_save_error_text("".into());
     match on_saved(name, kind, value) {
         Ok(()) => {
@@ -702,10 +743,14 @@ fn key_token(code: KeyCode) -> Option<String> {
 }
 
 /// The Save handler: `(ResultName, ResultKind, ResultValue)`, or `None` when nothing is selected.
-fn save_on_click(window: &BindingEditorWindow, choices: &[Choice]) -> Option<(String, ActionKind, String)> {
+fn save_on_click(window: &BindingEditorWindow, choices: &[Choice], place: Place) -> Option<(String, ActionKind, String)> {
     let choice = usize::try_from(window.get_action_type_index()).ok().and_then(|i| choices.get(i))?;
     let typed = window.get_binding_name_text();
-    let name = if typed.trim().is_empty() { default_name(&t(choice.key), name_fits) } else { typed.trim().to_string() };
+    let name = if typed.trim().is_empty() {
+        default_name(&t(choice.key), |name| place.fits(choice.kind, name))
+    } else {
+        typed.trim().to_string()
+    };
     let value = window.get_binding_value_text().trim().to_string();
     // Save is disabled while the value has a problem; Enter reaches this too.
     if value_problem(choice.kind, &value).is_some() {
@@ -770,6 +815,7 @@ mod tests {
         window.set_action_type_index(0);
         let editor = Editor {
             window,
+            place: Place::Sector,
             choices: Rc::new(vec![Choice { key: "Disabled", kind: ActionKind::None }]),
             capture_previous: Rc::default(),
             on_saved: Rc::new(|_: String, _: ActionKind, _: String| -> Result<(), String> { Ok(()) }),
@@ -798,6 +844,43 @@ mod tests {
         press(slint::platform::Key::Delete.into());
         press("i".into());
         assert_eq!(editor.window.get_binding_name_text().to_string(), format!("i{}", &held[1..]));
+    }
+
+    /// The centre draws a name only for an action without a sign, on one short line.
+    #[test]
+    fn the_centre_takes_no_longer_a_name_than_it_shows() {
+        assert_eq!((Place::Center.no_action(), Place::Sector.no_action()), ("CloseMenu", "Disabled"));
+        assert!(Place::Center.fits(ActionKind::RightClick, "Right Click") && Place::Center.fits(ActionKind::None, "Right Click"));
+        if name_fits(&"m".repeat(60)) {
+            return;
+        }
+        assert!(Place::Sector.fits(ActionKind::Keys, "Right Click") && !Place::Center.fits(ActionKind::Keys, "Right Click"));
+        i_slint_backend_testing::init_no_event_loop();
+        let window = BindingEditorWindow::new().unwrap();
+        window.set_binding_name_text("Right Click".into());
+        window.set_action_type_index(1);
+        let editor = Editor {
+            window,
+            place: Place::Center,
+            choices: Rc::new(vec![Choice { key: "Keys", kind: ActionKind::Keys }, Choice { key: "RightClick", kind: ActionKind::RightClick }]),
+            capture_previous: Rc::default(),
+            on_saved: Rc::new(|_: String, _: ActionKind, _: String| -> Result<(), String> { Ok(()) }),
+            texts: Rc::new(|| (String::new(), String::new())),
+            name_held: Rc::new(RefCell::new("Right Click".into())),
+        };
+        wire(&editor);
+        editor.window.show().unwrap();
+        // The right click keeps its name; turned into keys it is drawn, so only what fits stays.
+        editor.window.set_action_type_index(0);
+        editor.window.invoke_action_type_changed(0);
+        let held = editor.window.get_binding_name_text().to_string();
+        assert!(!held.is_empty() && "Right Click".starts_with(&held) && held != "Right Click", "{held}");
+        assert!(Place::Center.fits(ActionKind::Keys, &held));
+        // A name left empty is the label of the action as far as the centre shows it.
+        editor.window.set_binding_name_text("".into());
+        editor.window.set_binding_value_text("ESC".into());
+        let (name, kind, _) = save_on_click(&editor.window, &editor.choices, Place::Center).unwrap();
+        assert!(kind == ActionKind::Keys && !name.is_empty() && Place::Center.fits(kind, &name), "{name}");
     }
 
     #[test]
@@ -905,14 +988,14 @@ mod tests {
         let shown = || ElementHandle::find_by_accessible_label(&window, "disk full").next().is_some();
 
         let failing: OnSaved = Rc::new(|_: String, _: ActionKind, _: String| -> Result<(), String> { Err("disk full".into()) });
-        attempt_save(&window, &choices, &failing);
+        attempt_save(&window, &choices, Place::Sector, &failing);
         assert!(window.window().is_visible() && shown());
         assert_eq!(window.get_binding_name_text(), "Mine");
         window.set_binding_name_text("Other".into());
         assert!(!shown());
 
         let working: OnSaved = Rc::new(|_: String, _: ActionKind, _: String| -> Result<(), String> { Ok(()) });
-        attempt_save(&window, &choices, &working);
+        attempt_save(&window, &choices, Place::Sector, &working);
         assert!(!window.window().is_visible());
     }
 
@@ -957,7 +1040,7 @@ mod tests {
         action_type_on_selection_changed(&window, &choices[1]);
         window.set_binding_value_text("Ctrl+Hyper".into());
         refresh_value_problem(&window, &choices);
-        let open = Editor { window, choices, capture_previous: Rc::default(), on_saved, texts, name_held: Rc::default() };
+        let open = Editor { window, place: Place::Sector, choices, capture_previous: Rc::default(), on_saved, texts, name_held: Rc::default() };
 
         sky_feather_base::localization::set_language("RU");
         let next = successor(&open).unwrap().window;

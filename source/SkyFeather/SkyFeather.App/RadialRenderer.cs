@@ -97,6 +97,75 @@ public static class RadialRenderer
         return label.DesiredSize.Height <= LabelBoxHeight;
     }
 
+    // The centre's sign for a touch that only closes the menu, and for a right click (drawn as a mouse with
+    // its right button lit). The centre shows the name of any other action.
+    internal const string CancelGlyph = "×";
+    internal const string RightClickGlyph = "\U0001F5B1";
+
+    private static string? CenterSign(ActionKind kind) => kind switch
+    {
+        ActionKind.None => CancelGlyph,
+        ActionKind.RightClick => RightClickGlyph,
+        _ => null
+    };
+
+    // What the centre of the menu shows for its binding: what a touch of it does.
+    internal static string GlyphFor(ButtonBinding center) => CenterSign(center.Kind) ?? center.Name;
+
+    // The width of the one line of a name in the centre: the chord of the centre's circle at the top and the
+    // bottom of the line (1.33 of the font size, as Segoe UI spaces its lines), less the rim.
+    private static readonly double CenterNameWidth = 2 * Math.Sqrt(Inner * Inner - Math.Pow(LabelFontSize * 1.33 / 2, 2)) - 4;
+
+    // A name as the centre shows it: on one line, and with more of it than the line holds cut to an ellipsis.
+    private static TextBlock CenterName(string name)
+    {
+        var label = Label(name);
+        label.TextWrapping = TextWrapping.NoWrap;
+        label.MaxWidth = CenterNameWidth;
+        return label;
+    }
+
+    // Whether the centre shows all of `name` for an action of `kind`: it has one short line, and an action
+    // with a sign of its own shows no name at all.
+    internal static bool CenterNameFits(ActionKind kind, string name)
+    {
+        if (CenterSign(kind) is not null) return true;
+        var whole = Label(name);
+        whole.TextWrapping = TextWrapping.NoWrap;
+        whole.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        return whole.DesiredSize.Width <= CenterNameWidth;
+    }
+
+    // A mouse seen from above, `height` tall: its right button lit, its outline, and the lines between the
+    // buttons and under them.
+    private static Canvas Mouse(double height)
+    {
+        var r = height * 0.32;
+        var (width, buttons) = (2 * r, height * 0.42);
+        var mouse = new Canvas
+        {
+            Width = width, Height = height, Opacity = NormalOpacity,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+        };
+        var button = new StreamGeometry();
+        using (var context = button.Open())
+        {
+            context.BeginFigure(new Point(r, 0), true, true);
+            context.ArcTo(new Point(width, r), new Size(r, r), 0, false, SweepDirection.Clockwise, true, false);
+            context.LineTo(new Point(width, buttons), true, false);
+            context.LineTo(new Point(r, buttons), true, false);
+        }
+        button.Freeze();
+        mouse.Children.Add(new System.Windows.Shapes.Path { Data = button, Fill = Brushes.White });
+        mouse.Children.Add(new System.Windows.Shapes.Rectangle
+        {
+            Width = width, Height = height, RadiusX = r, RadiusY = r, Stroke = Brushes.White, StrokeThickness = 1.2
+        });
+        mouse.Children.Add(new Line { X1 = 0, Y1 = buttons, X2 = width, Y2 = buttons, Stroke = Brushes.White, StrokeThickness = 1.2 });
+        mouse.Children.Add(new Line { X1 = r, Y1 = 0, X2 = r, Y2 = buttons, Stroke = Brushes.White, StrokeThickness = 1.2 });
+        return mouse;
+    }
+
     public static RadialVisual Draw(Canvas surface, IReadOnlyList<RadialBinding> labels,
         string centerGlyph, double centerGlyphSize)
     {
@@ -201,7 +270,7 @@ public static class RadialRenderer
             HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch
         };
         FrameworkElement glyph;
-        if (centerGlyph == "×")
+        if (centerGlyph == CancelGlyph)
         {
             var crossSize = centerGlyphSize * Scale * 0.62;
             var cross = new Canvas
@@ -213,14 +282,14 @@ public static class RadialRenderer
             cross.Children.Add(new Line { X1 = crossSize, Y1 = 0, X2 = 0, Y2 = crossSize, Stroke = Brushes.White, StrokeThickness = 1.5 });
             glyph = cross;
         }
+        else if (centerGlyph == RightClickGlyph)
+        {
+            glyph = Mouse(centerGlyphSize * Scale * 0.9);
+        }
         else
         {
-            glyph = new TextBlock
-            {
-                Text = centerGlyph, Foreground = Brushes.White, FontFamily = new FontFamily("Segoe UI"),
-                FontSize = centerGlyphSize * Scale, FontWeight = FontWeights.Light, Opacity = NormalOpacity,
-                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
-            };
+            glyph = CenterName(centerGlyph);
+            glyph.Opacity = NormalOpacity;
         }
         var centerGroup = new Grid { Width = Inner * 2, Height = Inner * 2, IsHitTestVisible = false };
         centerGroup.Children.Add(centerEllipse);

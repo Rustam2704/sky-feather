@@ -98,7 +98,7 @@ public partial class MainWindow
         // Rendered by the same routine as the live menu, so the preview is
         // identical to what the pen shows. On top of that shared visual the
         // editor adds click-to-edit and a hover that brightens the sector label.
-        var visual = RadialRenderer.Draw(RadialEditorSurface, _config.Radial, "×", 25);
+        var visual = RadialRenderer.Draw(RadialEditorSurface, _config.Radial, RadialRenderer.GlyphFor(_config.RadialCenter), 25);
         for (var i = 0; i < visual.Segments.Count; i++)
         {
             var index = i;
@@ -112,7 +112,13 @@ public partial class MainWindow
         }
         visual.CenterGroup.IsHitTestVisible = true;
         visual.CenterGroup.Cursor = Cursors.Hand;
-        visual.CenterGroup.ToolTip = Localization.T("EditCenter") + _config.RadialCenter.Name;
+        // An action the centre shows by a sign has no name there: the tooltip names the action.
+        visual.CenterGroup.ToolTip = Localization.T("EditCenter") + (RadialRenderer.GlyphFor(_config.RadialCenter) switch
+        {
+            RadialRenderer.CancelGlyph => Localization.T("CloseMenu"),
+            RadialRenderer.RightClickGlyph => Localization.T("RightClick"),
+            var name => name
+        });
         visual.CenterGroup.MouseEnter += (_, _) =>
         {
             visual.CenterEllipse.Fill = RadialRenderer.HighlightFill;
@@ -135,7 +141,7 @@ public partial class MainWindow
     private void EditRadial(int index)
     {
         var current = _config.Radial[index];
-        var editor = new BindingEditorWindow($"Radial Menu — {current.Position}", current.Name, current.Kind, current.Value) { Owner = this };
+        var editor = new BindingEditorWindow($"{Localization.T("RadialMenu")} — {Localization.T(current.Position)}", current.Name, current.Kind, current.Value) { Owner = this };
         if (editor.ShowDialog() != true) return;
         PersistBindings(config =>
             config.Radial[index] = config.Radial[index] with
@@ -144,7 +150,7 @@ public partial class MainWindow
     private void EditRadialCenter()
     {
         var current = _config.RadialCenter;
-        var editor = new BindingEditorWindow($"Radial Menu — {Localization.T("Center")}", current.Name, current.Kind, current.Value) { Owner = this };
+        var editor = new BindingEditorWindow($"{Localization.T("RadialMenu")} — {Localization.T("Center")}", current.Name, current.Kind, current.Value, center: true) { Owner = this };
         if (editor.ShowDialog() != true) return;
         PersistBindings(config => config.RadialCenter = config.RadialCenter with
             { Name = editor.ResultName, Kind = editor.ResultKind, Value = editor.ResultValue });
